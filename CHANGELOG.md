@@ -181,6 +181,21 @@ changes inline only. See the deprecation policy in
   debug), as connection setup already does. With the locked anyio 4.15.1 the
   signal-shutdown tests showed no such cleanup error, so their outcome is the
   same there.
+- `mms doctor`'s `hook daemon timeout` advice no longer names a deadline below
+  the one it requires (issue #1577). The row printed the required deadline with 6
+  significant digits, so a requirement such as `1234561.5` s was advised as
+  `1.23456e+06`, and applying it brought the warning back. The detail and the
+  exported variable now print the deadline exactly. A
+  `--daemon-timeout-seconds` flag is advised with a value the hook keeps after it
+  re-spells the flag to 15 significant digits: the nearest such value, or the next
+  one up when the nearest is below the requirement. Above
+  `1.79769313486231e+308`, where every such value reads back as infinity, the
+  command is told to lower `surfacing.timeout_seconds` and run doctor again for a
+  flag value.
+  **Behavior change**: the row's detail and export advice change only for a
+  deadline that 6 significant digits do not print exactly. Flag advice is now
+  spelled with up to 15 significant digits and no exponent below `1e+15`, so
+  `1e+06` reads `1000000`. The hook's own handling of its flags is unchanged.
 - `mms doctor` no longer aborts with `OverflowError` when the surfacing deadline
   is above about `9e307` seconds (#1575, issue #1561). Rounding the hook deadline it
   requires up to 0.5 s doubled the value, which overflowed; a value that large

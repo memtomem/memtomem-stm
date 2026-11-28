@@ -9,6 +9,7 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -25,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard
@@ -55,7 +57,11 @@ from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
 from memtomem_stm.cli._write_lock import ConfigWriteError, with_config_write_lock
-from memtomem_stm.cli.host_runtime import hook_launcher, resolve_host_runtime_policy
+from memtomem_stm.cli.host_runtime import (
+    format_seconds,
+    hook_launcher,
+    resolve_host_runtime_policy,
+)
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
     ClaudeConfigUnknown,
@@ -10852,14 +10858,55 @@ def _hook_advice(view: _HookCommandView, built: Any, *, hook_route: bool) -> _Ho
     )
 
 
+def _exact_seconds(value: float) -> str:
+    """``value`` as ``:g`` prints it when that reads back as ``value``, else
+    its exact ``repr``: ``:g`` keeps 6 significant digits, which can print a
+    deadline as one below or above another it is compared with (#1577)."""
+    short = f"{value:g}"
+    return short if float(short) == value else repr(value)
+
+
+def _flag_seconds(value: float) -> str | None:
+    """A deadline flag word that the hook keeps at ``value`` or above, or
+    ``None`` when there is none.
+
+    The hook re-spells a deadline flag with :func:`format_seconds` (15
+    significant digits) before its build reads it, and refresh writes it back
+    the same way, so only a word in those digits survives both. The nearest
+    one is used unless it reads back below ``value``, which brings the warning
+    back once applied (#1577); then the next one up. Near the largest double
+    both can read back as infinity, which the build refuses."""
+    nearest = format_seconds(value)
+    if _keeps(nearest, value):
+        return nearest
+    # A context of its own: the caller's could trap or round differently.
+    up = Context(prec=15, rounding=ROUND_CEILING).plus(Decimal.from_float(value))
+    word = format_seconds(float(up))
+    return word if _keeps(word, value) else None
+
+
+def _keeps(word: str, value: float) -> bool:
+    """Whether the hook, reading *word* and spelling it back, keeps ``value`` or more."""
+    kept = float(word)
+    return math.isfinite(kept) and kept >= value and format_seconds(kept) == word
+
+
 def _hook_deadline_advice(advice: Any, name: str, flag: str, seconds: float) -> str | None:
     """Edit-the-handler advice when the command's *flag* sets the deadline in effect."""
     if not (isinstance(advice, _HookAdvice) and advice.hook_route):
         return None
     if name not in advice.command_deadlines:
         return None
+    word = _flag_seconds(seconds)
+    if word is None:
+        return (
+            f"lower surfacing.timeout_seconds, then run doctor again for a {flag} value: "
+            f"{flag} in the STM hook command at {advice.location} (Claude Code user "
+            f"settings) cannot carry {_exact_seconds(seconds)}s, and its timeout options "
+            f"override an exported {name}"
+        )
     return (
-        f"set {flag} to {seconds:g} in the STM hook command at {advice.location} "
+        f"set {flag} to {word} in the STM hook command at {advice.location} "
         f"(Claude Code user settings); its timeout options override an exported {name}"
     )
 
@@ -13273,8 +13320,9 @@ def doctor(
                             "hook_daemon_timeout",
                             "hook daemon timeout",
                             "WARN",
-                            f"configured {hook_current:g}s; outer hook deadline truncates the "
-                            f"inner surfacing budget (need >= {hook_recommended:g}s)",
+                            f"configured {_exact_seconds(hook_current)}s; outer hook deadline "
+                            "truncates the inner surfacing budget "
+                            f"(need >= {_exact_seconds(hook_recommended)}s)",
                             _hook_deadline_advice(
                                 hook_advice,
                                 _HOOK_DAEMON_TIMEOUT_ENV,
@@ -13282,14 +13330,15 @@ def doctor(
                                 hook_recommended,
                             )
                             or "export MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS="
-                            f"{hook_recommended:g}",
+                            f"{_exact_seconds(hook_recommended)}",
                         )
                     else:
                         check(
                             "hook_daemon_timeout",
                             "hook daemon timeout",
                             "PASS",
-                            f"configured {hook_current:g}s >= required {hook_recommended:g}s",
+                            f"configured {_exact_seconds(hook_current)}s >= required "
+                            f"{_exact_seconds(hook_recommended)}s",
                         )
 
     # Last check: bare env construction — what `mms hook` and the daemon see.
