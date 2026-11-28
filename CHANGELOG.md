@@ -13,6 +13,10 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- The Toolgraph policy gateway guide adds a section on giving each agent role
+  its own tool set: one bundle, config file and STM registration per role. It
+  says that the registration, not the caller, carries the role, and which STM
+  stores the roles still share. `docs/use-cases.md` links it (#1584).
 - `MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL=true` adds
   `_meta: {"anthropic/alwaysLoad": true}` to `stm_surfacing_feedback` only.
   Claude Code reads the key as "load this tool upfront" instead of deferring it
