@@ -131,8 +131,9 @@ copy. In each copy set `toolgraph.agent_id` to the role and
 role as `agent` and `profile: "strict"`, and
 `mms gateway explain policy-gateway::publish_note --config <file>` looks up
 that role's decision for one tool. Keep one file per role rather than overriding
-the agent or bundle with environment variables: `status` and `explain` read
-the file as written.
+the agent or bundle with environment variables: `status` and `explain` apply
+only the variables in their own environment, so an override set in a
+registration's `env` shows up only when you run them with it.
 
 Register STM once per role, in that role's own client configuration. For
 example, `mms register --config <file> --client json` in a role's project
@@ -144,9 +145,9 @@ points at its role's file, then restart each client and confirm in each role's
 session that the proxied tools listed are only that role's (STM's own `stm_*`
 tools appear alongside them). With the quickstart grants, the reviewer's call
 to `demo__publish_note` is refused and the implementer's succeeds.
-`mms gateway status` reads only the file, so it cannot show an
-override that reaches STM from the client's environment, in any of its forms
-(#1583). The session checks verify behavior, not which file was loaded: two
+`mms gateway status` sees the environment it runs in, not the one the client
+starts STM with, so it does not show an override that reaches STM only from
+the client's environment. The session checks verify behavior, not which file was loaded: two
 bundles with the same decisions pass them alike. To confirm the artifact,
 compare the bundle digest `stm_admin(action="proxy_health")` reports in the
 session (with the observability tools enabled, as in step 3) against the
