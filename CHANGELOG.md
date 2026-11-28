@@ -182,7 +182,7 @@ changes inline only. See the deprecation policy in
   signal-shutdown tests showed no such cleanup error, so their outcome is the
   same there.
 - `mms doctor`'s `hook daemon timeout` advice no longer names a deadline below
-  the one it requires (issue #1577). The row printed the required deadline with 6
+  the one it requires (#1593, issue #1577). The row printed the required deadline with 6
   significant digits, so a requirement such as `1234561.5` s was advised as
   `1.23456e+06`, and applying it brought the warning back. The detail and the
   exported variable now print the deadline exactly. A
