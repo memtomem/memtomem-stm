@@ -106,6 +106,19 @@ changes inline only. See the deprecation policy in
   (`mms daemon start`/`status`/`restart`/`stop`, `mms init`/`register`,
   `mms doctor`, `mms status`/`list`/`health`, `mms stats`) keep their
   existing handling of an invalid value; that was not re-measured here.
+- The proxy's deadline fields must be finite, as `surfacing.timeout_seconds`
+  now is (issue #1560): per upstream `connect_timeout_seconds`,
+  `call_timeout_seconds` and `overall_deadline_seconds`, and
+  `lock_timeout_seconds`, `llm_timeout_seconds`, `toolgraph.timeout_seconds`
+  and `relevance_scorer.embedding_timeout`.
+  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is now
+  refused for each of them; it was accepted before (for `call_timeout_seconds`
+  only when `overall_deadline_seconds` was `inf` too). `nan` and `-inf` were
+  already refused and now report `finite_number`. Measured with
+  `MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS=inf`, the MCP server exits 1
+  (it started before); with `"lock_timeout_seconds": Infinity` in the file,
+  `mms config validate` and `mms tune` exit 1 (exit 0 before). An invalid
+  value is handled as any other invalid proxy config is.
 - `mms project show NAME` now points to `mms project list` when `NAME` is
   unknown (#1556, issue #1553).
   **Behavior change**: the unknown-name error on stderr gains
