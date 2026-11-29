@@ -1784,8 +1784,8 @@ class TestGatewayModeUnderEnvironment:
         "so the policy bundle is not adopted: a server starting with this config and environment"
     )
     RUNS_WITHOUT = (
-        " runs without a Toolgraph bundle policy, and a running one keeps its previous bundle "
-        "snapshot only if it has one."
+        " runs without a Toolgraph bundle policy, and a running one that reloads into the same "
+        "mismatch keeps its previous bundle snapshot only if it has one."
     )
 
     @staticmethod
@@ -2202,6 +2202,36 @@ class TestGatewayModeUnderEnvironment:
         assert f"{self.UNEXPANDABLE}{Path(raw)}: RuntimeError; no publish target is named." in (
             output
         )
+
+    def test_an_override_prints_before_the_strict_bundle_probe(self, tmp_path, monkeypatch):
+        """A slow strict probe must not hold back lines that do not depend on it (#1607)."""
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-bundle.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+        events: list[str] = []
+        real_stat, real_echo = os.stat, proxy_cli.click.echo
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(env_bundle):
+                events.append("probe")
+            return real_stat(path, *args, **kwargs)
+
+        def echo(message=None, *args, **kwargs):
+            # Styled when colour is on, so match by content, not prefix.
+            text = str(message)
+            events.append(
+                "Applied" if "Applied" in text else "Warning:" if "Warning:" in text else ""
+            )
+            return real_echo(message, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+        monkeypatch.setattr(proxy_cli.click, "echo", echo)
+
+        output = self._run(config).output
+
+        assert f"{self.NO_BUNDLE}{env_bundle}; {self.REFUSE}" in output
+        assert events.index("probe") > events.index("Applied")
+        assert events.index("probe") > events.index("Warning:")
 
     def test_a_directory_at_the_strict_bundle_path_is_named_as_one(self, tmp_path, monkeypatch):
         config, _ = _gateway_file(tmp_path)
@@ -3296,7 +3326,7 @@ def test_a_non_strict_startup_with_mismatched_profiles_runs_without_the_bundle(
     """
     manager, path, tool = _manager(tmp_path, profile=profile)
     manager._config.toolgraph.query_profile = "strict"
-    _write_bundle(path, _bundle(tool))
+    _write_bundle(path, _bundle(tool, profile=profile.value))
 
     with caplog.at_level(logging.WARNING, logger=manager_mod.__name__):
         manager._refresh_toolgraph_bundle(force=True, startup=True)

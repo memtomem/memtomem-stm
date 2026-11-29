@@ -2037,12 +2037,13 @@ class _GatewayBundlePath(NamedTuple):
 
 
 def _gateway_expand_bundle_path(raw: Path) -> _GatewayBundlePath:
-    """Expand the bundle path for display, without touching the filesystem.
+    """Expand the bundle path for display, without a ``stat()`` of it.
 
     The ``expanduser()`` half of ``_gateway_bundle_path``'s barrier: an unknown
-    ``~user`` raises ``RuntimeError``, which is named by type only. No
-    ``stat()``, so a display-only caller holding the config write lock does
-    not wait on an unresponsive mount (#1607).
+    ``~user`` raises ``RuntimeError``, which is named by type only. Expansion
+    may consult the account database, but never the bundle path itself, so a
+    display-only caller holding the config write lock does not wait on an
+    unresponsive mount there (#1607).
     """
     try:
         expanded = raw.expanduser()
@@ -2343,7 +2344,8 @@ def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
                 "toolgraph.query_profile does not match exposure.profile, so the policy "
                 "bundle is not adopted: a server starting with this config and "
                 f"environment{disabled} runs without a Toolgraph bundle policy, and a "
-                "running one keeps its previous bundle snapshot only if it has one."
+                "running one that reloads into the same mismatch keeps its previous "
+                "bundle snapshot only if it has one."
             ],
             False,
         )
@@ -2426,15 +2428,18 @@ def gateway_mode(
     )
     _save(path, data)
     config, overridden, unchecked = _gateway_written_config(path, config_path)
-    check = _GatewayModeCheck([], False) if config is None else _gateway_mode_check(config)
     # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
     # surrogateescaped byte, and the config write above has already landed.
     # The written path is named as the publish target only when the server is
     # known to take every written field from the file, so the strict check
-    # above looked at this same path. Display needs no ``stat()`` (#1607).
+    # looks at this same path. Display adds no ``stat()`` (#1607); the strict
+    # check's own probe runs before ``Applied`` only when its result decides
+    # the publish target, so an override still prints first.
+    check: _GatewayModeCheck | None = None
     publish = ""
     unexpandable = None
-    if unchecked is None and not overridden:
+    if config is not None and unchecked is None and not overridden:
+        check = _gateway_mode_check(config)
         target = _gateway_expand_bundle_path(target_bundle)
         if target.path is None:
             # Under strict the refusal already names the path.
@@ -2463,6 +2468,8 @@ def gateway_mode(
             f"{_warn('Warning:')} {_disp(unexpandable)}; no publish target is named.",
             err=True,
         )
+    if check is None:
+        check = _gateway_mode_check(config)
     for warning in check.warnings:
         click.echo(f"{_warn('Warning:')} {warning}", err=True)
 

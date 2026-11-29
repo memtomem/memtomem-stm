@@ -73,8 +73,9 @@ warns if it finds no usable file at the bundle path (naming a directory as
 one) or if `toolgraph.query_profile` differs from `exposure.profile`, because
 a server would refuse to start. Under `review` or `explore` bundle mode it
 warns about a profile mismatch too: the bundle is not adopted, so a server
-starting with that configuration runs without a Toolgraph bundle policy and a
-running one keeps its previous bundle snapshot only if it has one. With the
+starting with that configuration runs without a Toolgraph bundle policy, and a
+running one that reloads into the same mismatch keeps its previous bundle
+snapshot only if it has one. With the
 proxy disabled, these warnings say the startup consequence applies once it is
 enabled. A bundle path whose `~user` cannot be resolved is not named as a
 publish target. Outside `strict` the path is only expanded for display, not
