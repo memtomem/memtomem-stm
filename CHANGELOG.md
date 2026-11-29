@@ -186,6 +186,14 @@ changes inline only. See the deprecation policy in
   can start a fresh session. Outside a shutdown the session also closes now:
   before, an owner cancelled this way left its session serving until the next
   lifecycle op abandoned it.
+- A proxy configuration that fails validation beside a very long
+  `MEMTOMEM_STM_PROXY__…` variable name no longer ends `mms tune` or
+  `mms stats` in a `RecursionError` traceback and, under `--json`, an empty
+  stdout (issue #1595). The hint that names the variable behind a failure
+  walks one level per `__` segment; where that runs out of stack, the failure
+  is now reported without the hint. Reproduced with names of 20,000 and
+  40,000 segments on Python 3.12. Other code that walks a name or a config
+  entry that deep is unchanged.
 - A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
   arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
@@ -195,9 +203,12 @@ changes inline only. See the deprecation policy in
   the gateway commands read the environment the way the server starts, and the
   first value settings fails on is the too-deep one, they say "nested too
   deeply to parse" and name the candidate variables, never a value.
-  Recursion while settings merges two values that each pass is still not
-  guarded (issue #1595); the pair that issue reports, two values each deeper
-  than the limit, is now refused value by value before any merge. A refused
+  The pair issue #1595 reports, two values each deeper than the limit, is
+  refused value by value before any merge. Recursion while settings merges
+  two sources is still not guarded. It has been reproduced with a very long
+  variable name in the environment that overlaps, level for level, an
+  `_env_file=` or a `proxy=` argument passed in code; the only `proxy=`
+  argument `mms` passes sets `config_path`. A refused
   bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
   writing command run without `--config` writes the default file, as for any
   other refused block (issue #1596).

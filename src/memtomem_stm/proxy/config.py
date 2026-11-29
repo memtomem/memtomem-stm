@@ -868,11 +868,19 @@ def _env_override_hint(
     if not overlay.scoped:
         return ""  # hand-built overlay: fragment honored, nothing to measure
     merged_errors = exc.errors()
-    memo_key = _hint_memo_key(overlay, file_data, merged_errors)
-    cached = _hint_memo.get(memo_key)
-    if cached is not None:
-        return cached
-    hint = _attribute_env_overrides(overlay, merged_errors, file_data)
+    # The fragment nests one level per ``__`` segment of a variable name, and
+    # the measuring below walks it recursively. The hint is only a suffix on a
+    # warning, so running out of stack here names nothing instead of replacing
+    # the load's own failure with a traceback.
+    try:
+        memo_key = _hint_memo_key(overlay, file_data, merged_errors)
+        cached = _hint_memo.get(memo_key)
+        if cached is not None:
+            return cached
+        hint = _attribute_env_overrides(overlay, merged_errors, file_data)
+    except RecursionError:
+        logger.debug("Env override hint skipped: recursion limit reached")
+        return ""
     _hint_memo.clear()  # size-1: the loader retries one failing state
     _hint_memo[memo_key] = hint
     return hint
