@@ -56,7 +56,7 @@ from memtomem_stm.config import HookCompressionConfig, load_env_stm_config
 from memtomem_stm.daemon.protocol import OP_SURFACE, PROTOCOL_VERSION
 from memtomem_stm.surfacing.config import SurfacingConfig
 from memtomem_stm.surfacing.engine import SurfacingEngine
-from helpers import set_home
+from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on, set_home
 
 
 @pytest.fixture(autouse=True)
@@ -2648,33 +2648,42 @@ def test_cli_decodes_stdin_as_utf8_under_a_cp1252_locale(monkeypatch: pytest.Mon
     assert seen == [payload]
 
 
-_NESTED_DEPTH = 100_000
+def _marked_payload_bytes() -> bytes:
+    """A hook payload the injected decoder refuses (see ``exhaust_decoder_on``)."""
+    doc = {"hook_event_name": "PostToolUse", "tool_name": "Read", "note": DECODER_EXHAUSTED_MARKER}
+    return json.dumps(doc).encode()
 
 
-def _nested_payload_bytes() -> bytes:
-    """A hook payload that is well-formed JSON nested past the decoder's limit."""
-    nested = "[" * _NESTED_DEPTH + "]" * _NESTED_DEPTH
-    return ('{"hook_event_name": "PostToolUse", "tool_name": "Read", "x": ' + nested + "}").encode()
-
-
-def test_read_payload_too_deeply_nested_is_none():
-    # json.loads raises RecursionError here, which is not a ValueError: it must
-    # read as a malformed payload like any other (#1349).
+def test_read_payload_too_deeply_nested_is_none(monkeypatch: pytest.MonkeyPatch):
+    # A payload nested past the decoder's limit makes json.loads raise
+    # RecursionError, which is not a ValueError; it must read as a malformed
+    # payload like any other (#1349). The depth that does it is platform
+    # dependent, so the error is injected.
     import io
 
-    assert _read_payload(io.TextIOWrapper(io.BytesIO(_nested_payload_bytes()))) is None
+    def stream() -> io.TextIOWrapper:
+        return io.TextIOWrapper(io.BytesIO(_marked_payload_bytes()))
+
+    assert _read_payload(stream()) is not None  # control: decodes without the injection
+    exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
+    assert _read_payload(stream()) is None
 
 
 def test_cli_too_deeply_nested_stdin_passes_through_without_a_traceback(
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
+    orchestrate = AsyncMock(return_value={})
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._orchestrate", orchestrate)
+    exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
+
     with caplog.at_level(logging.DEBUG):
         result = CliRunner().invoke(
-            cli, ["hook", "--host", "claude"], input=_nested_payload_bytes()
+            cli, ["hook", "--host", "claude"], input=_marked_payload_bytes()
         )
 
     assert result.exit_code == 0
     assert json.loads(result.stdout) == {}
+    orchestrate.assert_not_called()
     # Under pytest the root logger already has handlers, so the hook's own stderr
     # handler is not installed; the records are what the hook would print.
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []

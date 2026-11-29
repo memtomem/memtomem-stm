@@ -61,6 +61,7 @@ from memtomem_stm.proxy.toolgraph_provider import (
     ToolgraphUnreachableError,
     _parse_text_verdict,
 )
+from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on
 
 # Real stdio MCP child (mirrors tests/_fake_memtomem_server.py usage).
 _FAKE_TOOLGRAPH = Path(__file__).resolve().parent / "_fake_toolgraph_server.py"
@@ -525,11 +526,13 @@ class TestParseTextVerdict:
         # TextContent.text=None degrades to "" → unparseable → None
         assert _parse_text_verdict(_text_result(None)) is None
 
-    def test_too_deeply_nested_json_returns_none(self):
-        # Well-formed JSON past the decoder's depth raises RecursionError, which
-        # is not a ValueError; it must read as unparseable like any other (#1349).
-        depth = 100_000
-        text = '{"agent": ' + "[" * depth + "]" * depth + "}"
+    def test_too_deeply_nested_json_returns_none(self, monkeypatch):
+        # JSON past the decoder's depth raises RecursionError, which is not a
+        # ValueError; it must read as unparseable like any other (#1349). The
+        # depth that does it is platform dependent, so the error is injected.
+        text = json.dumps({"agent": "a", "note": DECODER_EXHAUSTED_MARKER})
+        assert _parse_text_verdict(_text_result(text)) is not None  # control
+        exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
         assert _parse_text_verdict(_text_result(text)) is None
 
 
@@ -1057,12 +1060,26 @@ class TestToolgraphConsultWiring:
 
     # A verdict nested too deeply to decode is a protocol error, so it rides
     # on_protocol_error instead of escaping start() as a RecursionError (#1349).
-    # The call log pins where it lands: the #494 empty probe answers normally and
-    # the full consult of both candidates carries the nesting.
+    # The fake's `nested` profile returns a valid verdict carrying the marker,
+    # and the decoder is made to raise on it (the depth that exhausts it is
+    # platform dependent). The call log pins where it lands: the #494 empty
+    # probe is unmarked and the full consult of both candidates is marked.
 
     _PROBE_THEN_FULL = ["eligible_tools:0", "eligible_tools:2"]
 
-    async def test_nested_verdict_open_degrades(self, tmp_path):
+    async def test_nested_verdict_is_valid_without_the_injection(self, tmp_path):
+        # Control: the marked verdict itself is well-formed, so the three tests
+        # below fail only through the injected RecursionError.
+        mgr, _ = _tg_manager(tmp_path, query_profile="nested", on_protocol_error="open")
+        try:
+            await mgr._consult_toolgraph()
+            assert mgr._toolgraph_degraded is False
+            assert [i.prefixed_name for i in mgr.get_proxy_tools()] == ["srv__read_file"]
+        finally:
+            await mgr.stop()
+
+    async def test_nested_verdict_open_degrades(self, tmp_path, monkeypatch):
+        exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
         call_log = tmp_path / "calls.txt"
         mgr, _ = _tg_manager(
             tmp_path,
@@ -1084,7 +1101,8 @@ class TestToolgraphConsultWiring:
         finally:
             await mgr.stop()
 
-    async def test_nested_verdict_closed_withholds_all(self, tmp_path):
+    async def test_nested_verdict_closed_withholds_all(self, tmp_path, monkeypatch):
+        exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
         call_log = tmp_path / "calls.txt"
         mgr, _ = _tg_manager(
             tmp_path,
@@ -1100,7 +1118,8 @@ class TestToolgraphConsultWiring:
         finally:
             await mgr.stop()
 
-    async def test_nested_verdict_fail_start_aborts_public_start(self, tmp_path):
+    async def test_nested_verdict_fail_start_aborts_public_start(self, tmp_path, monkeypatch):
+        exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
         call_log = tmp_path / "calls.txt"
         mgr, _ = _tg_manager(  # on_protocol_error defaults fail_start
             tmp_path, query_profile="nested", env={"FAKE_TG_CALL_LOG": str(call_log)}
