@@ -67,8 +67,9 @@ tool decision without calling the upstream. `--apply` then reads what it
 wrote with the `MEMTOMEM_STM_PROXY*` environment applied, names any written
 field the environment overrides, and — when that effective config is `strict`
 with the proxy on and bundle-mode Toolgraph — warns if the bundle is missing,
-because the next server start will fail closed. A `query_profile` /
-`exposure.profile` mismatch is reported first, as `gateway status` does.
+because the next server start will fail closed. Under the same proxy and
+Toolgraph conditions it also reports a `query_profile` / `exposure.profile`
+mismatch, first, and still checks the bundle path after it.
 Bundle changes gate proxied calls immediately; restart STM/the MCP client to
 refresh which tools appear in the external MCP `tools/list`. See the
 [Toolgraph Policy Gateway guide](../guides/toolgraph-policy-gateway.md) for the

@@ -1562,18 +1562,30 @@ def test_gateway_mode_survives_a_bundle_path_that_cannot_expand(tmp_path, monkey
     )
 
 
-def test_gateway_mode_names_the_mismatch_before_a_directory_bundle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["missing-env-bundle", "directory"])
+def test_gateway_mode_reports_a_mismatch_and_a_bundle_problem_together(tmp_path, monkeypatch, kind):
+    # Startup stats the path before comparing profiles, so fixing the
+    # mismatch alone would still leave strict unable to start.
     set_home(monkeypatch, tmp_path)
     config = _mode_file(tmp_path)
-    directory = tmp_path / "bundle-dir"
-    directory.mkdir()
     monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "review")
+    if kind == "directory":
+        target = tmp_path / "bundle-dir"
+        target.mkdir()
+        argv = ["--bundle", str(target)]
+    else:
+        target = tmp_path / "env-missing.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(target))
+        argv = ["--bundle", str(_published(tmp_path))]
 
-    result = _mode_apply(config, "strict", "--bundle", str(directory))
+    result = _mode_apply(config, "strict", *argv)
 
     assert result.exit_code == 0, result.output
-    assert f"{_MISMATCH}; {_STRICT_REFUSES}" in result.stderr
-    assert "no policy bundle exists" not in result.stderr
+    mismatch = f"{_MISMATCH}; {_STRICT_REFUSES}"
+    path_warning = f"no policy bundle exists at {target}; {_STRICT_MISSING}"
+    assert mismatch in result.stderr
+    assert path_warning in result.stderr
+    assert result.stderr.index(mismatch) < result.stderr.index(path_warning)
 
 
 def test_gateway_mode_treats_a_directory_bundle_as_missing(tmp_path, monkeypatch):

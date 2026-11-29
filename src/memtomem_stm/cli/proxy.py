@@ -2436,13 +2436,15 @@ def _gateway_mode_report(
             else "bundle enforcement is unavailable until it is fixed"
         )
         _gateway_mode_warn(f"{error}; {consequence}.")
-    elif not strict:
+    if not strict:
         return
-    elif error is not None:
+    # The path is checked whether or not the profiles match: startup stats it
+    # first, so aligning the profiles alone does not let strict start.
+    if bundle.error is not None:
         _gateway_mode_warn(
             missing
             if bundle.missing
-            else f"{error}; strict mode will refuse to start until it is fixed."
+            else f"{bundle.error}; strict mode will refuse to start until it is fixed."
         )
     elif bundle.st_mode is not None and stat.S_ISDIR(bundle.st_mode):
         # Startup's read of a directory fails, and strict refuses on it.

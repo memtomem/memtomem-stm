@@ -662,9 +662,10 @@ configuration. After the write, `mode` reads the file with the
 any field it wrote that the environment overrides. When that effective config
 runs the proxy with bundle-mode Toolgraph under `strict`, it warns that a
 missing bundle makes the next server start fail closed until Toolgraph
-publishes it; a `query_profile` / `exposure.profile` mismatch is reported
-under any profile. `mode` and `status` report a mismatch before a bundle
-problem, while startup checks the bundle path first.
+publishes it. Under the same proxy and Toolgraph conditions, a
+`query_profile` / `exposure.profile` mismatch is reported under any profile,
+before the bundle path check, which `mode` still runs: startup checks the path
+first, so fixing the mismatch alone does not let `strict` start.
 
 With `source: "stdio"`, enabling the block makes the graph's backend a startup
 prerequisite. The four `on_*` knobs choose the posture when the consult
