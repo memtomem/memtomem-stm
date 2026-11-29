@@ -825,8 +825,14 @@ class McpClientSearchAdapter:
                 if isinstance(exc, asyncio.CancelledError) and not self._stopped:
                     self._cancelled_start_failure = cleanup_exc
                 logger.debug("Error during MCP client start() cleanup", exc_info=True)
-            self._stack = None
-            self._session = None
+            finally:
+                # Also when the rollback itself is cancelled: an exit stack
+                # calls every exit before re-raising, so nothing is left to
+                # close (though the exit that raised may have been cut short),
+                # and leaving it set would hand the owner's cancellation path
+                # an emptied stack to report as closed.
+                self._stack = None
+                self._session = None
             raise
 
     def _open_transport(self):  # noqa: ANN201

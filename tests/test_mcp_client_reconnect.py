@@ -1896,6 +1896,43 @@ class TestOwnerTaskLifecycle:
         assert record.get("exited_ids") == [entered_id]
 
     @pytest.mark.asyncio
+    async def test_a_cancelled_start_rollback_is_not_reported_as_an_in_task_close(
+        self, monkeypatch, caplog
+    ):
+        """A cancel mid-start rolls the start back. When that rollback is itself
+        cut short by the counted cancellation (anyio 4.16), the start must still
+        drop its stack, or the owner's cancellation path takes the emptied
+        stack and logs a close that did not run to its end."""
+        record: dict = {"init_gate": asyncio.Event()}  # never set: start parks
+        adapter = self._adapter(monkeypatch, record)
+        original_aexit = _TrackingTransport.__aexit__
+
+        async def anyio_like_aexit(self, *args):
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            return await original_aexit(self, *args)
+
+        monkeypatch.setattr(_TrackingTransport, "__aexit__", anyio_like_aexit)
+        starter = asyncio.create_task(adapter.start())
+        for _ in range(50):
+            if record.get("enters"):
+                break
+            await asyncio.sleep(0)
+        owner = adapter._owner_task
+        assert owner is not None and record.get("enters") == 1
+
+        with caplog.at_level("INFO", logger="memtomem_stm.surfacing.mcp_client"):
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=1.0)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(starter, timeout=1.0)
+        assert adapter._stack is None
+        assert not [r for r in caplog.records if "in-task" in r.getMessage()]
+        await adapter.stop()
+
+    @pytest.mark.asyncio
     async def test_owner_crash_recovers_without_hanging(self, monkeypatch):
         """An owner lost to an outside cancellation closes its own contexts
         (#1571), and the next RPC brings surfacing back on a fresh owner and

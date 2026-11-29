@@ -311,7 +311,11 @@ def _ltm_child(pid: int) -> int | None:
     path with spaces in it still matches."""
     for child in _children(pid):
         command = subprocess.run(
-            ["ps", "-o", "args=", "-p", str(child)], capture_output=True, text=True, timeout=10.0
+            # ``-ww``: never truncate to a terminal width (``COLUMNS``, procps).
+            ["ps", "-ww", "-o", "args=", "-p", str(child)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
         ).stdout.strip()
         if command.endswith(f" -u {_FAKE_UPSTREAM}"):
             return child
