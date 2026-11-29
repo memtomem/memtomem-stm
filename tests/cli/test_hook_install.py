@@ -215,12 +215,12 @@ def test_install_owns_every_command_it_writes(
     if policy is None:
         assert owned.settings == PartialHostRuntimePolicy()
     else:
-        written = policy.normalized()
+        words = policy.hook_args()
         assert owned.settings == PartialHostRuntimePolicy(
-            use_daemon=written.use_daemon,
-            surfacing_timeout_seconds=written.surfacing_timeout_seconds,
-            daemon_timeout_seconds=written.daemon_timeout_seconds,
-            persist_query_text=written.persist_query_text,
+            use_daemon=policy.use_daemon,
+            surfacing_timeout_seconds=float(words[2]),
+            daemon_timeout_seconds=float(words[4]),
+            persist_query_text=policy.persist_query_text,
         )
 
 
@@ -3114,13 +3114,14 @@ def test_install_refuses_a_surfacing_timeout_the_hook_command_cannot_carry(
 
 def test_install_still_writes_a_large_surfacing_timeout_that_reads_back(redirect) -> None:
     """Positive control for the refusal above: ``1e308`` survives
-    ``format_seconds`` as a finite number, so it is written."""
+    ``format_seconds`` as a finite number, so it is written. ``1e308 + 1``
+    is ``1e308`` in floats, so the daemon word is the next one up (#1594)."""
     path = redirect("claude")
 
     result = _install("claude", "--surfacing-timeout", "1e308", "--apply")
 
     assert result.exit_code == 0, result.output
-    assert _deadlines(_claude_commands(path)[0]) == ("1e+308", "1e+308")
+    assert _deadlines(_claude_commands(path)[0]) == ("1e+308", "1.00000000000001e+308")
 
 
 @pytest.mark.parametrize(

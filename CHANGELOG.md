@@ -209,6 +209,27 @@ changes inline only. See the deprecation policy in
   deadline that 6 significant digits do not print exactly. Flag advice is now
   spelled with up to 15 significant digits and no exponent below `1e+15`, so
   `1e+06` reads `1000000`. The hook's own handling of its flags is unchanged.
+- The hook's daemon deadline keeps its one-second grace above the surfacing
+  deadline in the words its settings build reads (#1600, issue #1594). The grace
+  was added before both deadlines were spelled with 15 significant digits, and
+  each spelling rounds on its own, so the two could build slightly less than a
+  second apart at any size (`3.004857197904855` left `0.99999999999999` s), and
+  from about `1e14` s substantially less: a surfacing flag of
+  `99999999999999.5` left 0.5 s, and `327321033192103.5` built both deadlines
+  as `327321033192104`. The daemon
+  deadline is now raised from the spelled surfacing deadline, to the next
+  15-digit word up when the nearest one reads back short, and reads back above
+  it, except beside `1.79769313486231e+308`, the largest word that reads back as
+  finite, where the two stay equal. `mms hook install` writes the same daemon
+  word the hook builds from those inputs.
+  **Behavior change**: a daemon word raised to the grace can change in its last
+  digit, either way, and a large one by more: `1e308` now installs
+  `--daemon-timeout-seconds 1.00000000000001e+308` instead of `1e+308`; a
+  surfacing deadline of `0.123456789012344` gives `1.12345678901235`, not
+  `1.12345678901234`; one of `1.0020000000000049` gives `2.002`, not
+  `2.00200000000001`. A configured daemon deadline whose own word already
+  keeps the grace is written as that word, even where the old code wrote
+  another (daemon `2.002` beside that surfacing deadline stays `2.002`).
 - `mms doctor` no longer aborts with `OverflowError` when the surfacing deadline
   is above about `9e307` seconds (#1575, issue #1561). Rounding the hook deadline it
   requires up to 0.5 s doubled the value, which overflowed; a value that large

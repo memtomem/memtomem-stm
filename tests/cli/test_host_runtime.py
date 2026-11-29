@@ -75,12 +75,14 @@ def _isolated_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_fresh_policy_uses_effective_timeout_and_orders_hook_deadline() -> None:
     policy = resolve_host_runtime_policy()
+    # The resolved settings as configured; the written words carry the grace.
     assert policy == HostRuntimePolicy(
         use_daemon=True,
         surfacing_timeout_seconds=3.0,
-        daemon_timeout_seconds=4.0,
+        daemon_timeout_seconds=2.5,
         persist_query_text=False,
     )
+    assert policy.hook_args()[2:5] == ["3", "--daemon-timeout-seconds", "4"]
 
 
 def test_cli_timeout_wins_over_existing_and_existing_wins_over_config(
@@ -102,7 +104,29 @@ def test_cli_timeout_wins_over_existing_and_existing_wins_over_config(
         use_daemon=True,
         surfacing_timeout_seconds=30.0,
     )
-    assert explicit == HostRuntimePolicy(True, 30.0, 31.0, True)
+    assert explicit == HostRuntimePolicy(True, 30.0, 20.0, True)
+    assert explicit.hook_args()[2:5] == ["30", "--daemon-timeout-seconds", "31"]
+
+
+def test_install_raises_the_configured_daemon_deadline_from_the_spelled_surfacing_word(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The resolver hands ``hook_args`` the configured daemon deadline, not one
+    # already raised against the unrounded surfacing value: install then writes
+    # the word the hook builds from the same inputs (#1594).
+    monkeypatch.setenv("MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS", "1")
+    policy = resolve_host_runtime_policy(surfacing_timeout_seconds=1.0020000000000049)
+
+    words = policy.hook_args()
+
+    overlay = runtime_env_overrides(
+        use_daemon=None,
+        surfacing_timeout_seconds="1.0020000000000049",
+        daemon_timeout_seconds="1",
+        persist_query_text=None,
+    )
+    assert (words[2], words[4]) == ("1.002", "2.002")
+    assert (overlay[_SURFACING_WORD], overlay[_DAEMON_WORD]) == ("1.002", "2.002")
 
 
 def test_an_inline_env_prefix_is_not_a_registration_install_reads() -> None:
@@ -165,6 +189,111 @@ def test_runtime_overlay_ignores_invalid_values_and_normalizes_deadline() -> Non
         )
         == {}
     )
+
+
+_SURFACING_WORD = "MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS"
+_DAEMON_WORD = "MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS"
+
+# The hook's daemon deadline must sit a grace second above the surfacing
+# deadline *as the build reads them*: both words are spelled with 15
+# significant digits, each rounding on its own (#1594).
+_GRACE_ROWS = [
+    # (surfacing, daemon, surfacing word, daemon word)
+    # The issue's rows: the grace rounded down to 0.5 s, then to nothing.
+    ("99999999999999.5", "1", "99999999999999.5", "100000000000001"),
+    ("327321033192103.5", "1", "327321033192104", "327321033192105"),
+    # The grace counted from the spelled surfacing word, not the parsed value.
+    ("3.004857197904855", "1", "3.00485719790486", "4.00485719790486"),
+    # ``1e308 + 1.0 == 1e308``: the next word up, never an equal one.
+    ("1e308", "1", "1e+308", "1.00000000000001e+308"),
+    # Controls: words that already keep the grace do not move.
+    ("1.3", "1", "1.3", "2.3"),
+    ("9.99999999999995", "1", "9.99999999999995", "11"),
+    ("3", "10", "3", "10"),
+]
+
+
+@pytest.mark.parametrize(("surfacing", "daemon", "surfacing_word", "daemon_word"), _GRACE_ROWS)
+def test_the_overlay_keeps_the_grace_on_the_words_it_writes(
+    surfacing: str, daemon: str, surfacing_word: str, daemon_word: str
+) -> None:
+    overrides = runtime_env_overrides(
+        use_daemon=None,
+        surfacing_timeout_seconds=surfacing,
+        daemon_timeout_seconds=daemon,
+        persist_query_text=None,
+    )
+
+    assert (overrides[_SURFACING_WORD], overrides[_DAEMON_WORD]) == (surfacing_word, daemon_word)
+    built_surfacing, built_daemon = float(surfacing_word), float(daemon_word)
+    assert built_daemon >= built_surfacing + 1.0
+    assert built_daemon > built_surfacing
+
+
+@pytest.mark.parametrize(("surfacing", "daemon", "surfacing_word", "daemon_word"), _GRACE_ROWS)
+def test_install_writes_the_daemon_word_the_hook_builds(
+    surfacing: str, daemon: str, surfacing_word: str, daemon_word: str
+) -> None:
+    policy = HostRuntimePolicy(
+        use_daemon=True,
+        surfacing_timeout_seconds=float(surfacing),
+        daemon_timeout_seconds=float(daemon),
+    )
+
+    words = policy.hook_args()
+
+    assert (words[2], words[4]) == (surfacing_word, daemon_word)
+    # Reading the command back changes nothing: refresh writes the same words.
+    overlay = runtime_env_overrides(
+        use_daemon=None,
+        surfacing_timeout_seconds=words[2],
+        daemon_timeout_seconds=words[4],
+        persist_query_text=None,
+    )
+    assert (overlay[_SURFACING_WORD], overlay[_DAEMON_WORD]) == (surfacing_word, daemon_word)
+
+
+@pytest.mark.parametrize(
+    ("surfacing", "daemon", "surfacing_word", "daemon_word"),
+    [
+        # No finite word lies above this surfacing word (the next one up reads
+        # as infinity, which the build rejects): the equal pair stays.
+        ("1.79769313486231e308", "1", "1.79769313486231e+308", "1.79769313486231e+308"),
+        # A surfacing word that already reads as infinity: the words as before.
+        (
+            "1.7976931348623157e308",
+            "1",
+            "1.79769313486232e+308",
+            "1.79769313486232e+308",
+        ),
+        # A daemon deadline that already spells as infinity is passed through,
+        # for the build to reject under its own variable.
+        ("3", "1.7976931348623157e308", "3", "1.79769313486232e+308"),
+    ],
+)
+def test_the_overlay_never_steps_a_finite_word_to_infinity(
+    surfacing: str, daemon: str, surfacing_word: str, daemon_word: str
+) -> None:
+    overrides = runtime_env_overrides(
+        use_daemon=None,
+        surfacing_timeout_seconds=surfacing,
+        daemon_timeout_seconds=daemon,
+        persist_query_text=None,
+    )
+
+    assert (overrides[_SURFACING_WORD], overrides[_DAEMON_WORD]) == (surfacing_word, daemon_word)
+
+
+def test_install_writes_the_equal_pair_beside_the_largest_finite_word() -> None:
+    policy = HostRuntimePolicy(
+        use_daemon=True,
+        surfacing_timeout_seconds=1.79769313486231e308,
+        daemon_timeout_seconds=1.0,
+    )
+
+    words = policy.hook_args()
+
+    assert (words[2], words[4]) == ("1.79769313486231e+308", "1.79769313486231e+308")
 
 
 def test_mcp_policy_serializes_shared_daemon_contract() -> None:
@@ -419,6 +548,9 @@ def test_writable_seconds(value: float, expected: bool) -> None:
         (1.7976931348623157e308, 3.5, "surfacing.timeout_seconds"),
         (3.0, 1.7976931348623157e308, "hook.daemon_timeout_seconds"),
         (3.0, float("inf"), "hook.daemon_timeout_seconds"),
+        # ``nan`` compares false both ways, so it must not be lost to the grace
+        # floor on its way to the daemon word.
+        (3.0, float("nan"), "hook.daemon_timeout_seconds"),
     ],
 )
 def test_hook_args_refuses_a_deadline_the_hook_would_drop(
