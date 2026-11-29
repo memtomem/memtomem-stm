@@ -1,20 +1,24 @@
-"""A ``MEMTOMEM_STM_*`` value too deep for the JSON decoder (#1590).
+"""A ``MEMTOMEM_STM_*`` value nested too deeply to accept (#1590).
 
 It used to raise ``RecursionError`` out of every settings read, so ``mms``
 commands ended in a traceback and, under ``--json``, an empty stdout. It is now
-a ``SettingsError`` like any other value that cannot be decoded.
+a ``SettingsError`` like any other value that cannot be decoded, whether it is
+deeper than ``MAX_ENV_JSON_DEPTH`` or too deep for the decoder itself.
 
-Two ways in. The overlay tests pass real 100,000-deep payloads through
+Three ways in. The overlay tests pass real 100,000-deep payloads through
 ``collect_proxy_env_overrides(environ=...)``, which sets no process variable.
-Everything that reads the process environment injects the decoder's
-``RecursionError`` for a short marker instead: a real payload is 200,000
-characters, past the Windows environment-variable limit.
+Most tests that read the process environment inject the decoder's
+``RecursionError`` for a short marker instead: a 100,000-deep payload is
+200,000 characters, past the Windows environment-variable limit. The
+fixed-limit tests use real payloads one level past ``MAX_ENV_JSON_DEPTH``,
+short enough for a process variable.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -26,6 +30,7 @@ from memtomem_stm.cli._defaults import resolve_cli_config_path
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.config import STMConfig, load_env_stm_config
 from memtomem_stm.proxy.config import (
+    MAX_ENV_JSON_DEPTH,
     ProxyConfig,
     _rejected_env_error,
     collect_proxy_env_overrides,
@@ -119,6 +124,75 @@ def test_overlay_keeps_a_config_path_set_beside_a_value_too_deep(tmp_path):
     env = {LEAF: DEEP, "MEMTOMEM_STM_PROXY__CONFIG_PATH": str(other)}
 
     assert collect_proxy_env_overrides(env).fragment["config_path"] == str(other)
+
+
+def _nest(depth: int, kind: str = "list") -> str:
+    if kind == "dict":
+        return '{"k": ' * depth + "1" + "}" * depth
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize("kind", ["list", "dict"])
+@pytest.mark.parametrize("name", [LEAF, SERVER])
+def test_overlay_refuses_one_level_past_the_fixed_limit(name, kind):
+    at_limit = collect_proxy_env_overrides({name: _nest(MAX_ENV_JSON_DEPTH, kind)})
+    assert at_limit.too_deep == frozenset()
+
+    overlay = collect_proxy_env_overrides({name: _nest(MAX_ENV_JSON_DEPTH + 1, kind)})
+
+    assert overlay.too_deep == frozenset({name.lower()})
+
+
+def test_stm_config_refuses_a_real_value_past_the_fixed_limit(monkeypatch):
+    # Short enough for a real process variable on every platform.
+    monkeypatch.setenv(LEAF, _nest(MAX_ENV_JSON_DEPTH + 1))
+
+    with pytest.raises(SettingsError) as info:
+        STMConfig()
+
+    assert env_error_is_too_deep(info.value)
+
+
+def test_two_overlapping_values_past_the_limit_are_refused_before_any_merge():
+    # The pair #1595 reports: each decodes, and merging them used to recurse
+    # past the interpreter's limit. Each is now refused on its own.
+    deep = '{"a": ' * 3000 + "1" + "}" * 3000
+    tool = "MEMTOMEM_STM_PROXY__TOOLGRAPH"
+    env = {BARE: '{"toolgraph": {"env": ' + deep + "}}", tool: '{"env": ' + deep + "}"}
+
+    overlay = collect_proxy_env_overrides(env)
+
+    assert overlay.too_deep == frozenset({BARE.lower(), tool.lower()})
+
+
+def test_a_value_is_too_deep_even_where_the_decoder_has_stack_to_spare():
+    # On 3.14 the decoder's limit is the C stack, so with enough of it DEEP
+    # decodes, and failed later instead (#1590, Linux CI). The outcome must
+    # not depend on the stack.
+    outcome: dict[str, object] = {}
+
+    def probe() -> None:
+        try:
+            json.loads(DEEP)
+            outcome["decoded"] = True
+        except RecursionError:
+            outcome["decoded"] = False
+        outcome["too_deep"] = collect_proxy_env_overrides({LEAF: DEEP}).too_deep
+
+    try:
+        previous = threading.stack_size(512 * 1024 * 1024)
+    except (ValueError, RuntimeError, OverflowError) as exc:
+        pytest.skip(f"cannot size a thread stack here: {exc}")
+    try:
+        thread = threading.Thread(target=probe)
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+
+    if not outcome["decoded"]:
+        pytest.skip("the decoder still runs out of stack here")
+    assert outcome["too_deep"] == frozenset({LEAF.lower()})
 
 
 # ------------------------------------------------------------ settings builds

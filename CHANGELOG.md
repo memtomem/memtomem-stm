@@ -118,17 +118,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- A `MEMTOMEM_STM_*` value whose JSON is nested too deeply for the decoder is
-  now reported like any other value that cannot be decoded, instead of ending
-  `mms` commands with a `RecursionError` traceback and, under `--json`, an
-  empty stdout (issue #1590). Where `status`, `list`, `health`, `doctor` and
+- A `MEMTOMEM_STM_*` value whose JSON nests more than 100 levels of arrays
+  and objects, or too deeply for the decoder, is now reported like any other
+  value that cannot be decoded, instead of ending `mms` commands with a
+  `RecursionError` traceback and, under `--json`, an empty stdout (issue
+  #1590). The limit is fixed because the decoder's own limit moves with the
+  Python version and stack size. Where `status`, `list`, `health`, `doctor` and
   the gateway commands read the environment the way the server starts, and the
   first value settings fails on is the too-deep one, they say "nested too
-  deeply to parse" and name the candidate variables, never a value. Two
-  `MEMTOMEM_STM_PROXY*` values that each parse but nest too deeply to merge are
-  not covered: a command that merges them still ends in the traceback, except
-  the gateway commands given `--config`.
-  **Behavior change**: commands that crashed on such a value now run as they
+  deeply to parse" and name the candidate variables, never a value.
+  Recursion while settings merges two values that each pass is still not
+  guarded (issue #1595); the pair that issue reports, two values each deeper
+  than the limit, is now refused value by value before any merge.
+  **Behavior change**: a value nested more than 100 levels deep that used to
+  decode is now refused. Commands that crashed on such a value now run as they
   do under any other undecodable one, so a command that writes the config
   file, such as `remove`, now writes it. When the too-deep value is a
   `MEMTOMEM_STM_PROXY*` one and the rest of the environment builds, `mms hook`

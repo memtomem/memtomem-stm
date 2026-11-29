@@ -106,8 +106,9 @@ class EnvOverlayResult:
     names: dict[str, str]
     malformed: frozenset[str]
     rejected: frozenset[str] = frozenset()
-    # The lowered names in ``malformed`` whose JSON is nested too deeply for
-    # the decoder (#1590), so a message can say so instead of "not valid JSON".
+    # The lowered names in ``malformed`` whose JSON is nested too deeply
+    # (``guard_env_decode_depth``, #1590), so a message can say so instead of
+    # "not valid JSON".
     too_deep: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
@@ -115,7 +116,9 @@ class EnvOverlayResult:
 
 
 class EnvValueTooDeepError(ValueError):
-    """A ``MEMTOMEM_STM_*`` JSON value nested too deeply for the decoder (#1590).
+    """A ``MEMTOMEM_STM_*`` JSON value nested too deeply to accept (#1590).
+
+    Deeper than ``MAX_ENV_JSON_DEPTH``, or too deep for the decoder itself.
 
     A ``ValueError``, so pydantic-settings raises its usual ``SettingsError``
     for it, with this as the cause. The message is fixed: the value it is about
@@ -135,22 +138,56 @@ class _DecodeTooDeep(Exception):
     """
 
 
+# Deepest JSON nesting a ``MEMTOMEM_STM_*`` value may decode to. Where the
+# decoder runs out of stack moves with the Python version and the stack size:
+# on 3.14 the limit is the C stack, so a value one platform refuses decodes on
+# another, and then fails later in validation or ``repr`` (#1590). Refusing at
+# a fixed depth well below every such limit makes the outcome the same
+# everywhere. No setting nests more than a few levels.
+MAX_ENV_JSON_DEPTH = 100
+
+
+def _nested_deeper_than(value: Any, limit: int) -> bool:
+    """Whether decoded *value* nests containers more than *limit* deep.
+
+    Iterative, so a tree that only just decoded cannot exhaust the stack here.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children: Any = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        if depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
 def guard_env_decode_depth(source: EnvSettingsSource) -> None:
     """Make *source* raise ``SettingsError`` for a value too deep to decode.
 
-    Only the JSON decoder is guarded: ``RecursionError`` from merging two
-    values that each decoded is not this, and still propagates as it is. The
-    two methods are replaced on the instance, so the source keeps the settings
-    it was built with and any change already made to its ``env_vars``.
+    A value is too deep when the decoder raises ``RecursionError`` or when it
+    decodes to more than ``MAX_ENV_JSON_DEPTH`` levels of containers. Only the
+    JSON decoder is guarded: ``RecursionError`` from merging two values that
+    each decoded is not this, and still propagates as it is. The two methods
+    are replaced on the instance, so the source keeps the settings it was
+    built with and any change already made to its ``env_vars``.
     """
     decode = source.decode_complex_value
     prepare = source.prepare_field_value
 
     def decode_complex_value(field_name: str, field: FieldInfo, value: Any) -> Any:
         try:
-            return decode(field_name, field, value)
+            decoded = decode(field_name, field, value)
         except RecursionError:
             raise _DecodeTooDeep from None
+        if _nested_deeper_than(decoded, MAX_ENV_JSON_DEPTH):
+            raise _DecodeTooDeep
+        return decoded
 
     def prepare_field_value(
         field_name: str, field: FieldInfo, value: Any, value_is_complex: bool

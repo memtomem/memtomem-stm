@@ -679,8 +679,9 @@ class STMConfig(BaseSettings):
         (#1537). The completion source still reads the environment source
         itself: the flags never touch ``proxy``.
 
-        A value too deep for the JSON decoder raises ``SettingsError`` from the
-        environment and dotenv sources, not ``RecursionError``
+        A value nested deeper than ``MAX_ENV_JSON_DEPTH``, or too deep for the
+        JSON decoder, raises ``SettingsError`` from the environment and dotenv
+        sources, not ``RecursionError``
         (``guard_env_decode_depth``, #1590), so every
         caller that handles a malformed value handles it too.
         """
