@@ -39,6 +39,7 @@ def _start_server(
     log_level: str = "WARNING",
     argv: list[str] | None = None,
     stderr: IO[bytes] | int = subprocess.PIPE,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     # A real proxied upstream, so the server owns a real stdio child: without
     # one the "leaves nothing behind" assertion has nothing to assert on.
@@ -57,6 +58,7 @@ def _start_server(
         MEMTOMEM_STM_TEARDOWN_WATCHDOG_SECONDS="10",
         PYTHONPATH=str(_REPO_ROOT / "src"),
     )
+    env.update(extra_env or {})
     return subprocess.Popen(
         argv if argv is not None else [sys.executable, "-m", "memtomem_stm.server"],
         stdin=subprocess.PIPE,
@@ -300,6 +302,81 @@ def test_a_signal_right_after_the_handshake_runs_the_close_sequence(tmp_path: Pa
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
+
+
+def _ltm_child(pid: int) -> int | None:
+    """The LTM child, told apart from the upstream (the same script) by ``-u``.
+
+    Matched on the whole command line, not split on whitespace, so a checkout
+    path with spaces in it still matches."""
+    for child in _children(pid):
+        command = subprocess.run(
+            # ``-ww``: never truncate to a terminal width (``COLUMNS``, procps).
+            ["ps", "-ww", "-o", "args=", "-p", str(child)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        ).stdout.strip()
+        if command.endswith(f" -u {_FAKE_UPSTREAM}"):
+            return child
+    return None
+
+
+def test_a_signal_closes_a_warm_ltm_session_in_its_owner_task(tmp_path: Path) -> None:
+    """A signal cancels every task, the idle LTM adapter owner included. That
+    owner used to exit with its MCP client contexts still open, so ``stop()``
+    abandoned them and the stdio LTM child was left to the leaked-child sweep
+    (#1571). It now closes them in its own task on the way out.
+
+    The readiness gate is the last line the start logs before it publishes the
+    session, with no await in between (``rerank`` false, a core that does not
+    advertise it), so the signal finds the owner idle rather than mid-start,
+    where the start's own rollback would already close in-task."""
+    stderr_path = tmp_path / "stderr.log"
+    with stderr_path.open("wb") as stderr_file:
+        proc = _start_server(
+            tmp_path,
+            log_level="INFO",
+            stderr=stderr_file,
+            extra_env={
+                "MEMTOMEM_STM_SURFACING__ENABLED": "true",
+                "MEMTOMEM_STM_SURFACING__USE_DAEMON": "false",
+                "MEMTOMEM_STM_SURFACING__WARMUP_ENABLED": "true",
+                "MEMTOMEM_STM_SURFACING__RERANK": "false",
+                "MEMTOMEM_STM_SURFACING__LTM_MCP_TRANSPORT": "stdio",
+                "MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND": sys.executable,
+                "MEMTOMEM_STM_SURFACING__LTM_MCP_ARGS": json.dumps(["-u", str(_FAKE_UPSTREAM)]),
+            },
+        )
+
+    def log_tail() -> str:
+        return stderr_path.read_bytes().decode(errors="replace")[-3000:]
+
+    try:
+        _initialize(proc)
+        assert _wait_until(
+            lambda: b"Core does not advertise per-call rerank" in stderr_path.read_bytes()
+        ), "the LTM session never finished starting\n" + log_tail()
+        _settle(proc)
+        ltm = _ltm_child(proc.pid)
+        assert ltm is not None, "expected the LTM child to be running\n" + log_tail()
+
+        proc.send_signal(signal.SIGTERM)
+        returncode = proc.wait(timeout=_EXIT_BUDGET_SECONDS)
+        log = stderr_path.read_bytes()
+        assert returncode == 0, log_tail()
+        assert _gone(ltm), log_tail()
+        assert b"closed its MCP client contexts in-task" in log, log_tail()
+        assert b"abandoning open MCP client contexts" not in log, log_tail()
+        assert b"dead owner task" not in log, log_tail()
+        assert b"Terminating leaked child" not in log, log_tail()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10.0)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
 
 
 # Replaces ``ProxyManager.stop`` with a step that is cut short, the way a

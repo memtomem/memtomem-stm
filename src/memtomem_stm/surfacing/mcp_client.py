@@ -731,6 +731,10 @@ class McpClientSearchAdapter:
         self._owner_task: asyncio.Task[None] | None = None
         self._current_req: _OwnerRequest | None = None
         self._stopped = False
+        # Set while a cancelled owner closes its contexts in-task (#1571):
+        # it will serve nothing more, so new lifecycle ops fail at once
+        # instead of queueing behind the close.
+        self._owner_retiring = False
         # The rollback failure of a start whose body was cancelled while the
         # adapter was not stopping. The case it exists for: over streamable
         # HTTP the transport's task group cancels the owner when a request
@@ -821,8 +825,14 @@ class McpClientSearchAdapter:
                 if isinstance(exc, asyncio.CancelledError) and not self._stopped:
                     self._cancelled_start_failure = cleanup_exc
                 logger.debug("Error during MCP client start() cleanup", exc_info=True)
-            self._stack = None
-            self._session = None
+            finally:
+                # Also when the rollback itself is cancelled: an exit stack
+                # calls every exit before re-raising, so nothing is left to
+                # close (though the exit that raised may have been cut short),
+                # and leaving it set would hand the owner's cancellation path
+                # an emptied stack to report as closed.
+                self._stack = None
+                self._session = None
             raise
 
     def _open_transport(self):  # noqa: ANN201
@@ -1038,16 +1048,19 @@ class McpClientSearchAdapter:
         start is a no-op. If an abandoned start (#664) is still in flight,
         the bounded join below cancels the owner after
         ``_STOP_TIMEOUT_SECONDS`` — the cancel lands inside ``_do_start``,
-        whose rollback acloses the contexts in-task, so nothing leaks.
+        whose rollback acloses the contexts in-task, so nothing leaks. An
+        owner cancelled from outside closes its own contexts on the way out
+        (#1571); a ``stop()`` that arrives during that close joins it.
         """
         self._stopped = True
         owner = self._owner_task
         if owner is None or owner.done():
-            # Never started, or the owner already exited. If the owner died
-            # with contexts still open (external cancellation mid-lifetime),
-            # no task can exit those scopes safely anymore — abandon them
-            # (the daemon's leak sweep covers the child process) instead of
-            # tripping the cross-task cancel-scope RuntimeError.
+            # Never started, or the owner already exited — an owner cancelled
+            # from outside has closed its contexts itself (#1571). A stack
+            # still set here belongs to an owner that ended without reaching
+            # that close; no task can exit those scopes safely anymore, so
+            # abandon them (the leaked-child sweep covers the child process)
+            # instead of tripping the cross-task cancel-scope RuntimeError.
             if self._stack is not None:
                 logger.warning(
                     "LTM adapter owner task already gone — abandoning open MCP client contexts"
@@ -1057,11 +1070,20 @@ class McpClientSearchAdapter:
             return
         req = _OwnerRequest("close", asyncio.get_running_loop().create_future())
         self._requests.put_nowait(req)
+        current = asyncio.current_task()
+        baseline = current.cancelling() if current is not None else 0
         try:
             # ``wait_for`` cancels the owner on timeout (delivered inside the
             # owner task → any in-flight op rolls back in-task) and awaits it
             # before raising, so no extra cancel/join pass is needed.
             await asyncio.wait_for(owner, timeout=self._STOP_TIMEOUT_SECONDS)
+            if current is not None and current.cancelling() > baseline:
+                # This caller was cancelled during the join. ``wait_for``
+                # passed that on to the owner, and the owner, seeing
+                # ``_stopped``, uncancelled itself and returned normally — so
+                # the join completed and the caller's cancellation was never
+                # raised. Raise it here rather than lose it.
+                raise asyncio.CancelledError
         except TimeoutError:
             logger.warning("LTM adapter owner task did not stop within timeout — cancelled")
         finally:
@@ -1118,7 +1140,9 @@ class McpClientSearchAdapter:
                 else:
                     logger.warning("LTM adapter owner task exited unexpectedly — recreating")
                 if self._stack is not None:
-                    # The dead owner entered these contexts; their anyio
+                    # Not the usual exit: a cancelled owner closes its own
+                    # contexts (#1571), so a stack still set means it ended
+                    # without reaching that close. It entered these; their anyio
                     # cancel scopes are affine to that (now-gone) task, so a
                     # replacement owner must NEVER aclose them — doing so
                     # would re-raise the very cross-task cancel-scope error
@@ -1138,6 +1162,10 @@ class McpClientSearchAdapter:
         """Marshal a lifecycle op to the owner task and await its outcome."""
         if self._stopped:
             raise RuntimeError("MCP adapter is stopped")
+        if self._owner_retiring:
+            # A connection that is closing: callers on the reconnect path
+            # treat it as the transport failure it is, not a call error.
+            raise _LtmConnectionClosed("LTM adapter owner task is closing")
         self._ensure_owner()
         req = _OwnerRequest(
             op, asyncio.get_running_loop().create_future(), expected_generation=expected_generation
@@ -1233,21 +1261,34 @@ class McpClientSearchAdapter:
                     finally:
                         self._current_req = None
                 except asyncio.CancelledError:
+                    # A cancellation inside an op already rolled that op's
+                    # stack back in this task. One that arrived between ops
+                    # (a signalled shutdown cancels every task, #1571) left
+                    # the published session's contexts open, and only this
+                    # task can exit them.
+                    had_session = await self._close_in_task_after_cancel()
                     if self._stopped:
-                        # ``stop()``'s bounded join cancelled the owner (a
-                        # caller timeout never does — it abandons the op,
-                        # #664). Exit cleanly: the in-flight op's own rollback
-                        # already aclosed its stack in this task, and
-                        # ``uncancel``-ing (rather than re-raising) makes
-                        # ``await owner`` complete normally so ``stop()``
-                        # never sees a stray ``CancelledError``.
+                        # ``stop()`` is joining this task: its bounded join
+                        # cancelled the owner, or ``stop()`` began while the
+                        # close above ran (a caller timeout never cancels the
+                        # owner — it abandons the op, #664). ``uncancel``-ing
+                        # (rather than re-raising) makes ``await owner``
+                        # complete normally so ``stop()`` never hands its
+                        # caller a stray ``CancelledError``.
                         task = asyncio.current_task()
                         if task is not None:
                             while task.uncancel() > 0:
                                 pass
                         return
+                    if had_session:
+                        # Re-arm the single lazy start, now that the session
+                        # that spent it is closed; otherwise every later call
+                        # would get ``no_session`` for the adapter's lifetime.
+                        # Last, so no caller can spend it on this owner.
+                        self._start_attempted = False
                     raise
         finally:
+            self._owner_retiring = False
             # Fail-fast everything still queued so no caller ever hangs on
             # an abandoned future (they surface as ``no_session`` through
             # ``_heal_if_needed``'s exception path).
@@ -1256,6 +1297,48 @@ class McpClientSearchAdapter:
                 leftover = self._requests.get_nowait()
                 if not leftover.fut.done():
                     leftover.fut.set_exception(RuntimeError("LTM adapter owner task stopped"))
+
+    async def _close_in_task_after_cancel(self) -> bool:
+        """Exit the contexts a cancelled owner still holds. Owner-task only.
+
+        Returns whether a session was published when the cancellation landed.
+        The session is unpublished and the owner marked retiring before the
+        first await, so no RPC picks up a connection that is being closed and
+        no lifecycle op is queued on an owner that will not serve it. A second
+        cancellation cuts the close short; the stack is dropped either way,
+        and the leaked-child sweep is what remains for a child it left behind.
+        """
+        self._owner_retiring = True
+        stack, session = self._stack, self._session
+        self._stack = None
+        self._session = None
+        if stack is None:
+            return False
+        # The cancellation being handled is still counted on this task, and
+        # anyio (since 4.16) re-raises a counted native cancellation from the
+        # first cancel scope the close exits, cutting the close short (the
+        # same unwind #1568 met in the upstream owner). Clear that one request
+        # so the close runs to its end; the caller re-raises the original
+        # cancellation afterwards. Only that one: any further ``cancel()`` —
+        # one that arrived with it, or during the close — still cuts the
+        # close short, as a second cancellation should.
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            task.uncancel()
+        try:
+            await stack.aclose()
+        except asyncio.CancelledError:
+            logger.warning(
+                "LTM adapter owner cancelled again while closing its MCP client contexts"
+            )
+        except Exception as exc:
+            logger.warning(
+                "LTM adapter owner could not close its MCP client contexts: %s",
+                self._scrub_exc(exc),
+            )
+        else:
+            logger.info("LTM adapter owner cancelled — closed its MCP client contexts in-task")
+        return session is not None
 
     # Transient failure modes that warrant tearing down and rebuilding the
     # connection. stdio pipe failures surface as OSError / EOFError /
@@ -1306,6 +1389,19 @@ class McpClientSearchAdapter:
         if self._session is session and self._generation == generation:
             self._dirty_generation = generation
             self._needs_reconnect = True
+
+    def _session_after_reconnect(self) -> ClientSession:
+        """The session a reconnect left published, for an RPC's one retry.
+
+        A reconnect can return with none: a cancelled owner unpublished the
+        session while the RPC was on it (#1571), so ``_mark_dirty`` ignored
+        the failure and no reconnect ran. That is a closed connection, and
+        raising it as one sends the caller down its transport-error path.
+        """
+        session = self._session
+        if session is None:
+            raise _LtmConnectionClosed("LTM session closed before the retry")
+        return session
 
     def _finish_reconnect_flight(self, generation: int, completed: asyncio.Future[None]) -> None:
         """Observe and evict one completed reconnect flight.
@@ -1425,6 +1521,11 @@ class McpClientSearchAdapter:
         Returns ``True`` when the session is ready, ``False`` when
         callers should treat the adapter as unavailable.
         """
+        if self._owner_retiring:
+            # The owner is closing the session after a cancellation (#1571).
+            # Report unavailable without queueing on it or spending the lazy
+            # start; the owner re-arms that start once it is gone.
+            return False
         # Heal a dirty generation before considering the session-less lazy
         # start path. A failed reconnect may have closed the old session; the
         # dirty marker must remain retryable instead of becoming sticky-off.
@@ -1449,7 +1550,10 @@ class McpClientSearchAdapter:
                 # us through start() while we were waiting on the lock.
                 if self._session is not None:
                     return True
-                if self._start_attempted:
+                if self._start_attempted or self._owner_retiring:
+                    # Retiring: this waiter queued on the lock before a
+                    # cancelled owner began closing (#1571); spending the
+                    # start on that owner would only have it refused.
                     return False
                 self._start_attempted = True
                 try:
@@ -1473,7 +1577,10 @@ class McpClientSearchAdapter:
                         self._scrub_exc(exc),
                     )
                     return False
-                return True
+                # Re-read, not assumed: the owner can publish, resolve the
+                # start, and be cancelled (unpublishing again, #1571) before
+                # this caller resumes.
+                return self._session is not None
         return True
 
     async def search(
@@ -1542,8 +1649,7 @@ class McpClientSearchAdapter:
             retry_generation = generation
             try:
                 await self._shared_reconnect(generation)
-                assert self._session is not None
-                retry_session = self._session
+                retry_session = self._session_after_reconnect()
                 retry_generation = self._generation
                 # The retry is a fresh request under whatever the reconnect
                 # negotiated, so re-pin — and re-shape the format argument with
@@ -1644,8 +1750,7 @@ class McpClientSearchAdapter:
         except self._TRANSPORT_ERRORS:
             self._mark_dirty(session, generation)
             await self._shared_reconnect(generation)
-            assert self._session is not None
-            retry_session = self._session
+            retry_session = self._session_after_reconnect()
             retry_generation = self._generation
             if refresh_params is not None:
                 refresh_params(params)
@@ -1924,8 +2029,7 @@ class McpClientSearchAdapter:
             retry_generation = generation
             try:
                 await self._shared_reconnect(generation)
-                assert self._session is not None
-                retry_session = self._session
+                retry_session = self._session_after_reconnect()
                 retry_generation = self._generation
                 result = await self._rpc(retry_session, retry_generation, "mem_do", call_args)
             except asyncio.CancelledError:
