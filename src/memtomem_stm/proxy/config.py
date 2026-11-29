@@ -1265,7 +1265,9 @@ class LLMCompressorConfig(BaseModel):
     # responded — outside the upstream ``call_timeout_seconds`` (#206).
     # On timeout the compressor falls back to TruncateCompressor (matching
     # other LLM failure modes: privacy, circuit_breaker, llm_error).
-    llm_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    # Must be finite (#1560): ``gt=0.0`` alone admits ``+inf``, which is not a
+    # long deadline.
+    llm_timeout_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
     # When true, scan the upstream response for API keys / passwords / JWT /
     # private keys before sending it to the LLM provider; on a hit, skip the
     # outbound call and fall back to TruncateCompressor (fallback_reason="privacy").
@@ -1630,7 +1632,7 @@ class UpstreamServerConfig(BaseModel):
     max_retries: int = Field(default=3, ge=0)
     reconnect_delay_seconds: float = Field(default=1.0, ge=0.0)
     max_reconnect_delay_seconds: float = Field(default=30.0, ge=0.0)
-    connect_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    connect_timeout_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     """End-to-end budget for establishing a session with this upstream.
 
     One shared monotonic deadline covers transport entry (process spawn or
@@ -1644,8 +1646,10 @@ class UpstreamServerConfig(BaseModel):
     stays at the SDK default so long-lived streams don't inherit the connect
     budget. Contrast with ``call_timeout_seconds`` (per tool-call attempt)
     and ``overall_deadline_seconds`` (per tool call across retries).
+
+    Must be finite (#1560): ``gt=0.0`` alone admits ``+inf``, which is not a long deadline.
     """
-    call_timeout_seconds: float = Field(default=90.0, gt=0.0)
+    call_timeout_seconds: float = Field(default=90.0, gt=0.0, allow_inf_nan=False)
     """Per-attempt timeout for ``session.call_tool()`` against this upstream.
 
     Without this bound, a silently-hung upstream blocks the proxy indefinitely
@@ -1657,8 +1661,10 @@ class UpstreamServerConfig(BaseModel):
     Default 90s: most tool calls complete in <30s, LLM-backed tools can take
     30-60s, 90s leaves headroom without permitting an infinite hang. Lower for
     known-fast upstreams; raise for upstreams that invoke long-running LLMs.
+
+    Must be finite (#1560): ``gt=0.0`` alone admits ``+inf``, which is not a long deadline.
     """
-    overall_deadline_seconds: float = Field(default=180.0, gt=0.0)
+    overall_deadline_seconds: float = Field(default=180.0, gt=0.0, allow_inf_nan=False)
     """Total wall-clock budget for a single tool call across all retry attempts.
 
     Each attempt's effective timeout is ``min(call_timeout_seconds,
@@ -1666,6 +1672,8 @@ class UpstreamServerConfig(BaseModel):
     and ``TimeoutError`` propagates. This prevents ``call_timeout_seconds ×
     (max_retries+1)`` worst-case blowout while still allowing multiple attempts
     within a bounded window. Default 180s = 2× ``call_timeout_seconds``.
+
+    Must be finite (#1560): ``gt=0.0`` alone admits ``+inf``, which is not a long deadline.
     """
     circuit_max_failures: int = Field(default=3, ge=0)
     """Consecutive failed calls before this upstream's circuit breaker opens.
@@ -1981,8 +1989,8 @@ class ToolgraphConfig(BaseModel):
     records (#469), so it still runs when ``selection_telemetry.enabled`` is
     set. With both off — or a disabled ``toolgraph`` block — nothing consumes
     the enrichment and it is skipped entirely."""
-    timeout_seconds: float = Field(default=5.0, gt=0.0)
-    """Per-consult timeout for the startup batch query."""
+    timeout_seconds: float = Field(default=5.0, gt=0.0, allow_inf_nan=False)
+    """Per-consult timeout for the startup batch query. Must be finite (#1560)."""
     consult_cache_enabled: bool = True
     """Disk-cache a successful consult's verdict keyed by ``graph_generation``
     (#494). On restart, a cheap generation probe is still made (so a degraded
@@ -2068,8 +2076,8 @@ class RelevanceScorerConfig(BaseModel):
     """Embedding API base URL. Defaults to the provider's standard endpoint
     (Ollama → http://localhost:11434, OpenAI → https://api.openai.com).
     Only used when scorer="embedding"."""
-    embedding_timeout: float = Field(default=10.0, gt=0.0)
-    """Embedding API timeout in seconds."""
+    embedding_timeout: float = Field(default=10.0, gt=0.0, allow_inf_nan=False)
+    """Embedding API HTTP timeout in seconds. Must be finite (#1560)."""
     embedding_cache_size: int = Field(default=256, ge=0)
     """How many embeddings one scorer instance holds, keyed on provider, model
     and text. Section bodies repeat across calls while the query rotates, so a
@@ -2359,8 +2367,8 @@ class ProxyConfig(BaseModel):
     # ``ErrorCategory.LOCK_TIMEOUT`` — distinct from upstream TIMEOUT (#206)
     # since lock hangs indicate an internal bug (deadlock / stuck holder),
     # not a slow dependency. Default 30s: anything longer is almost
-    # certainly a bug in the lock-holding code.
-    lock_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    # certainly a bug in the lock-holding code. Must be finite (#1560).
+    lock_timeout_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     consumer_model: str = ""
     context_budget_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
     chars_per_token: float = Field(default=3.5, gt=0.0, allow_inf_nan=False)
