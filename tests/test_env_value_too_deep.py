@@ -196,9 +196,9 @@ def test_a_value_is_too_deep_even_where_the_decoder_has_stack_to_spare():
     thread.join()
 
     assert "too_deep" in outcome, "the probe raised; see the thread exception above"
-    if not outcome["decoded"]:
-        pytest.skip("the decoder still runs out of stack here")
     assert outcome["too_deep"] == frozenset({LEAF.lower()})
+    if not outcome["decoded"]:
+        pytest.skip("the decoder still runs out of stack here, so the cap went untested")
 
 
 # ------------------------------------------------------------ settings builds

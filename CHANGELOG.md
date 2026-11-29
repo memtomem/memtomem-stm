@@ -129,7 +129,10 @@ changes inline only. See the deprecation policy in
   deeply to parse" and name the candidate variables, never a value.
   Recursion while settings merges two values that each pass is still not
   guarded (issue #1595); the pair that issue reports, two values each deeper
-  than the limit, is now refused value by value before any merge.
+  than the limit, is now refused value by value before any merge. A refused
+  bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
+  writing command run without `--config` writes the default file, as for any
+  other refused block (issue #1596).
   **Behavior change**: a value that decodes to more than 100 levels and used to
   be accepted is now refused, even under a key the config ignores. Commands that crashed on such a value now run as they
   do under any other undecodable one, so a command that writes the config
