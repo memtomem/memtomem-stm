@@ -23,6 +23,7 @@ from memtomem_stm.proxy.config import (
     ProxyConfig,
     RelevanceScorerConfig,
     SelectiveConfig,
+    ToolgraphConfig,
     UpstreamOrigin,
     UpstreamServerConfig,
 )
@@ -253,6 +254,122 @@ class TestSurfacingTimeoutFinite:
         monkeypatch.setenv("MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS", raw)
 
         assert STMConfig().surfacing.timeout_seconds == float(raw)
+
+
+_UPSTREAM = {"command": "echo", "prefix": "gh"}
+
+# (model, field, the other fields it needs). ``call_timeout_seconds`` is paired with
+# an equal ``overall_deadline_seconds`` so the ordering validator cannot be what
+# refuses it.
+_PROXY_DEADLINES = [
+    (LLMCompressorConfig, "llm_timeout_seconds", {"provider": LLMProvider.OLLAMA}),
+    (UpstreamServerConfig, "connect_timeout_seconds", _UPSTREAM),
+    (UpstreamServerConfig, "call_timeout_seconds", _UPSTREAM),
+    (UpstreamServerConfig, "overall_deadline_seconds", _UPSTREAM),
+    (ToolgraphConfig, "timeout_seconds", {}),
+    (ProxyConfig, "lock_timeout_seconds", {}),
+    (RelevanceScorerConfig, "embedding_timeout", {}),
+]
+
+
+def _deadline_kwargs(field: str, value: float) -> dict[str, float]:
+    if field == "call_timeout_seconds":
+        return {field: value, "overall_deadline_seconds": value}
+    return {field: value}
+
+
+class TestProxyDeadlinesFinite:
+    """The proxy's deadline fields must be finite (#1560), as
+    ``surfacing.timeout_seconds`` is (#1522): ``gt=0.0`` alone admits ``+inf``."""
+
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+    @pytest.mark.parametrize(
+        ("model", "field", "extra"),
+        _PROXY_DEADLINES,
+        ids=[f"{m.__name__}.{f}" for m, f, _ in _PROXY_DEADLINES],
+    )
+    def test_non_finite_is_rejected(
+        self, model: type, field: str, extra: dict[str, object], value: float
+    ) -> None:
+        kwargs = _deadline_kwargs(field, value)
+        with pytest.raises(ValidationError) as excinfo:
+            model(**extra, **kwargs)
+
+        errors = excinfo.value.errors()
+        assert [(e["loc"], e["type"]) for e in errors] == [
+            ((name,), "finite_number") for name in kwargs
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "field", "extra"),
+        _PROXY_DEADLINES,
+        ids=[f"{m.__name__}.{f}" for m, f, _ in _PROXY_DEADLINES],
+    )
+    def test_largest_finite_value_is_accepted(
+        self, model: type, field: str, extra: dict[str, object]
+    ) -> None:
+        largest = 1.7976931348623157e308
+
+        built = model(**extra, **_deadline_kwargs(field, largest))
+
+        assert getattr(built, field) == largest
+
+    @pytest.mark.parametrize("raw", ["inf", "infinity"])
+    def test_env_spelling_of_infinity_fails_config_construction(
+        self, raw: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS", raw)
+
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+
+        errors = excinfo.value.errors()
+        assert [(e["loc"], e["type"]) for e in errors] == [
+            (("proxy", "lock_timeout_seconds"), "finite_number")
+        ]
+
+    def test_file_upstream_with_infinite_deadline_is_not_completed_from_env(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An env override of a file upstream is completed from the file only
+        when the file entry with the env fields on top validates. With an
+        ``Infinity`` deadline in the file and only ``COMMAND`` overridden it does
+        not, so the env entry stands alone and lacks ``prefix``; a finite env
+        override of that deadline as well makes the combination validate."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(
+            '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
+            '"command": "echo", "connect_timeout_seconds": Infinity}}}',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(cfg_file))
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__COMMAND", "cat")
+
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            (("proxy", "upstream_servers", "gh", "prefix"), "missing")
+        ]
+
+        monkeypatch.setenv(
+            "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__CONNECT_TIMEOUT_SECONDS", "47"
+        )
+        server = STMConfig().proxy.upstream_servers["gh"]
+        assert (server.prefix, server.command, server.connect_timeout_seconds) == (
+            "gh",
+            "cat",
+            47.0,
+        )
+
+        monkeypatch.delenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__COMMAND")
+        monkeypatch.delenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__CONNECT_TIMEOUT_SECONDS")
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__PREFIX", "gh2")
+        server = STMConfig().proxy.upstream_servers["gh"]
+        assert (server.prefix, server.command, server.connect_timeout_seconds) == (
+            "gh2",
+            "",
+            30.0,
+        )
 
 
 class TestSurfacingMinScoreDefault:
