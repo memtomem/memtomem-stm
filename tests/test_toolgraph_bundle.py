@@ -45,7 +45,7 @@ from memtomem_stm.proxy.toolgraph_bundle import (
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.cli import proxy as proxy_cli
 from memtomem_stm.proxy import manager as manager_mod
-from helpers import count_loader_reads
+from helpers import count_loader_reads, set_home
 
 import logging
 
@@ -1301,6 +1301,417 @@ def test_gateway_mode_strict_apply_warns_until_bundle_exists(tmp_path, monkeypat
     )
     assert ready.exit_code == 0, ready.output
     assert "strict mode will refuse to start" not in ready.output
+
+
+# `gateway mode --apply` reads what it wrote the way the server starts (#1592).
+
+_STRICT_MISSING = "strict mode will refuse to start until one is published"
+_STRICT_REFUSES = "strict mode will refuse to start until it is fixed"
+_MISMATCH = "toolgraph.query_profile must match exposure.profile in bundle mode"
+
+
+def _mode_file(tmp_path: Path, *, enabled: bool | None = True) -> Path:
+    config = tmp_path / "proxy.json"
+    data: dict = {"upstream_servers": {}}
+    if enabled is not None:
+        data["enabled"] = enabled
+    config.write_text(json.dumps(data))
+    return config
+
+
+def _mode_apply(config: Path, profile: str, *extra: str):
+    return CliRunner().invoke(
+        cli, ["gateway", "mode", profile, "--config", str(config), *extra, "--apply"]
+    )
+
+
+def _published(tmp_path: Path, name: str = "published.json") -> Path:
+    bundle = tmp_path / name
+    _write_bundle(bundle, _bundle(_tool()))
+    return bundle
+
+
+def test_gateway_mode_checks_the_env_bundle_not_the_written_one(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    written = _published(tmp_path)
+    env_missing = tmp_path / "env-missing.json"
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_missing))
+
+    result = _mode_apply(config, "strict", "--bundle", str(written))
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.read_text())["toolgraph"]["bundle_path"] == str(written)
+    assert f"publish a matching bundle to {env_missing}." in result.stdout
+    assert "the environment overrides toolgraph.bundle_path written to the config" in (
+        result.stderr
+    )
+    assert f"no policy bundle exists at {env_missing}; {_STRICT_MISSING}" in result.stderr
+
+
+def test_gateway_mode_stays_quiet_when_the_env_bundle_exists(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    env_bundle = _published(tmp_path)
+    written_missing = tmp_path / "written-missing.json"
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+    result = _mode_apply(config, "strict", "--bundle", str(written_missing))
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.read_text())["toolgraph"]["bundle_path"] == str(written_missing)
+    assert "the environment overrides toolgraph.bundle_path" in result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+def test_gateway_mode_env_profile_leaves_the_bundle_rejected_not_fatal(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    bundle = _published(tmp_path)
+    monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
+
+    result = _mode_apply(config, "strict", "--bundle", str(bundle))
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(config.read_text())
+    assert saved["exposure"]["profile"] == "strict"
+    assert saved["toolgraph"]["query_profile"] == "strict"
+    assert "the environment overrides exposure.profile written to the config" in result.stderr
+    assert "the effective settings are profile 'review', Toolgraph enabled" in result.stderr
+    assert f"{_MISMATCH}; bundle enforcement is unavailable until it is fixed" in result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+def test_gateway_mode_env_query_profile_refuses_strict_and_is_not_echoed(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    bundle = _published(tmp_path)
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "sentinel-1592")
+
+    result = _mode_apply(config, "strict", "--bundle", str(bundle))
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.read_text())["toolgraph"]["query_profile"] == "strict"
+    assert "the environment overrides toolgraph.query_profile" in result.stderr
+    assert "profile 'strict'" in result.stderr
+    assert f"{_MISMATCH}; {_STRICT_REFUSES}" in result.stderr
+    assert "sentinel-1592" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "field", "settings"),
+    [
+        ("TOOLGRAPH__ENABLED", "false", "toolgraph.enabled", "Toolgraph disabled, source 'bundle'"),
+        ("TOOLGRAPH__SOURCE", "stdio", "toolgraph.source", "Toolgraph enabled, source 'stdio'"),
+    ],
+)
+def test_gateway_mode_skips_the_bundle_check_when_env_keeps_the_bundle_unloaded(
+    tmp_path, monkeypatch, variable, value, field, settings
+):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    missing = tmp_path / "missing.json"
+    monkeypatch.setenv(_GATEWAY_ENV + variable, value)
+
+    result = _mode_apply(config, "strict", "--bundle", str(missing))
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(config.read_text())["toolgraph"]
+    assert saved["enabled"] is True and saved["source"] == "bundle"
+    assert result.stdout == "Applied gateway mode 'strict'.\n"
+    assert f"the environment overrides {field} written to the config" in result.stderr
+    assert f"{settings}, bundle {missing}." in result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+@pytest.mark.parametrize("how", ["env", "file-omits-enabled"])
+def test_gateway_mode_skips_startup_warnings_with_the_proxy_off(tmp_path, monkeypatch, how):
+    # The server only starts the manager, which loads the bundle, when the
+    # proxy is enabled; the field defaults to false.
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path, enabled=True if how == "env" else None)
+    if how == "env":
+        monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+    missing = tmp_path / "missing.json"
+
+    result = _mode_apply(config, "strict", "--bundle", str(missing))
+
+    assert result.exit_code == 0, result.output
+    assert f"publish a matching bundle to {missing}." in result.stdout
+    # ``enabled`` is not a field mode writes: no override line for it.
+    assert result.stderr == ""
+
+
+def test_gateway_mode_reports_an_env_the_server_cannot_start_from(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592")
+
+    result = _mode_apply(config, "strict", "--bundle", str(tmp_path / "missing.json"))
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.read_text())["exposure"]["profile"] == "strict"
+    assert "the config was written, but reading it the way the server starts failed" in (
+        result.stderr
+    )
+    assert "runtime configuration invalid" in result.stderr
+    hint = proxy_cli._shell_join(["mms", "gateway", "status", "--config", str(config)])
+    assert f"; run `{hint}` to check." in result.stderr
+    assert "bogus-1592" not in result.output
+    assert "refuse to start until one is published" not in result.stderr
+
+
+def test_gateway_mode_reports_a_config_that_vanished_after_the_write(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    real_save = proxy_cli._save
+
+    def save_then_vanish(path, data):
+        real_save(path, data)
+        Path(path).unlink()
+
+    monkeypatch.setattr(proxy_cli, "_save", save_then_vanish)
+
+    result = _mode_apply(config, "strict", "--bundle", str(tmp_path / "missing.json"))
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "reading it the way the server starts failed: "
+        "the config file is missing or cannot be accessed"
+    ) in result.stderr
+    assert "environment overrides" not in result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX search permission; root ignores it",
+)
+def test_gateway_mode_does_not_call_an_unreachable_config_missing(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    directory = tmp_path / "cfg"
+    directory.mkdir()
+    config = _mode_file(directory)
+    real_save = proxy_cli._save
+
+    def save_then_lock_out(path, data):
+        real_save(path, data)
+        directory.chmod(0o600)  # no search permission: the file is still there
+
+    monkeypatch.setattr(proxy_cli, "_save", save_then_lock_out)
+    try:
+        result = _mode_apply(config, "strict")
+    finally:
+        directory.chmod(0o700)
+
+    assert result.exit_code == 0, result.output
+    assert config.is_file()
+    # Python 3.14's exists() reads EACCES as absent (the loader falls back);
+    # 3.12 and 3.13 raise PermissionError out of the read.
+    assert (
+        "the config file is missing or cannot be accessed" in result.stderr
+        or "config could not be read (PermissionError)" in result.stderr
+    ), result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+def test_gateway_mode_names_every_written_field_in_the_override_summary(tmp_path, monkeypatch):
+    # Two overrides at once: the summary says which bundle path won even
+    # though Toolgraph is off and no bundle is loaded.
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    env_bundle = tmp_path / "env-bundle.json"
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__ENABLED", "false")
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+    written = tmp_path / "written.json"
+    result = _mode_apply(config, "strict", "--bundle", str(written))
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(config.read_text())["toolgraph"]
+    assert saved["enabled"] is True
+    assert saved["bundle_path"] == str(written)
+    assert "overrides toolgraph.bundle_path, toolgraph.enabled written" in result.stderr
+    assert (
+        f"profile 'strict', Toolgraph disabled, source 'bundle', bundle {env_bundle}."
+        in result.stderr
+    )
+
+
+def test_gateway_mode_survives_a_bundle_path_that_cannot_expand(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    raw = "~nosuchuser-1592/policy.json"
+    real_expanduser = Path.expanduser
+
+    def expanduser(self):
+        if str(self).startswith("~nosuchuser-1592"):
+            raise RuntimeError("Could not determine home directory.")
+        return real_expanduser(self)
+
+    monkeypatch.setattr(Path, "expanduser", expanduser)
+
+    result = _mode_apply(config, "strict", "--bundle", raw)
+
+    assert result.exit_code == 0, result.output
+    shown = str(Path(raw))
+    assert f"publish a matching bundle to {shown}." in result.stdout
+    assert (
+        f"cannot resolve policy bundle path {shown}: RuntimeError; {_STRICT_REFUSES}"
+        in result.stderr
+    )
+
+
+def test_gateway_mode_names_the_mismatch_before_a_directory_bundle(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    directory = tmp_path / "bundle-dir"
+    directory.mkdir()
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "review")
+
+    result = _mode_apply(config, "strict", "--bundle", str(directory))
+
+    assert result.exit_code == 0, result.output
+    assert f"{_MISMATCH}; {_STRICT_REFUSES}" in result.stderr
+    assert "no policy bundle exists" not in result.stderr
+
+
+def test_gateway_mode_treats_a_directory_bundle_as_missing(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    directory = tmp_path / "bundle-dir"
+    directory.mkdir()
+
+    result = _mode_apply(config, "strict", "--bundle", str(directory))
+
+    assert result.exit_code == 0, result.output
+    assert f"no policy bundle exists at {directory}; {_STRICT_MISSING}" in result.stderr
+
+
+def test_gateway_mode_gates_on_the_effective_profile(tmp_path, monkeypatch):
+    # Applying `review` while the environment keeps the server in `strict`.
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    missing = tmp_path / "missing.json"
+    monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+    monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "strict")
+
+    result = _mode_apply(config, "review", "--bundle", str(missing))
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(config.read_text())
+    assert saved["exposure"]["profile"] == "review"
+    assert saved["toolgraph"]["query_profile"] == "review"
+    assert "the effective settings are profile 'strict'" in result.stderr
+    assert f"no policy bundle exists at {missing}; {_STRICT_MISSING}" in result.stderr
+    assert _MISMATCH not in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.mkfifo is POSIX-only")
+def test_gateway_mode_names_a_fifo_bundle_without_opening_it(tmp_path, monkeypatch):
+    # The check runs under the config write lock: opening a FIFO would block
+    # there. Startup's read of one can block too, so no startup prediction.
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    fifo = tmp_path / "bundle.fifo"
+    os.mkfifo(fifo)
+    real_read_bytes = Path.read_bytes
+    real_open = Path.open
+
+    def refuse(*_args, **_kwargs):
+        # Fail instead of blocking the suite on a FIFO with no writer.
+        raise AssertionError("gateway mode must not open the bundle")
+
+    def read_bytes(self):
+        if Path(self) == fifo:
+            refuse()
+        return real_read_bytes(self)
+
+    def open_(self, *args, **kwargs):
+        if Path(self) == fifo:
+            refuse()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(toolgraph_bundle_mod, "load_policy_bundle", refuse)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", open_)
+
+    result = _mode_apply(config, "strict", "--bundle", str(fifo))
+
+    assert result.exit_code == 0, result.output
+    assert f"policy bundle path {fifo} is not a regular file" in result.stderr
+    assert "refuse to start" not in result.stderr
+
+
+def test_gateway_mode_never_reads_the_bundle_contents(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    bundle = _published(tmp_path)
+    real_read_bytes = Path.read_bytes
+    real_open = Path.open
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("gateway mode must not load the bundle")
+
+    def read_bytes(self):
+        if Path(self) == bundle:
+            refuse()
+        return real_read_bytes(self)
+
+    def open_(self, *args, **kwargs):
+        if Path(self) == bundle:
+            refuse()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(toolgraph_bundle_mod, "load_policy_bundle", refuse)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", open_)
+
+    result = _mode_apply(config, "strict", "--bundle", str(bundle))
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"Applied gateway mode 'strict'; publish a matching bundle to {bundle}.\n"
+    )
+    assert result.stderr == ""
+
+
+def test_gateway_mode_quotes_the_status_hint(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    directory = tmp_path / "my cfg;x"
+    directory.mkdir()
+    config = _mode_file(directory)
+    real_save = proxy_cli._save
+
+    def save_then_vanish(path, data):
+        real_save(path, data)
+        Path(path).unlink()
+
+    monkeypatch.setattr(proxy_cli, "_save", save_then_vanish)
+
+    result = _mode_apply(config, "strict")
+
+    assert result.exit_code == 0, result.output
+    hint = proxy_cli._shell_join(["mms", "gateway", "status", "--config", str(config)])
+    assert hint != f"mms gateway status --config {config}"
+    assert f"; run `{hint}` to check." in result.stderr
+
+
+def test_gateway_mode_output_without_env_is_unchanged(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    config = _mode_file(tmp_path)
+    expanded = str(Path("~/missing-1592.json").expanduser())
+
+    result = _mode_apply(config, "strict", "--bundle", "~/missing-1592.json")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"Applied gateway mode 'strict'; publish a matching bundle to {expanded}.\n"
+    )
+    assert result.stderr == (
+        f"Warning: no policy bundle exists at {expanded}; "
+        "strict mode will refuse to start until one is published.\n"
+    )
 
 
 def test_gateway_status_and_explain_bundle(tmp_path):

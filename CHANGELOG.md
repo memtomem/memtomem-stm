@@ -118,6 +118,34 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms gateway mode --apply` reads the config it just wrote the way the server
+  starts, as `mms gateway status` does, and says when an inherited
+  `MEMTOMEM_STM_PROXY*` value overrides a field it wrote (`exposure.profile`,
+  `toolgraph.enabled`, `.source`, `.bundle_path`, `.query_profile`) (issue
+  #1592). It used to check only the bundle path it wrote, so under an
+  inherited `MEMTOMEM_STM_PROXY__TOOLGRAPH__BUNDLE_PATH` its strict warning
+  could fire for a bundle the server would not load, or stay silent while the
+  bundle it would load was missing.
+  **Behavior change**: on `--apply` only; the file written is unchanged, and so
+  is the exit code, except that a bundle path that cannot be resolved
+  (`~nosuchuser/…`) is now a warning and exit 0 instead of a traceback after the
+  write. New stderr warnings name the overriding fields and the effective
+  settings. They also report a `query_profile` / `exposure.profile` mismatch:
+  strict refuses to start on it, and the other profiles leave the bundle
+  unenforced. When the config cannot be read back, a warning says so, with a
+  quoted `mms gateway status --config …` to run. The strict warning tests the
+  bundle the server would load, under the effective profile: it no longer fires
+  when the proxy (`enabled`, false by default) or Toolgraph is off or the source
+  is `stdio`, and it can fire after applying `review` when the environment keeps
+  `strict`. A bundle path that cannot be resolved or `stat()`ed (permission
+  denied) is named with that error rather than as missing, and a FIFO or other
+  special file is named as not a regular file, with no startup prediction. The
+  `Applied …` line drops "publish a matching bundle to …" when the effective
+  Toolgraph is off or its source is `stdio`; it keeps it when only the proxy is
+  off, and the path it names is the one the server would load, which an
+  inherited `MEMTOMEM_STM_PROXY__TOOLGRAPH__BUNDLE_PATH` selects over the
+  written one. `mode` checks the bundle's path, not its contents; `gateway
+  status` validates those.
 - `mms hook` sizes its outer backstop from the surfacing timeout the settings
   build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
   (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`

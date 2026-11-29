@@ -2024,6 +2024,10 @@ class _GatewayBundlePath(NamedTuple):
     path: Path | None
     """The expanded path to load, or ``None`` when ``error`` says why not."""
     error: str | None
+    missing: bool = False
+    """``stat()`` raised ``FileNotFoundError``: nothing is published there."""
+    st_mode: int | None = None
+    """The mode ``stat()`` returned, when it succeeded."""
 
 
 def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
@@ -2040,14 +2044,36 @@ def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
     expanded: Path | None = None
     try:
         expanded = raw.expanduser()
-        expanded.stat()
+        mode = expanded.stat().st_mode
     except Exception as exc:
         if isinstance(exc, OSError) and expanded is not None:
             error = f"cannot read policy bundle {expanded}: {exc}"
         else:
             error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
-        return _GatewayBundlePath(str(expanded if expanded is not None else raw), None, error)
-    return _GatewayBundlePath(str(expanded), expanded, None)
+        return _GatewayBundlePath(
+            str(expanded if expanded is not None else raw),
+            None,
+            error,
+            missing=isinstance(exc, FileNotFoundError),
+        )
+    return _GatewayBundlePath(str(expanded), expanded, None, st_mode=mode)
+
+
+_GATEWAY_PROFILE_MISMATCH = "toolgraph.query_profile must match exposure.profile in bundle mode"
+
+
+def _gateway_bundle_precheck(config: ProxyConfig) -> tuple[_GatewayBundlePath, str | None]:
+    """The bundle path and the first error ``gateway status`` reports before loading it.
+
+    The profile split comes first, then the path. Shared by ``status``, which
+    goes on to load the bundle when there is no error, and ``mode``, which
+    never reads the bundle's contents: it runs under the config write lock,
+    where opening a FIFO would block.
+    """
+    bundle = _gateway_bundle_path(config.toolgraph.bundle_path)
+    if config.toolgraph.query_profile != config.exposure.profile.value:
+        return bundle, _GATEWAY_PROFILE_MISMATCH
+    return bundle, bundle.error
 
 
 @gateway_group.command(name="status")
@@ -2077,17 +2103,10 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
         "env_overrides": env_fields,
     }
     if tg.enabled and tg.source == "bundle":
-        bundle = _gateway_bundle_path(tg.bundle_path)
+        bundle, error = _gateway_bundle_precheck(config)
         result["bundle_path"] = bundle.shown
-        if tg.query_profile != config.exposure.profile.value:
-            result.update(
-                {
-                    "valid": False,
-                    "error": "toolgraph.query_profile must match exposure.profile in bundle mode",
-                }
-            )
-        elif bundle.path is None:
-            result.update({"valid": False, "error": bundle.error})
+        if error is not None or bundle.path is None:
+            result.update({"valid": False, "error": error})
         else:
             try:
                 snapshot = load_policy_bundle(
@@ -2291,18 +2310,149 @@ def gateway_mode(
         }
     )
     _save(path, data)
-    # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
-    # surrogateescaped byte, and the config write above has already landed.
-    click.echo(
-        f"{_ok('Applied')} gateway mode {profile!r}; publish a matching bundle to "
-        f"{_disp(str(target_bundle.expanduser()))}."
-    )
-    expanded_bundle = target_bundle.expanduser()
-    if profile == "strict" and not expanded_bundle.is_file():
+    _gateway_mode_report(path, config_path, data, profile, target_bundle)
+
+
+# The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them.
+_GATEWAY_MODE_FIELDS = frozenset(
+    {
+        "exposure.profile",
+        "toolgraph.enabled",
+        "toolgraph.source",
+        "toolgraph.bundle_path",
+        "toolgraph.query_profile",
+    }
+)
+
+
+def _gateway_mode_warn(message: str, *, hint: str = "") -> None:
+    """One stderr warning; ``hint`` is an already shell-quoted suffix, not escaped again."""
+    click.echo(f"{_warn('Warning:')} {_disp(message)}{hint}", err=True)
+
+
+def _gateway_mode_readback(
+    path: Path, config_path: str, data: dict[str, Any]
+) -> tuple[ProxyConfig, list[str]] | str:
+    """The just-written config read the way ``gateway status`` reads it, or why not.
+
+    Never exits: the write has already landed, so a read that fails is
+    reported, not turned into a failed command. Reasons use ``status``'s
+    sanitized wording; exceptions are named by type only.
+    """
+    servers = data.get("upstream_servers")
+    try:
+        runtime = _runtime_proxy_read(
+            path, config_path, servers if isinstance(servers, dict) else None
+        )
+    except RecursionError:
+        return f"{_STARTUP_INVALID_WARNING}: a MEMTOMEM_STM_* value is nested too deeply to parse"
+    except Exception as exc:
+        return f"config could not be read ({type(exc).__name__})"
+    if runtime.startup_error or runtime.config is None:
+        return f"{_STARTUP_INVALID_WARNING}: {runtime.error}"
+    if runtime.file_fallback or runtime.error is not None:
+        # A file that vanished after the write falls back with no error; the
+        # config that came back is env/defaults, not what was written.
+        if runtime.error is None:
+            # The loader cannot tell a missing file from one it cannot reach
+            # (a parent without search permission reads as absent).
+            return "the config file is missing or cannot be accessed; check that it exists"
+        if runtime.error_kind == "unreadable":
+            return f"config could not be read ({runtime.error})"
+        return f"invalid proxy config: {runtime.error}"
+    return runtime.config, _gateway_env_fields(runtime.env_fragment)
+
+
+def _gateway_mode_report(
+    path: Path, config_path: str, data: dict[str, Any], profile: str, written: Path
+) -> None:
+    """What ``gateway mode --apply`` prints after the write (#1592).
+
+    The checks run on the config the server would start with — the written
+    file with the ``MEMTOMEM_STM_PROXY*`` environment applied — so an
+    inherited override of a field just written is named, and the strict
+    warning tests the bundle the server would load, not the one written.
+    """
+    readback = _gateway_mode_readback(path, config_path, data)
+    if isinstance(readback, str):
         click.echo(
-            f"{_warn('Warning:')} no policy bundle exists at {_disp(str(expanded_bundle))}; "
-            "strict mode will refuse to start until one is published.",
-            err=True,
+            f"{_ok('Applied')} gateway mode {profile!r}; publish a matching bundle to "
+            f"{_disp(_gateway_bundle_path(written).shown)}."
+        )
+        status = _shell_join(["mms", "gateway", "status", "--config", str(path)])
+        hint = (
+            "; run `mms gateway status` with --config naming this file to check."
+            if status == _HINT_UNRENDERABLE
+            else f"; run `{status}` to check."
+        )
+        _gateway_mode_warn(
+            f"the config was written, but reading it the way the server starts failed: {readback}",
+            hint=hint,
+        )
+        return
+    config, env_fields = readback
+    tg = config.toolgraph
+    loads_bundle = tg.enabled and tg.source == "bundle"
+    bundle, error = _gateway_bundle_precheck(config) if loads_bundle else (None, None)
+    if bundle is not None:
+        # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry
+        # a surrogateescaped byte, and the config write has already landed.
+        click.echo(
+            f"{_ok('Applied')} gateway mode {profile!r}; publish a matching bundle to "
+            f"{_disp(bundle.shown)}."
+        )
+    else:
+        click.echo(f"{_ok('Applied')} gateway mode {profile!r}.")
+    effective = config.exposure.profile
+    overridden = [name for name in env_fields if name in _GATEWAY_MODE_FIELDS]
+    if overridden:
+        # Every field mode writes, whichever won, so an override of one
+        # field next to another is never left unexplained.
+        shown = bundle.shown if bundle is not None else _gateway_bundle_path(tg.bundle_path).shown
+        settings = (
+            f"profile {effective.value!r}, Toolgraph "
+            f"{'enabled' if tg.enabled else 'disabled'}, source {tg.source!r}, bundle {shown}"
+        )
+        _gateway_mode_warn(
+            f"the environment overrides {', '.join(overridden)} written to the config; "
+            "with this file and the current environment, the effective settings are "
+            f"{settings}."
+        )
+    # The server loads the bundle at start only through the proxy manager,
+    # which it starts only when the proxy is enabled.
+    if bundle is None or not config.enabled:
+        return
+    strict = effective.value == "strict"
+    missing = (
+        f"no policy bundle exists at {bundle.shown}; "
+        "strict mode will refuse to start until one is published."
+    )
+    if error == _GATEWAY_PROFILE_MISMATCH:
+        # Strict refuses to start on any rejected bundle; the other profiles
+        # start and leave the bundle unenforced.
+        consequence = (
+            "strict mode will refuse to start until it is fixed"
+            if strict
+            else "bundle enforcement is unavailable until it is fixed"
+        )
+        _gateway_mode_warn(f"{error}; {consequence}.")
+    elif not strict:
+        return
+    elif error is not None:
+        _gateway_mode_warn(
+            missing
+            if bundle.missing
+            else f"{error}; strict mode will refuse to start until it is fixed."
+        )
+    elif bundle.st_mode is not None and stat.S_ISDIR(bundle.st_mode):
+        # Startup's read of a directory fails, and strict refuses on it.
+        _gateway_mode_warn(missing)
+    elif bundle.st_mode is not None and not stat.S_ISREG(bundle.st_mode):
+        # A FIFO or device passes startup's stat(), and its read can block
+        # rather than fail: no prediction about startup here.
+        _gateway_mode_warn(
+            f"policy bundle path {bundle.shown} is not a regular file; publish the "
+            "bundle as a regular file there."
         )
 
 
