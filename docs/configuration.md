@@ -664,8 +664,14 @@ Use `review` first for a vibe-coding-friendly rollout, inspect decisions with
 `mms gateway explain`, then switch to `strict` after the catalog and grants are
 stable. Both inspection commands take `--json`; their failure codes are listed
 under the `--json` contract in [cli.md](cli.md#mms--memtomem-stm-proxy). `mms gateway mode` previews by default; only `--apply` writes the
-configuration. Applying `strict` warns when the target bundle does not exist;
-the next server start will fail closed until Toolgraph publishes it.
+configuration. After `--apply` it reads the configuration the way the server
+starts: it warns when `MEMTOMEM_STM_*` values override what it wrote, and when
+a `strict` bundle configuration would stop the server from starting because it
+finds no usable file at the bundle path or the two profiles differ (with the
+proxy disabled, once it is enabled). The answer is for the selected config file
+with the command's own environment and working directory, not an MCP client
+registration's `env` block. See the
+[gateway CLI reference](reference/cli-gateway.md#toolgraph-policy-gateway).
 
 With `source: "stdio"`, enabling the block makes the graph's backend a startup
 prerequisite. The four `on_*` knobs choose the posture when the consult
