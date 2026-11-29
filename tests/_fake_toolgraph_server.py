@@ -18,6 +18,11 @@ Input-driven behaviors (so one fixture covers every adapter path):
 
 * ``profile == "boom"`` raises (unknown-profile mirror) → ``isError`` →
   the adapter raises ``ToolgraphProtocolError``.
+* ``profile == "nested"`` with candidates returns the normal, valid verdict plus
+  a ``note`` holding ``NESTED_MARKER``; a test that makes the decoder raise
+  ``RecursionError`` on that marker drives the adapter to
+  ``ToolgraphProtocolError``. The empty-candidate probe is unmarked, so the
+  failure lands on the full consult, past the probe.
 * ``profile == "sleep"`` blocks far longer than any test timeout → the
   adapter's per-consult ``asyncio.wait_for`` fires → ``ToolgraphUnreachableError``.
 * ``agent == "ghost"`` returns ``agent_found=False`` as a *structured*
@@ -68,6 +73,13 @@ def _backend_unavailable() -> CallToolResult:
         structured_content=payload,
         is_error=True,
     )
+
+
+NESTED_MARKER = "__stm_test_decoder_exhausted__"
+"""Carried by a ``profile == "nested"`` verdict. How deep JSON must nest before
+``json.loads`` raises ``RecursionError`` depends on the platform's stack (Linux
+CPython 3.14 decodes 100 000 levels that macOS does not), so the tests make the
+STM-side decoder raise on this marker instead of relying on depth."""
 
 
 # Arbitrary fixed monotonic graph generation so tests can assert the field is
@@ -137,7 +149,7 @@ async def eligible_tools(agent: str, candidates: list[str], profile: str = "stri
         else:
             eligible.append(candidate)
 
-    return {
+    verdict: dict[str, Any] = {
         "agent": agent,
         "agent_found": True,
         "profile": profile,
@@ -145,6 +157,9 @@ async def eligible_tools(agent: str, candidates: list[str], profile: str = "stri
         "rejected": rejected,
         "graph_generation": _generation(),
     }
+    if profile == "nested" and candidates:  # the #494 empty probe stays unmarked
+        verdict["note"] = NESTED_MARKER
+    return verdict
 
 
 def _unresolved_feature(candidate: str) -> dict:
