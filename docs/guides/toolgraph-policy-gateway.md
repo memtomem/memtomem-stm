@@ -228,7 +228,13 @@ tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
 - A bundle whose agent or profile does not match the config is rejected, never
   adopted. Under `strict` that fails closed; under `review` or `explore` STM
   warns, reports degraded status, and keeps its last known good snapshot (none
-  at startup, so calls go through). After changing the config's agent or
-  profile, restart STM so the bundle is checked against it.
+  at startup, so calls go through). A running STM applies the same checks
+  again at the next proxied call or advertisement build after the config's
+  agent, profile or bundle path changes, even when the bundle file is
+  unchanged. Under `strict` a mismatch then denies proxied calls and withholds
+  the tools from the next advertisement build; under `review` STM reports
+  degraded status, keeps the last valid bundle (rebound to the current
+  `server_name_map` and catalogue) and records would-block calls; `explore`
+  ignores Toolgraph rejections.
 - STM bundle mode never launches Toolgraph. Toolgraph and Ladybug may be fully
   stopped after the bundle is published.

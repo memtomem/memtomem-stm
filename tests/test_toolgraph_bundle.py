@@ -2721,3 +2721,245 @@ def test_parser_wraps_decoder_recursion_error(monkeypatch):
 def test_parser_rejects_deep_malformed_json():
     with pytest.raises(PolicyBundleError):
         parse_policy_bundle(b"[" * 100_000, expected_agent="stm-proxy", expected_profile="strict")
+
+
+# --- Live config edits against an unchanged bundle (#1586) -----------------
+#
+# The refresh's fast path compared only the bundle file's stamp, so a live edit
+# of an input the validation or the bind reads — the agent, either profile, the
+# bundle path, the server-name map, the penalty scale — never reached them while
+# the file stayed the same. Each edit below goes through the real config loader
+# (file + mtime), as an operator's edit would.
+
+
+def _edit_config(
+    manager,
+    tmp_path: Path,
+    path: Path,
+    *,
+    profile: str = "strict",
+    query_profile: str | None = None,
+    **toolgraph: object,
+) -> None:
+    payload = _bundle_config(path, profile=profile)
+    if query_profile is not None:
+        payload["toolgraph"]["query_profile"] = query_profile
+    payload["toolgraph"].update(toolgraph)
+    _reload_config(manager, tmp_path, payload)
+
+
+def _spy_bundle_loads(monkeypatch) -> Mock:
+    spy = Mock(wraps=manager_mod.load_policy_bundle)
+    monkeypatch.setattr(manager_mod, "load_policy_bundle", spy)
+    return spy
+
+
+@pytest.mark.asyncio
+async def test_live_agent_change_withholds_an_unchanged_strict_bundle_at_the_next_call(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, agent_id="other-agent")
+    # The call is the first thing to run after the edit, so it is the call
+    # path's own refresh that sees the new agent, not an earlier list build.
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] == REASON_TOOLGRAPH_PROTOCOL_ERROR
+
+    _edit_config(manager, tmp_path, path)
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["degraded"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_agent_change_withholds_an_unchanged_strict_bundle_from_the_next_list(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert [item.original_name for item in manager.get_proxy_tools()] == ["read"]
+
+    _edit_config(manager, tmp_path, path, agent_id="other-agent")
+    assert manager.get_proxy_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_live_query_profile_change_alone_withholds_under_strict(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, query_profile="review")
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_live_exposure_profile_change_alone_rejects_the_bundle(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["degraded"] is False
+
+    # exposure moves to review; query_profile stays strict, so they disagree.
+    _edit_config(manager, tmp_path, path, profile="review", query_profile="strict")
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+
+
+@pytest.mark.asyncio
+async def test_live_profile_pair_change_rechecks_the_bundles_declared_profile(tmp_path):
+    """Both settings move together, so the equality guard passes and only the
+    loader's check of the profile the bundle declares can catch the change."""
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, profile="strict")
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_keeps_the_last_known_good_bundle_after_a_live_agent_change(tmp_path):
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review", decision="rejected"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["would_block_calls"] == 1
+
+    _edit_config(manager, tmp_path, path, profile="review", agent_id="other-agent")
+    # The tool is rejected by the kept snapshot, so a call that still counts
+    # as would-block proves the snapshot was kept, not dropped.
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["using_last_known_good"] is True
+    assert status["would_block_calls"] == 2
+
+
+@pytest.mark.asyncio
+async def test_review_rebinds_the_kept_bundle_to_a_live_server_name_map(tmp_path):
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    path.write_text("broken", encoding="utf-8")
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["using_last_known_good"] is True
+    assert manager.get_toolgraph_status()["would_block_calls"] == 0
+
+    _edit_config(manager, tmp_path, path, profile="review", server_name_map={"srv": "renamed"})
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager._toolgraph_external_rejects == {("srv", tool.name): REASON_TOOLGRAPH_UNMAPPED}
+    assert manager.get_toolgraph_status()["would_block_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_strict_rejection_then_review_restores_the_bind_diagnostics(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    bound = manager.get_toolgraph_status()["bind_stats"]
+    assert bound["catalog_total"] == 1
+    path.write_text("broken", encoding="utf-8")
+    manager._refresh_toolgraph_bundle()
+    assert manager.get_toolgraph_status()["bind_stats"] == {}
+
+    _edit_config(manager, tmp_path, path, profile="review")
+    manager._refresh_toolgraph_bundle()
+    status = manager.get_toolgraph_status()
+    assert status["using_last_known_good"] is True
+    assert status["bind_stats"] == bound
+
+
+@pytest.mark.asyncio
+async def test_live_server_name_map_change_rebinds_an_unchanged_strict_bundle(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, server_name_map={"srv": "renamed"})
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_UNMAPPED):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+def test_live_risk_penalty_scale_change_rebinds_without_rereading(tmp_path, monkeypatch):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert manager._toolgraph_risk_penalties == {("srv", tool.name): 0.8}
+    assert loads.call_count == 1
+
+    _edit_config(manager, tmp_path, path, risk_penalty_scale=0.5)
+    manager._refresh_toolgraph_bundle()
+    assert manager._toolgraph_risk_penalties == {("srv", tool.name): 0.4}
+    assert loads.call_count == 1
+
+
+def test_live_bundle_path_alias_reloads_and_a_failed_bind_retries(tmp_path, monkeypatch):
+    """A hardlink has the stamp of the file it aliases, so only the path can
+    tell the refresh that the config now names another file."""
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert loads.call_count == 1
+    alias = tmp_path / "alias-bundle.json"
+    os.link(path, alias)
+    payload = _bundle_config(alias)
+    _reload_config(manager, tmp_path, payload)
+
+    real_apply = manager._apply_toolgraph_policy_snapshot
+    manager._apply_toolgraph_policy_snapshot = Mock(side_effect=RuntimeError("bind bug"))
+    with pytest.raises(RuntimeError, match="bind bug"):
+        manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 2
+
+    # The failed bind published nothing, so the next refresh tries again.
+    manager._apply_toolgraph_policy_snapshot = real_apply
+    manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 3
+    manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 3
+
+
+def test_an_equal_config_generation_keeps_the_fast_path(tmp_path, monkeypatch):
+    """Control: a reload that changes nothing the refresh reads re-reads nothing."""
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert loads.call_count == 1
+    seeded = manager._config_loader.current
+    binds = Mock(wraps=manager._apply_toolgraph_policy_snapshot)
+    manager._apply_toolgraph_policy_snapshot = binds
+
+    _edit_config(manager, tmp_path, path)
+    manager._refresh_toolgraph_bundle()
+    manager._refresh_toolgraph_bundle()
+    # A new generation was adopted (not the seeded object kept), with equal inputs.
+    assert manager._config_loader.current is not seeded
+    assert manager._config_loader.current.toolgraph.agent_id == "stm-proxy"
+    assert loads.call_count == 1
+    binds.assert_not_called()

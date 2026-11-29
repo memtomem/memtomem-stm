@@ -131,6 +131,15 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A running STM now checks an unchanged Toolgraph policy bundle again when the
+  config's `toolgraph.agent_id`, `toolgraph.query_profile`,
+  `exposure.profile` or `toolgraph.bundle_path` changes, at the next proxied
+  call or advertisement build, instead of keeping the snapshot it had checked
+  against the old values until the bundle file changed or STM restarted. Under
+  `strict`, a bundle compiled for another agent or profile now denies proxied
+  calls after such an edit, as it fails startup. A live `server_name_map` or
+  `risk_penalty_scale` edit now rebinds the loaded bundle too; while the bundle
+  is unchanged and valid, that rebind does not re-read it (#1586).
 - A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
   arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
