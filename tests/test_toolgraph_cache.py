@@ -17,6 +17,7 @@ from memtomem_stm.proxy.tool_eligibility import (
 )
 from memtomem_stm.proxy.toolgraph_cache import IDENTITY_POLICY, GraphConsultCache
 from memtomem_stm.utils.local_key import LocalKeyError, key_path_for
+from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on
 
 _PROV = "prov-fp"
 _AGENT = "stm-proxy"
@@ -517,6 +518,21 @@ class TestCorruptRow:
         _put(cache)
         cache._db.execute("UPDATE toolgraph_consult SET verdict_json = ?", ("{not valid json",))
         cache._db.commit()
+        assert cache.get(_PROV, _AGENT, _PROFILE, "hashA", 11) is None
+        assert cache._db.execute("SELECT COUNT(*) FROM toolgraph_consult").fetchone()[0] == 0
+
+    def test_too_deeply_nested_json_row_is_dropped_as_miss(self, cache, monkeypatch):
+        # A row nested past the decoder's depth raises RecursionError, not a
+        # ValueError; it is corrupt like any other unreadable row (#1349). The
+        # depth that does it is platform dependent, so the error is injected.
+        _put(cache)
+        (stored,) = cache._db.execute("SELECT verdict_json FROM toolgraph_consult").fetchone()
+        marked = json.dumps({**json.loads(stored), "note": DECODER_EXHAUSTED_MARKER})
+        cache._db.execute("UPDATE toolgraph_consult SET verdict_json = ?", (marked,))
+        cache._db.commit()
+        # Control: the marked row is otherwise valid and live.
+        assert cache.get(_PROV, _AGENT, _PROFILE, "hashA", 11) is not None
+        exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
         assert cache.get(_PROV, _AGENT, _PROFILE, "hashA", 11) is None
         assert cache._db.execute("SELECT COUNT(*) FROM toolgraph_consult").fetchone()[0] == 0
 

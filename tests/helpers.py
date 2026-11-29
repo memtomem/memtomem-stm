@@ -38,6 +38,32 @@ def set_home(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
     monkeypatch.setenv("USERPROFILE", str(path))
 
 
+DECODER_EXHAUSTED_MARKER = "__stm_test_decoder_exhausted__"
+"""Text that :func:`exhaust_decoder_on` makes ``json.loads`` refuse; the fake
+tool-graph server's ``nested`` profile carries the same string."""
+
+
+def exhaust_decoder_on(monkeypatch: pytest.MonkeyPatch, marker: str) -> None:
+    """Make ``json.loads`` raise ``RecursionError`` for any document holding
+    ``marker``, and decode everything else as usual.
+
+    How deep JSON must nest before the decoder raises depends on the platform's
+    stack: CPython 3.14 on Linux decodes 100 000 levels that it refuses on macOS.
+    A test of a handler for that error therefore injects it (#1349).
+    """
+    import json
+
+    real_loads = json.loads
+
+    def loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        text = s.decode("utf-8", "replace") if isinstance(s, (bytes, bytearray)) else s
+        if isinstance(text, str) and marker in text:
+            raise RecursionError("injected: maximum recursion depth exceeded while decoding")
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
+
+
 def claude_key(path: Path) -> str:
     """How Claude Code spells ``path`` as a ``projects`` key: resolved, NFC,
     ``/``-separated on Windows too (#1271).
