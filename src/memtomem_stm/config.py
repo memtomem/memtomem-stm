@@ -23,7 +23,11 @@ from pydantic_settings import (
 )
 
 from memtomem_stm.cli.host_runtime import HOOK_FLAG_NAMES, active_hook_flags, hook_flags_scope
-from memtomem_stm.proxy.config import ProxyConfig, UpstreamServerCompletionSource
+from memtomem_stm.proxy.config import (
+    ProxyConfig,
+    UpstreamServerCompletionSource,
+    guard_env_decode_depth,
+)
 from memtomem_stm.surfacing.config import SurfacingConfig
 
 
@@ -674,7 +678,17 @@ class STMConfig(BaseSettings):
         so they outrank every form the environment can give the same field
         (#1537). The completion source still reads the environment source
         itself: the flags never touch ``proxy``.
+
+        A value nested deeper than ``MAX_ENV_JSON_DEPTH``, or too deep for the
+        JSON decoder, raises ``SettingsError`` from the environment and dotenv
+        sources, not ``RecursionError``
+        (``guard_env_decode_depth``, #1590), so every
+        caller that handles a malformed value handles it too.
         """
+        # The dotenv source is one too (``_env_file=`` reads the same values).
+        for source in (env_settings, dotenv_settings):
+            if isinstance(source, EnvSettingsSource):
+                guard_env_decode_depth(source)
         flags = active_hook_flags()
         env_source = _HookFlagsOverEnv(settings_cls, env_settings, flags) if flags else env_settings
         return (

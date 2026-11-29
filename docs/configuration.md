@@ -539,6 +539,13 @@ The per-upstream timeout fields form a three-part contract:
   wall-clock across all attempts of one call: each attempt's effective timeout
   is `min(call_timeout_seconds, remaining deadline)`.
 
+All three must be finite positive numbers, as must `lock_timeout_seconds`,
+`llm_timeout_seconds` ([LLM Compression](compression.md#llm-compression)),
+`toolgraph.timeout_seconds` and `relevance_scorer.embedding_timeout` (the
+embedding HTTP timeout). The proxy file loader rejects `Infinity` (which
+`json.loads` reads) in one of them after applying `MEMTOMEM_STM_PROXY__*`
+overrides; `mms config validate` checks the file as written (#1560).
+
 `circuit_max_failures` / `circuit_reset_seconds` configure the per-upstream
 circuit breaker (#608). The breaker counts **one failure per call** that
 exhausts its retry/deadline budget on a transport fault or timeout — not one

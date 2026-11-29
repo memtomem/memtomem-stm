@@ -106,6 +106,19 @@ changes inline only. See the deprecation policy in
   (`mms daemon start`/`status`/`restart`/`stop`, `mms init`/`register`,
   `mms doctor`, `mms status`/`list`/`health`, `mms stats`) keep their
   existing handling of an invalid value; that was not re-measured here.
+- The proxy's deadline fields must be finite, as `surfacing.timeout_seconds`
+  now is (#1601, issue #1560): per upstream `connect_timeout_seconds`,
+  `call_timeout_seconds` and `overall_deadline_seconds`, and
+  `lock_timeout_seconds`, `llm_timeout_seconds`, `toolgraph.timeout_seconds`
+  and `relevance_scorer.embedding_timeout`.
+  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is now
+  refused for each of them; it was accepted before (for `call_timeout_seconds`
+  only when `overall_deadline_seconds` was `inf` too). `nan` and `-inf` were
+  already refused and now report `finite_number`. Measured with
+  `MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS=inf`, the MCP server exits 1
+  (it started before); with `"lock_timeout_seconds": Infinity` in the file,
+  `mms config validate` and `mms tune` exit 1 (exit 0 before). An invalid
+  value is handled as any other invalid proxy config is.
 - `mms project show NAME` now points to `mms project list` when `NAME` is
   unknown (#1556, issue #1553).
   **Behavior change**: the unknown-name error on stderr gains
@@ -128,10 +141,33 @@ changes inline only. See the deprecation policy in
   argument; a bundle path that does not lead to a file reads `no usable policy
   bundle file at …; strict mode will refuse to start with this config and
   environment`, a profile mismatch is warned too, and both say so when the
-  proxy is disabled. If the configuration
-  cannot be read as the server reads it, `mode` warns that overrides and the
-  bundle were not checked, instead of checking the written path. A bundle path
-  with an unknown `~user` no longer ends in a traceback after the write.
+  proxy is disabled. If the configuration cannot be read as the server reads it,
+  `mode` warns that overrides and the bundle were not checked, instead of
+  checking the written path. A bundle path with an unknown `~user` no longer
+  ends in a traceback after the write.
+- A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
+  arrays and objects, or nests too deeply for the decoder, is now reported like any other
+  value that cannot be decoded, instead of ending `mms` commands with a
+  `RecursionError` traceback and, under `--json`, an empty stdout (issue
+  #1590). The limit is fixed because the decoder's own limit moves with the
+  Python version and stack size. Where `status`, `list`, `health`, `doctor` and
+  the gateway commands read the environment the way the server starts, and the
+  first value settings fails on is the too-deep one, they say "nested too
+  deeply to parse" and name the candidate variables, never a value.
+  Recursion while settings merges two values that each pass is still not
+  guarded (issue #1595); the pair that issue reports, two values each deeper
+  than the limit, is now refused value by value before any merge. A refused
+  bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
+  writing command run without `--config` writes the default file, as for any
+  other refused block (issue #1596).
+  **Behavior change**: a value that decodes to more than 100 levels and used to
+  be accepted is now refused, even under a key the config ignores. Commands that crashed on such a value now run as they
+  do under any other undecodable one, so a command that writes the config
+  file, such as `remove`, now writes it. When the too-deep value is a
+  `MEMTOMEM_STM_PROXY*` one and the rest of the environment builds, `mms hook`
+  and the daemon now build with every `MEMTOMEM_STM_PROXY*` variable ignored,
+  valid ones included, as for other undecodable proxy values. The server still
+  refuses to start, now with a settings error instead of a `RecursionError`.
 - `mms hook` sizes its outer backstop from the surfacing timeout the settings
   build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
   (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`
@@ -210,6 +246,27 @@ changes inline only. See the deprecation policy in
   deadline that 6 significant digits do not print exactly. Flag advice is now
   spelled with up to 15 significant digits and no exponent below `1e+15`, so
   `1e+06` reads `1000000`. The hook's own handling of its flags is unchanged.
+- The hook's daemon deadline keeps its one-second grace above the surfacing
+  deadline in the words its settings build reads (#1600, issue #1594). The grace
+  was added before both deadlines were spelled with 15 significant digits, and
+  each spelling rounds on its own, so the two could build slightly less than a
+  second apart at any size (`3.004857197904855` left `0.99999999999999` s), and
+  from about `1e14` s substantially less: a surfacing flag of
+  `99999999999999.5` left 0.5 s, and `327321033192103.5` built both deadlines
+  as `327321033192104`. The daemon
+  deadline is now raised from the spelled surfacing deadline, to the next
+  15-digit word up when the nearest one reads back short, and reads back above
+  it, except beside `1.79769313486231e+308`, the largest word that reads back as
+  finite, where the two stay equal. `mms hook install` writes the same daemon
+  word the hook builds from those inputs.
+  **Behavior change**: a daemon word raised to the grace can change in its last
+  digit, either way, and a large one by more: `1e308` now installs
+  `--daemon-timeout-seconds 1.00000000000001e+308` instead of `1e+308`; a
+  surfacing deadline of `0.123456789012344` gives `1.12345678901235`, not
+  `1.12345678901234`; one of `1.0020000000000049` gives `2.002`, not
+  `2.00200000000001`. A configured daemon deadline whose own word already
+  keeps the grace is written as that word, even where the old code wrote
+  another (daemon `2.002` beside that surfacing deadline stays `2.002`).
 - `mms doctor` no longer aborts with `OverflowError` when the surfacing deadline
   is above about `9e307` seconds (#1575, issue #1561). Rounding the hook deadline it
   requires up to 0.5 s doubled the value, which overflowed; a value that large

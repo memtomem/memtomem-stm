@@ -74,11 +74,11 @@ def is_only_cancellation(exc: BaseException) -> bool:
 # ``finally`` releasing the gate.
 CLOSE_DRAIN_GRACE_SECONDS = 2.0
 
-# Stand-in deadline for a timeout that is not one. Validation admits ``+inf``
-# outright (``gt=0.0``; the same hole #722 closed for the hook deadline), and
-# ``NaN`` — which that comparison does reject — still arrives by assignment,
-# since these models are mutable and assignment is not re-validated. Either
-# would restore exactly the unbounded shutdown this gate exists to prevent.
+# Stand-in deadline for a timeout that is not one. Validation refuses ``+inf``
+# and ``NaN`` (#1560), but both still arrive by assignment, since these models
+# are mutable and assignment is not re-validated. ``+inf`` would restore
+# exactly the unbounded shutdown this gate exists to prevent, and ``NaN``
+# collapses through the comparisons and can cut the drain to its grace period.
 # A *finite* timeout, however long, is a bound the operator chose: the drain
 # honors it rather than cutting a valid call short.
 UNBOUNDED_TIMEOUT_FALLBACK_SECONDS = 60.0
@@ -87,10 +87,10 @@ UNBOUNDED_TIMEOUT_FALLBACK_SECONDS = 60.0
 def normalize_timeout(timeout: float) -> float:
     """Replace a timeout that is not a bound with one that is.
 
-    ``llm_timeout_seconds`` is validated ``gt=0.0``, which admits ``+inf``
-    (``NaN`` fails that comparison, but these models are mutable and
-    assignment is not re-validated — the PR that added this gate mutates one
-    in its own tests). Neither is a deadline: ``+inf`` makes
+    ``llm_timeout_seconds`` is validated finite (#1560), but these models are
+    mutable and assignment is not re-validated — the PR that added this gate
+    mutates one in its own tests — so ``+inf`` and ``NaN`` can still reach
+    here. Neither is a deadline: ``+inf`` makes
     ``asyncio.wait_for`` unbounded, and ``NaN`` collapses through comparisons.
 
     Callers normalize ONCE and use the result for both their own

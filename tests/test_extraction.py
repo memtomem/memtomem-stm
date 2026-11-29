@@ -1051,10 +1051,10 @@ class TestInFlightGate:
 
     @pytest.mark.parametrize("bad", [float("inf"), float("nan")])
     def test_non_finite_capture_is_substituted_not_propagated(self, bad: float):
-        # llm_timeout_seconds is only gt=0.0, which admits +inf, and NaN slips
-        # through comparisons (the hole #722 closed for the hook deadline).
+        # llm_timeout_seconds is validated finite (#1560), but assignment is not
+        # re-validated, so +inf and NaN can still be captured here.
         # Neither may reach the drain: +inf would never time out, and NaN
-        # survives max(0.0, nan) -> 0.0, which would hand a simultaneously
+        # gives max(0.0, nan) == 0.0, which would hand a simultaneously
         # live caller nothing but the grace.
         from memtomem_stm.utils.anyio_shutdown import (
             CLOSE_DRAIN_GRACE_SECONDS,
