@@ -269,6 +269,21 @@ def test_validation_hint_reads_past_a_value_too_deep_that_a_null_block_hid():
     assert hint == ""
 
 
+def test_validation_hint_does_not_blame_an_object_past_the_fixed_limit():
+    # The variable declares the failing entry, but settings refuses it as too
+    # deep, so it is not what the build read. One level shallower, it is.
+    with pytest.raises(ValidationError) as info:
+        STMConfig(proxy={"upstream_servers": {"sv": {"command": "echo"}}})  # type: ignore[arg-type]
+    servers = "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS"
+
+    def hint_for(pad_depth: int) -> str:
+        value = '{"sv": {"command": "echo"}, "pad": ' + _nest(pad_depth) + "}"
+        return env_var_hint_for_validation_error(info.value, {BARE: "null", servers: value})
+
+    assert servers in hint_for(MAX_ENV_JSON_DEPTH - 1)
+    assert hint_for(MAX_ENV_JSON_DEPTH) == ""
+
+
 def test_cli_config_path_resolves_beside_a_value_too_deep(decoder_too_deep, monkeypatch, tmp_path):
     other = tmp_path / "other.json"
     monkeypatch.setenv(LEAF, MARKER)

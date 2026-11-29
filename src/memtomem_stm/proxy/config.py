@@ -144,9 +144,11 @@ class _DecodeTooDeep(Exception):
 # Deepest JSON nesting a ``MEMTOMEM_STM_*`` value may decode to. Where the
 # decoder runs out of stack moves with the Python version and the stack size:
 # on 3.14 the limit is the C stack, so a value one platform refuses decodes on
-# another, and then fails later in validation or ``repr`` (#1590). Refusing at
-# a fixed depth well below every such limit makes the outcome the same
-# everywhere. No setting nests more than a few levels.
+# another, and then fails later in validation or ``repr`` (#1590). The cap is
+# checked on the decoded tree, so every value that decodes is held to the same
+# fixed depth, well below every such limit. A text the decoder itself runs out
+# of stack on is refused too; that text can still differ by platform when a
+# duplicate key drops the deep member. No setting nests more than a few levels.
 MAX_ENV_JSON_DEPTH = 100
 
 
@@ -1232,6 +1234,9 @@ def implicated_env_vars(
             # decode declared nothing settings read either; it reaches here
             # when the build never decoded it, a ``null`` block hiding it for
             # one (#1590).
+            return False
+        if _nested_deeper_than(node, MAX_ENV_JSON_DEPTH):
+            # Past the cap settings refuses it, so it declared nothing either.
             return False
         for key in target[len(path) :]:
             if not isinstance(node, dict):
