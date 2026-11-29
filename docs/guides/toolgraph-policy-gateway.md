@@ -213,8 +213,11 @@ ladder like any other — `strict` withholds it, `review` demotes it, `explore`
 ignores it. Under `strict` this means a genuinely new upstream tool cannot be
 advertised until STM restarts, **even when the graph would have granted it**.
 Restart STM/the MCP client to pick it up. Bundle mode has no equivalent state:
-its decisions are rebound against the live catalogue on every refresh, so a new
-tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
+with a valid bundle loaded, its decisions are rebound against the live
+catalogue by the next proxied call or advertisement build after the catalogue
+changes. A new tool the bundle has a decision for, with a matching contract,
+follows that decision; one it has no decision for becomes `toolgraph_unmapped`,
+and one whose contract differs from the decision's becomes `toolgraph_drifted`.
 
 ## Trust and troubleshooting
 
