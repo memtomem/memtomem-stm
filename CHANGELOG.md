@@ -188,6 +188,22 @@ changes inline only. See the deprecation policy in
   calls after such an edit, as it fails startup. A live `server_name_map` or
   `risk_penalty_scale` edit now rebinds the loaded bundle too; while the bundle
   is unchanged and valid, that rebind does not re-read it (#1586).
+- An LTM adapter owner task cancelled while idle now closes its MCP client
+  contexts in its own task, as the upstream owners do. A SIGTERM or SIGINT
+  cancels every task the server started, this owner included, and with a warm
+  stdio LTM child the owner used to exit with the session still open: `stop()`
+  logged `LTM adapter owner task already gone — abandoning open MCP client
+  contexts` and the leaked-child sweep terminated the child. Measured with a
+  real stdio child before the fix, that is what ended it; after it, the log
+  shows the in-task close and the sweep, which still runs, terminates nothing
+  (issue #1571). The close runs with the owner's own cancellation cleared, so
+  anyio 4.16 does not re-raise it from the first cancel scope the close exits.
+  While the close runs, new searches get `no_session` and lifecycle ops are
+  refused at once; an RPC already in flight can fail as a transport error.
+  Once the owner is gone, and unless the adapter is stopping, the next search
+  can start a fresh session. Outside a shutdown the session also closes now:
+  before, an owner cancelled this way left its session serving until the next
+  lifecycle op abandoned it.
 - A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
   arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
