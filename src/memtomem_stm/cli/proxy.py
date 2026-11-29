@@ -2053,7 +2053,9 @@ def _gateway_expand_bundle_path(raw: Path) -> _GatewayBundlePath:
     return _GatewayBundlePath(str(expanded), expanded, None)
 
 
-def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
+def _gateway_bundle_path(
+    raw: Path, expanded: _GatewayBundlePath | None = None
+) -> _GatewayBundlePath:
     """Resolve the bundle path inside the runtime's own reject barrier.
 
     ``ProxyManager._refresh_toolgraph_bundle`` runs ``expanduser()`` and
@@ -2062,9 +2064,12 @@ def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
     ``~user`` raises ``RuntimeError``, a NUL ``ValueError``). The same barrier
     here, so these commands reject what startup rejects. A ``stat()``
     ``OSError`` keeps the bundle loader's wording, so a missing bundle reads
-    as it always has; anything else is named by type only.
+    as it always has; anything else is named by type only. *expanded* is a
+    ``_gateway_expand_bundle_path(raw)`` result the caller also displays, so
+    the path probed and the path shown come from one ``~user`` lookup.
     """
-    expanded = _gateway_expand_bundle_path(raw)
+    if expanded is None:
+        expanded = _gateway_expand_bundle_path(raw)
     if expanded.path is None:
         return expanded
     try:
@@ -2313,6 +2318,8 @@ class _GatewayModeCheck(NamedTuple):
     """What a server on the config would do with the bundle, one sentence each."""
     directory: bool
     """The strict check found a directory at the bundle path."""
+    expanded: _GatewayBundlePath | None = None
+    """The expansion the strict check probed, for display; ``None`` otherwise."""
 
 
 _GATEWAY_DISABLED = " (once the proxy is enabled; `enabled` is false now)"
@@ -2350,7 +2357,8 @@ def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
             False,
         )
     reasons = []
-    bundle = _gateway_bundle_path(toolgraph.bundle_path)
+    expanded = _gateway_expand_bundle_path(toolgraph.bundle_path)
+    bundle = _gateway_bundle_path(toolgraph.bundle_path, expanded)
     # Classified from the one guarded ``stat()``. "usable", not "no file": the
     # path may name a file this process cannot reach.
     directory = bundle.st is not None and stat.S_ISDIR(bundle.st.st_mode)
@@ -2370,6 +2378,7 @@ def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
             for reason in reasons
         ],
         directory,
+        expanded,
     )
 
 
@@ -2440,10 +2449,12 @@ def gateway_mode(
     unexpandable = None
     if config is not None and unchecked is None and not overridden:
         check = _gateway_mode_check(config)
-        target = _gateway_expand_bundle_path(target_bundle)
+        # No override, so a strict check probed this same written path: show
+        # its expansion rather than looking ``~user`` up a second time.
+        target = check.expanded or _gateway_expand_bundle_path(target_bundle)
         if target.path is None:
             # Under strict the refusal already names the path.
-            if not check.warnings:
+            if check.expanded is None:
                 unexpandable = target.error
         elif not check.directory:
             publish = f"; publish a matching bundle to {_disp(target.shown)}"

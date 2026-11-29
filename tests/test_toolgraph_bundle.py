@@ -1768,6 +1768,17 @@ def test_gateway_env_overrides_name_declared_fields_only(tmp_path, monkeypatch):
     assert document["env_overrides"] == []
 
 
+def _first_lookup_after(read, lookups: list[str]):
+    """Run *read*, then forget the ``~user`` lookups it made (config validation's)."""
+
+    def wrapped(*args, **kwargs):
+        result = read(*args, **kwargs)
+        lookups.clear()
+        return result
+
+    return wrapped
+
+
 class TestGatewayModeUnderEnvironment:
     """``gateway mode --apply`` reports on the config the server would start (#1592)."""
 
@@ -2202,6 +2213,41 @@ class TestGatewayModeUnderEnvironment:
         assert f"{self.UNEXPANDABLE}{Path(raw)}: RuntimeError; no publish target is named." in (
             output
         )
+
+    def test_strict_probes_and_shows_one_expansion_of_the_path(self, tmp_path, monkeypatch):
+        """A ``~user`` lookup that fails once must not leave a publish target (#1607).
+
+        The probe and the ``Applied`` line share one expansion, so the
+        refusal and the publish target cannot name two different paths.
+        """
+        config, _ = _gateway_file(tmp_path)
+        raw = "~flaky-1607/policy.json"
+        real_expanduser = Path.expanduser
+        lookups: list[str] = []
+
+        def expanduser(self):
+            if str(self).startswith("~flaky-1607"):
+                lookups.append(str(self))
+                if len(lookups) == 1:
+                    raise RuntimeError("Could not determine home directory.")
+                return Path(str(tmp_path / "home") + str(self)[len("~flaky-1607") :])
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+        data = json.loads(config.read_text())
+        data["toolgraph"]["bundle_path"] = raw
+        config.write_text(json.dumps(data))
+        monkeypatch.setattr(
+            proxy_cli,
+            "_runtime_proxy_read",
+            _first_lookup_after(proxy_cli._runtime_proxy_read, lookups),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
+        assert self.PUBLISH not in output
+        assert len(lookups) == 1
 
     def test_an_override_prints_before_the_strict_bundle_probe(self, tmp_path, monkeypatch):
         """A slow strict probe must not hold back lines that do not depend on it (#1607)."""

@@ -153,8 +153,8 @@ changes inline only. See the deprecation policy in
   enabled, when `enabled` is false), and a running one that reloads into the
   same mismatch keeps its previous bundle snapshot only if it has one. Showing
   the publish target no longer adds a `stat()` of the bundle path under the
-  config write lock; under `strict` the startup check still makes its one
-  probe (issue #1607).
+  config write lock; under `strict` the startup check makes at most one
+  (issue #1607).
   **Behavior change**: under `strict`, a directory at the bundle path reads
   `<path> is a directory; toolgraph.bundle_path must name a policy bundle
   file; strict mode will refuse to start …` instead of `no usable policy bundle
