@@ -145,6 +145,21 @@ changes inline only. See the deprecation policy in
   `mode` warns that overrides and the bundle were not checked, instead of
   checking the written path. A bundle path with an unknown `~user` no longer
   ends in a traceback after the write.
+- `mms gateway mode --apply` now warns about a `toolgraph.query_profile` /
+  `exposure.profile` mismatch under `review` and `explore` too, where
+  `gateway status` already reported the bundle invalid (issue #1613). The
+  warning says the bundle is not adopted: a server starting with that
+  configuration runs without a Toolgraph bundle policy, and a running one keeps
+  its previous bundle snapshot only if it has one. The publish target is now
+  shown without a `stat()` of the bundle path under the config write lock
+  (issue #1607).
+  **Behavior change**: under `strict`, a directory at the bundle path reads
+  `<path> is a directory; toolgraph.bundle_path must name a policy bundle
+  file; strict mode will refuse to start …` instead of `no usable policy bundle
+  file at <path>`, and the `Applied` line no longer asks to publish there. A
+  bundle path with an unknown `~user` is no longer named as a publish target:
+  under `strict` the refusal names it, otherwise a warning says the path cannot
+  be resolved and that no publish target is named.
 - Three JSON reads no longer let a `RecursionError` escape on input nested too
   deeply to decode (#1559, issue #1349): the `mms hook` payload, the tool-graph
   `eligible_tools` reply, and a tool-graph consult-cache row. Python's decoder

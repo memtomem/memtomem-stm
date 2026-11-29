@@ -2032,6 +2032,24 @@ class _GatewayBundlePath(NamedTuple):
     path: Path | None
     """The expanded path to load, or ``None`` when ``error`` says why not."""
     error: str | None
+    st: os.stat_result | None = None
+    """What ``stat()`` returned, when it ran and succeeded."""
+
+
+def _gateway_expand_bundle_path(raw: Path) -> _GatewayBundlePath:
+    """Expand the bundle path for display, without touching the filesystem.
+
+    The ``expanduser()`` half of ``_gateway_bundle_path``'s barrier: an unknown
+    ``~user`` raises ``RuntimeError``, which is named by type only. No
+    ``stat()``, so a display-only caller holding the config write lock does
+    not wait on an unresponsive mount (#1607).
+    """
+    try:
+        expanded = raw.expanduser()
+    except Exception as exc:
+        error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
+        return _GatewayBundlePath(str(raw), None, error)
+    return _GatewayBundlePath(str(expanded), expanded, None)
 
 
 def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
@@ -2045,17 +2063,18 @@ def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
     ``OSError`` keeps the bundle loader's wording, so a missing bundle reads
     as it always has; anything else is named by type only.
     """
-    expanded: Path | None = None
+    expanded = _gateway_expand_bundle_path(raw)
+    if expanded.path is None:
+        return expanded
     try:
-        expanded = raw.expanduser()
-        expanded.stat()
+        result = expanded.path.stat()
     except Exception as exc:
-        if isinstance(exc, OSError) and expanded is not None:
-            error = f"cannot read policy bundle {expanded}: {exc}"
+        if isinstance(exc, OSError):
+            error = f"cannot read policy bundle {expanded.path}: {exc}"
         else:
             error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
-        return _GatewayBundlePath(str(expanded if expanded is not None else raw), None, error)
-    return _GatewayBundlePath(str(expanded), expanded, None)
+        return _GatewayBundlePath(expanded.shown, None, error)
+    return _GatewayBundlePath(expanded.shown, expanded.path, None, result)
 
 
 @gateway_group.command(name="status")
@@ -2288,28 +2307,68 @@ def _gateway_written_config(
     return runtime.config, [name for name in fields if name in _GATEWAY_MODE_FIELDS], None
 
 
-def _gateway_strict_refusals(config: ProxyConfig) -> list[str]:
-    """Why a server on *config* would refuse to start in strict bundle mode.
+class _GatewayModeCheck(NamedTuple):
+    warnings: list[str]
+    """What a server on the config would do with the bundle, one sentence each."""
+    directory: bool
+    """The strict check found a directory at the bundle path."""
 
-    The bundle check is for a file at the path, not for a valid bundle;
-    ``gateway status`` validates it.
+
+_GATEWAY_DISABLED = " (once the proxy is enabled; `enabled` is false now)"
+
+
+def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
+    """What a server on *config* would do with its policy bundle.
+
+    Under ``strict`` it refuses to start without a file at the bundle path or
+    with mismatched profiles. Under ``review`` / ``explore`` a profile mismatch
+    makes the runtime reject the bundle (#1613); that case needs no ``stat()``,
+    since the file cannot change the outcome. The bundle check is for a file
+    at the path, not for a valid bundle; ``gateway status`` validates it.
     """
     from memtomem_stm.proxy.config import ExposureProfile
 
     toolgraph = config.toolgraph
     if not toolgraph.enabled or toolgraph.source != "bundle":
-        return []
+        return _GatewayModeCheck([], False)
+    # Startup alone reads the top-level switch (``server.py``); a running
+    # proxy's live reload does not, so the qualifier belongs to startup only.
+    disabled = "" if config.enabled else _GATEWAY_DISABLED
+    mismatch = toolgraph.query_profile != config.exposure.profile.value
     if config.exposure.profile is not ExposureProfile.STRICT:
-        return []
+        if not mismatch:
+            return _GatewayModeCheck([], False)
+        return _GatewayModeCheck(
+            [
+                "toolgraph.query_profile does not match exposure.profile, so the policy "
+                "bundle is not adopted: a server starting with this config and "
+                f"environment{disabled} runs without a Toolgraph bundle policy, and a "
+                "running one keeps its previous bundle snapshot only if it has one."
+            ],
+            False,
+        )
     reasons = []
     bundle = _gateway_bundle_path(toolgraph.bundle_path)
-    # ``os.path.isfile`` answers False rather than raising. "usable", not
-    # "no file": the path may name a file this process cannot reach.
-    if bundle.path is None or not os.path.isfile(bundle.path):
+    # Classified from the one guarded ``stat()``. "usable", not "no file": the
+    # path may name a file this process cannot reach.
+    directory = bundle.st is not None and stat.S_ISDIR(bundle.st.st_mode)
+    if directory:
+        reasons.append(
+            f"{_disp(bundle.shown)} is a directory; toolgraph.bundle_path must name a "
+            "policy bundle file"
+        )
+    elif bundle.st is None or not stat.S_ISREG(bundle.st.st_mode):
         reasons.append(f"no usable policy bundle file at {_disp(bundle.shown)}")
-    if toolgraph.query_profile != config.exposure.profile.value:
+    if mismatch:
         reasons.append("toolgraph.query_profile does not match exposure.profile")
-    return reasons
+    return _GatewayModeCheck(
+        [
+            f"{reason}; strict mode will refuse to start with this config and "
+            f"environment{disabled}."
+            for reason in reasons
+        ],
+        directory,
+    )
 
 
 @gateway_group.command(name="mode")
@@ -2367,14 +2426,22 @@ def gateway_mode(
     )
     _save(path, data)
     config, overridden, unchecked = _gateway_written_config(path, config_path)
+    check = _GatewayModeCheck([], False) if config is None else _gateway_mode_check(config)
     # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
     # surrogateescaped byte, and the config write above has already landed.
     # The written path is named as the publish target only when the server is
-    # known to take every written field from the file.
+    # known to take every written field from the file, so the strict check
+    # above looked at this same path. Display needs no ``stat()`` (#1607).
     publish = ""
+    unexpandable = None
     if unchecked is None and not overridden:
-        shown = _gateway_bundle_path(target_bundle).shown
-        publish = f"; publish a matching bundle to {_disp(shown)}"
+        target = _gateway_expand_bundle_path(target_bundle)
+        if target.path is None:
+            # Under strict the refusal already names the path.
+            if not check.warnings:
+                unexpandable = target.error
+        elif not check.directory:
+            publish = f"; publish a matching bundle to {_disp(target.shown)}"
     click.echo(f"{_ok('Applied')} gateway mode {profile!r}{publish}.")
     if config is None:
         click.echo(
@@ -2391,13 +2458,13 @@ def gateway_mode(
             "file's. Run `mms gateway status` with the same --config to see the result.",
             err=True,
         )
-    disabled = "" if config.enabled else " (once the proxy is enabled; `enabled` is false now)"
-    for reason in _gateway_strict_refusals(config):
+    if unexpandable is not None:
         click.echo(
-            f"{_warn('Warning:')} {reason}; strict mode will refuse to start with this "
-            f"config and environment{disabled}.",
+            f"{_warn('Warning:')} {_disp(unexpandable)}; no publish target is named.",
             err=True,
         )
+    for warning in check.warnings:
+        click.echo(f"{_warn('Warning:')} {warning}", err=True)
 
 
 cli.add_command(gateway_group)

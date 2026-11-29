@@ -1779,6 +1779,14 @@ class TestGatewayModeUnderEnvironment:
     DISABLED = "(once the proxy is enabled; `enabled` is false now)"
     PUBLISH = "publish a matching bundle to "
     APPLIED = "Applied gateway mode 'strict'.\n"
+    UNEXPANDABLE = "Warning: cannot resolve policy bundle path "
+    NOT_ADOPTED = (
+        "so the policy bundle is not adopted: a server starting with this config and environment"
+    )
+    RUNS_WITHOUT = (
+        " runs without a Toolgraph bundle policy, and a running one keeps its previous bundle "
+        "snapshot only if it has one."
+    )
 
     @staticmethod
     def _run(config: Path, profile: str = "strict", *extra: str, apply: bool = True):
@@ -2087,11 +2095,136 @@ class TestGatewayModeUnderEnvironment:
 
         output = self._run(config, "strict", *extra).output
 
+        # The refusal is the one line naming the path: no publish target that
+        # cannot exist, and no second warning about the same path (#1607).
         assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
-        if how == "env":
-            assert self.APPLIED in output
-        else:
-            assert f"{self.PUBLISH}{Path(raw)}." in output
+        assert self.APPLIED in output
+        assert self.PUBLISH not in output
+        assert self.UNEXPANDABLE not in output
+
+    @staticmethod
+    def _stat_spy(monkeypatch, target: Path) -> list[object]:
+        """Record every ``os.stat`` of *target* (``Path.stat``, ``isfile`` and ``isdir`` too)."""
+        calls: list[object] = []
+        real_stat = os.stat
+
+        def spy(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(target):
+                calls.append(path)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", spy)
+        return calls
+
+    @staticmethod
+    def _unexpandable(monkeypatch, prefix: str) -> None:
+        real_expanduser = Path.expanduser
+
+        def expanduser(self):
+            if str(self).startswith(prefix):
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+
+    @pytest.mark.parametrize(
+        ("profile", "name", "value"),
+        [
+            ("review", "EXPOSURE__PROFILE", "explore"),
+            ("explore", "EXPOSURE__PROFILE", "review"),
+            ("review", "TOOLGRAPH__QUERY_PROFILE", "explore"),
+        ],
+    )
+    def test_a_non_strict_mismatch_is_reported_without_a_stat(
+        self, tmp_path, monkeypatch, profile, name, value
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+        stats = self._stat_spy(monkeypatch, bundle)
+
+        output = self._run(config, profile).output
+
+        assert f"{self.OVERRIDE}{name.lower().replace('__', '.')}," in output
+        assert f"Warning: {self.MISMATCH}, {self.NOT_ADOPTED}{self.RUNS_WITHOUT}" in output
+        assert self.REFUSE not in output
+        # The mismatch alone decides the outcome; the file is never probed.
+        assert stats == []
+
+    def test_a_non_strict_mismatch_qualifies_only_its_startup_clause(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+
+        output = self._run(config, "review").output
+
+        assert (
+            f"{self.NOT_ADOPTED[: -len(' and environment')]} and environment "
+            f"{self.DISABLED}{self.RUNS_WITHOUT}"
+        ) in output
+
+    @pytest.mark.parametrize(
+        ("name", "value"), [("TOOLGRAPH__ENABLED", "false"), ("TOOLGRAPH__SOURCE", "stdio")]
+    )
+    def test_a_non_strict_mismatch_without_bundle_policy_is_not_reported(
+        self, tmp_path, monkeypatch, name, value
+    ):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.MISMATCH not in output
+
+    def test_a_review_publish_target_is_shown_without_a_stat(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        stats = self._stat_spy(monkeypatch, bundle)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert "Warning" not in output
+        assert stats == []
+
+    def test_a_review_bundle_path_that_cannot_expand_names_no_publish_target(
+        self, tmp_path, monkeypatch
+    ):
+        config, _ = _gateway_file(tmp_path)
+        raw = "~nosuchuser-1607/policy.json"
+        self._unexpandable(monkeypatch, "~nosuchuser-1607")
+
+        output = self._run(config, "review", "--bundle", raw).output
+
+        assert "Applied gateway mode 'review'.\n" in output
+        assert self.PUBLISH not in output
+        assert output.count(self.UNEXPANDABLE) == 1
+        assert f"{self.UNEXPANDABLE}{Path(raw)}: RuntimeError; no publish target is named." in (
+            output
+        )
+
+    def test_a_directory_at_the_strict_bundle_path_is_named_as_one(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        directory = tmp_path / "bundle-dir"
+        directory.mkdir()
+        # From the file, not ``--bundle``: Click's own ``Path`` conversion
+        # stats argv before the command runs, outside the write lock.
+        data = json.loads(config.read_text())
+        data["toolgraph"]["bundle_path"] = str(directory)
+        config.write_text(json.dumps(data))
+        stats = self._stat_spy(monkeypatch, directory)
+
+        output = self._run(config).output
+
+        assert (
+            f"Warning: {directory} is a directory; toolgraph.bundle_path must name a policy "
+            f"bundle file; {self.REFUSE}"
+        ) in output
+        assert self.NO_BUNDLE not in output
+        assert self.PUBLISH not in output
+        assert self.APPLIED in output
+        # One probe classifies the path; no second ``isfile``/``isdir`` stat.
+        assert len(stats) == 1
 
 
 class TestBindFailureDiagnostics:
@@ -3138,12 +3271,43 @@ async def test_live_exposure_profile_change_alone_rejects_the_bundle(tmp_path):
     assert await manager.call_tool("srv", "read", {}) == "ok"
     assert manager.get_toolgraph_status()["degraded"] is False
 
+    digest = manager.get_toolgraph_status()["bundle_digest"]
+    assert digest is not None
+
     # exposure moves to review; query_profile stays strict, so they disagree.
     _edit_config(manager, tmp_path, path, profile="review", query_profile="strict")
     assert await manager.call_tool("srv", "read", {}) == "ok"
     status = manager.get_toolgraph_status()
     assert status["degraded"] is True
     assert status["withholding_all"] is None
+    # What `gateway mode` tells a running server's operator (#1613): the
+    # previous bundle snapshot is kept.
+    assert status["using_last_known_good"] is True
+    assert status["bundle_digest"] == digest
+
+
+@pytest.mark.parametrize("profile", [ExposureProfile.REVIEW, ExposureProfile.EXPLORE])
+def test_a_non_strict_startup_with_mismatched_profiles_runs_without_the_bundle(
+    tmp_path, caplog, profile
+):
+    """`gateway mode`'s non-strict mismatch warning, pinned at the runtime (#1613).
+
+    The bundle on disk is otherwise valid, so the mismatch is what rejects it.
+    """
+    manager, path, tool = _manager(tmp_path, profile=profile)
+    manager._config.toolgraph.query_profile = "strict"
+    _write_bundle(path, _bundle(tool))
+
+    with caplog.at_level(logging.WARNING, logger=manager_mod.__name__):
+        manager._refresh_toolgraph_bundle(force=True, startup=True)
+
+    status = manager.get_toolgraph_status()
+    assert manager._toolgraph_policy_snapshot is None
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+    assert status["using_last_known_good"] is False
+    assert "toolgraph.query_profile must match exposure.profile" in caplog.text
+    assert [item.original_name for item in manager.get_proxy_tools()] == ["read"]
 
 
 @pytest.mark.asyncio

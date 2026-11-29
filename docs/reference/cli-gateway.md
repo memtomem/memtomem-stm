@@ -69,10 +69,16 @@ After `--apply`, `mode` reads the configuration the way the server starts and
 warns when `MEMTOMEM_STM_*` values override a field it wrote (the two profile
 fields or `toolgraph.enabled`, `source`, `bundle_path`). It then names no
 publish target. When the resulting configuration is `strict` bundle mode, it
-warns if it finds no usable file at the bundle path or if
-`toolgraph.query_profile` differs from `exposure.profile`, because a server
-would refuse to start; with the proxy disabled the warning says this applies
-once it is enabled. It does not validate the bundle's contents; `status` does.
+warns if it finds no usable file at the bundle path (naming a directory as
+one) or if `toolgraph.query_profile` differs from `exposure.profile`, because
+a server would refuse to start. Under `review` or `explore` bundle mode it
+warns about a profile mismatch too: the bundle is not adopted, so a server
+starting with that configuration runs without a Toolgraph bundle policy and a
+running one keeps its previous bundle snapshot only if it has one. With the
+proxy disabled, these warnings say the startup consequence applies once it is
+enabled. A bundle path whose `~user` cannot be resolved is not named as a
+publish target. Outside `strict` the path is only expanded for display, not
+checked. It does not validate the bundle's contents; `status` does.
 If the configuration cannot
 be read that way, `mode` says that overrides and the bundle were not checked.
 The write stands and the exit code is 0 in all of these cases. The answer is
