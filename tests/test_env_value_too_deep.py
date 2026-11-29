@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from pydantic_settings import PydanticBaseSettingsSource, SettingsError
 
 from memtomem_stm.cli._defaults import resolve_cli_config_path
+from memtomem_stm.proxy import config as config_module
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.config import STMConfig, load_env_stm_config
 from memtomem_stm.proxy.config import (
@@ -436,3 +437,87 @@ def test_tune_validates_a_real_server_entry_too_deep(monkeypatch, tmp_path, capl
     assert document["error"] == "config_invalid"
     assert "[[[[" not in result.output
     assert "[[[[" not in caplog.text
+
+
+# ---------------------------------------------------------- the advisory hint
+#
+# A very long variable name nests the overlay fragment as many levels, and the
+# hint walks that fragment (its memo key is a ``repr`` of it). Where Python
+# gives up differs by version and platform, so the ``RecursionError`` is
+# injected here.
+
+BAD_VAR = "MEMTOMEM_STM_PROXY__DEFAULT_MAX_RESULT_CHARS"
+
+
+@pytest.fixture
+def fresh_hint_memo():
+    config_module._hint_memo.clear()
+    yield
+    config_module._hint_memo.clear()
+
+
+def _failing_overlay():
+    overlay = collect_proxy_env_overrides({BAD_VAR: "nope"})
+    with pytest.raises(ValidationError) as info:
+        ProxyConfig.model_validate(overlay.fragment)
+    return info.value, overlay
+
+
+def _recurse(*args, **kwargs):
+    raise RecursionError("injected hint recursion limit")
+
+
+@pytest.mark.parametrize("step", ["_hint_memo_key", "_attribute_env_overrides"])
+def test_env_hint_that_recurses_names_nothing(fresh_hint_memo, monkeypatch, step):
+    error, overlay = _failing_overlay()
+    with monkeypatch.context() as patched:
+        patched.setattr(config_module, step, _recurse)
+        assert config_module._env_override_hint(error, overlay) == ""
+
+    # The failure is not memoized: the same failing state is measured again.
+    assert BAD_VAR in config_module._env_override_hint(error, overlay)
+
+
+@pytest.mark.parametrize("with_file", [True, False], ids=["file", "env-only"])
+def test_load_reports_the_failure_without_a_hint_that_recursed(
+    fresh_hint_memo, monkeypatch, tmp_path, caplog, with_file
+):
+    _, overlay = _failing_overlay()
+    path = tmp_path / "stm_proxy.json"
+    if with_file:
+        path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config_module, "_attribute_env_overrides", _recurse)
+
+    with caplog.at_level("WARNING"):
+        result = ProxyConfig.load_from_file_with_status(path, env_overrides=overlay)
+
+    reported = result.error if with_file else result.env_error
+    assert reported is not None and "default_max_result_chars" in reported
+    assert BAD_VAR not in caplog.text
+
+
+@pytest.mark.parametrize("command", ["tune", "stats"])
+def test_command_prints_its_document_when_the_hint_recursed(
+    fresh_hint_memo, monkeypatch, tmp_path, command
+):
+    _config_files(tmp_path)
+    monkeypatch.setenv(BAD_VAR, "nope")
+    reached: list[bool] = []
+
+    def recurse(*args, **kwargs):
+        reached.append(True)
+        _recurse()
+
+    monkeypatch.setattr(config_module, "_hint_memo_key", recurse)
+
+    result = CliRunner().invoke(cli, [command, "--json"])
+
+    assert reached, "the command never asked for the hint"
+    document = json.loads(result.stdout)
+    if command == "tune":
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.exit_code == 1
+        assert document["error"] == "config_invalid"
+    else:
+        assert result.exit_code == 0, result.exception
+        assert document["config_status"] == "invalid"

@@ -1985,10 +1985,8 @@ def _gateway_runtime_config(
         )
     except RecursionError as exc:
         # A value too deep to accept is a SettingsError by now (#1590). This
-        # catches any other recursion in the runtime read: settings' merge of
-        # values that each pass is still unguarded (#1595), and the server's
-        # own ``STMConfig()`` raises there too. An explicit --config must not
-        # turn it into an empty --json stdout.
+        # catches any other recursion in the runtime read: an explicit
+        # --config must not turn it into an empty --json stdout.
         _gateway_fail(
             action,
             "config_invalid",
