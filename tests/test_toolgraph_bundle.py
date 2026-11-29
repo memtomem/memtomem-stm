@@ -44,6 +44,7 @@ from memtomem_stm.proxy.toolgraph_bundle import (
 )
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.cli import proxy as proxy_cli
+from memtomem_stm.utils.display import _disp
 from memtomem_stm.proxy import manager as manager_mod
 from helpers import count_loader_reads
 
@@ -1765,6 +1766,332 @@ def test_gateway_env_overrides_name_declared_fields_only(tmp_path, monkeypatch):
     code, document = _gateway_json(["status"], config)
     assert code == 0, document
     assert document["env_overrides"] == []
+
+
+class TestGatewayModeUnderEnvironment:
+    """``gateway mode --apply`` reports on the config the server would start (#1592)."""
+
+    OVERRIDE = "Warning: the environment sets "
+    REFUSE = "strict mode will refuse to start"
+    NO_BUNDLE = "no usable policy bundle file at "
+    MISMATCH = "toolgraph.query_profile does not match exposure.profile"
+    UNCHECKED = "Warning: could not check what the server would start with ("
+    DISABLED = "(once the proxy is enabled; `enabled` is false now)"
+    PUBLISH = "publish a matching bundle to "
+    APPLIED = "Applied gateway mode 'strict'.\n"
+
+    @staticmethod
+    def _run(config: Path, profile: str = "strict", *extra: str, apply: bool = True):
+        argv = ["gateway", "mode", profile, "--config", str(config), *extra]
+        result = CliRunner().invoke(cli, [*argv, "--apply"] if apply else argv)
+        assert result.exit_code == 0, result.output
+        return result
+
+    @staticmethod
+    def _saved_profile(config: Path) -> str:
+        return json.loads(config.read_text())["exposure"]["profile"]
+
+    @staticmethod
+    def _store_review(config: Path) -> None:
+        """Start from another profile, so a strict apply is visible in the file."""
+        data = json.loads(config.read_text())
+        data["exposure"]["profile"] = "review"
+        data["toolgraph"]["query_profile"] = "review"
+        config.write_text(json.dumps(data))
+
+    def test_without_env_the_publish_line_stays_and_nothing_is_added(self, tmp_path):
+        config, bundle = _gateway_file(tmp_path)
+
+        output = self._run(config).output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert "Warning" not in output
+
+    def test_an_env_field_mode_does_not_write_is_not_reported(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__AGENT_ID", "someone-else")
+
+        output = self._run(config).output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert self.OVERRIDE not in output
+
+    def test_a_missing_env_bundle_is_refused_though_the_written_one_exists(
+        self, tmp_path, monkeypatch
+    ):
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-missing.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}toolgraph.bundle_path," in output
+        assert f"{self.NO_BUNDLE}{env_bundle}; {self.REFUSE}" in output
+        assert self.APPLIED in output
+        assert self.DISABLED not in output
+
+    def test_a_present_env_bundle_silences_the_written_one_being_missing(
+        self, tmp_path, monkeypatch
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(bundle))
+
+        output = self._run(config, "strict", "--bundle", str(tmp_path / "absent.json")).output
+
+        assert f"{self.OVERRIDE}toolgraph.bundle_path," in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+
+    def test_an_env_review_profile_is_named_and_predicts_no_refusal(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_an_env_strict_profile_is_a_mismatch_after_applying_review(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config, "review").output
+
+        assert f"{self.MISMATCH}; {self.REFUSE}" in output
+        assert self.NO_BUNDLE not in output
+
+    def test_a_missing_bundle_and_a_mismatch_are_both_reported(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config, "review").output
+
+        assert self.NO_BUNDLE in output
+        assert self.MISMATCH in output
+
+    def test_an_env_query_profile_is_a_mismatch(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "review")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}toolgraph.query_profile," in output
+        assert self.MISMATCH in output
+
+    @pytest.mark.parametrize(
+        ("name", "value", "field"),
+        [
+            ("TOOLGRAPH__ENABLED", "false", "toolgraph.enabled"),
+            ("TOOLGRAPH__SOURCE", "stdio", "toolgraph.source"),
+        ],
+    )
+    def test_bundle_policy_switched_off_by_env_predicts_no_refusal(
+        self, tmp_path, monkeypatch, name, value, field
+    ):
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-unused.json"
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+        output = self._run(config).output
+
+        assert field in output
+        assert self.OVERRIDE in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert "env-unused" not in output
+
+    @pytest.mark.parametrize("how", ["env", "file"])
+    def test_a_disabled_proxy_qualifies_the_refusal(self, tmp_path, monkeypatch, how):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        if how == "env":
+            monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+        else:
+            data = json.loads(config.read_text())
+            del data["enabled"]
+            config.write_text(json.dumps(data))
+
+        output = self._run(config).output
+
+        assert f"{self.REFUSE} with this config and environment {self.DISABLED}." in output
+
+    def test_an_env_value_equal_to_the_written_one_is_still_named(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.REFUSE not in output
+
+    def test_a_whole_block_env_value_names_its_fields(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(
+            "MEMTOMEM_STM_PROXY",
+            json.dumps({"exposure": {"profile": "review"}, "toolgraph": {"enabled": False}}),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile, toolgraph.enabled," in output
+
+    def test_apply_writes_its_own_values_not_the_environments(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        requested = str(tmp_path / "requested.json")
+        for key, value in {
+            "EXPOSURE__PROFILE": "explore",
+            "TOOLGRAPH__ENABLED": "false",
+            "TOOLGRAPH__SOURCE": "stdio",
+            "TOOLGRAPH__BUNDLE_PATH": str(tmp_path / "from-env.json"),
+            "TOOLGRAPH__QUERY_PROFILE": "review",
+        }.items():
+            monkeypatch.setenv(_GATEWAY_ENV + key, value)
+
+        output = self._run(config, "strict", "--bundle", requested).output
+
+        assert self.APPLIED in output
+        saved = json.loads(config.read_text())
+        assert saved["exposure"]["profile"] == "strict"
+        assert saved["toolgraph"] == {
+            "enabled": True,
+            "source": "bundle",
+            "bundle_path": requested,
+            "agent_id": "stm-proxy",
+            "query_profile": "strict",
+        }
+
+    def test_preview_is_unchanged_under_an_override(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        before = self._run(config, apply=False).output
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
+
+        assert self._run(config, apply=False).output == before
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            (_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592"),
+            ("MEMTOMEM_STM_PROXY", "[]"),
+        ],
+    )
+    def test_an_env_the_server_cannot_start_with_is_reported_not_checked(
+        self, tmp_path, monkeypatch, name, value
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(name, value)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.UNCHECKED}runtime configuration invalid" in output
+        assert "environment overrides and the policy bundle were not checked." in output
+        assert "bogus-1592" not in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert self._saved_profile(config) == "review"
+
+    def test_a_failing_file_merge_is_reported_not_checked(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        data = json.loads(config.read_text())
+        data["upstream_servers"] = {"a": {"command": "echo", "prefix": "dup1592"}}
+        config.write_text(json.dumps(data))
+        self._store_review(config)
+        monkeypatch.setenv(
+            _GATEWAY_ENV + "UPSTREAM_SERVERS__B",
+            json.dumps({"command": "echo", "prefix": "dup1592"}),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.UNCHECKED}invalid proxy config: " in output
+        assert "dup1592" not in output
+        assert self.REFUSE not in output
+        assert self.APPLIED in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_a_reader_that_raises_does_not_fail_the_applied_write(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("secret-1592")
+
+        monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", boom)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.UNCHECKED}RuntimeError)" in output
+        assert "secret-1592" not in output
+        assert self._saved_profile(config) == "review"
+
+    @pytest.mark.parametrize(
+        ("error", "kind", "detail"),
+        [
+            ("PermissionError", "unreadable", "config could not be read (PermissionError)"),
+            (None, None, "the config file was not found on reread"),
+        ],
+    )
+    def test_a_file_fallback_is_reported_not_checked(
+        self, tmp_path, monkeypatch, error, kind, detail
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        self._store_review(config)
+        fallback = proxy_cli._RuntimeProxyRead(
+            ProxyConfig(), error, frozenset(), file_fallback=True, error_kind=kind
+        )
+        monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", lambda *_a, **_k: fallback)
+
+        output = self._run(config).output
+
+        assert f"{self.UNCHECKED}{detail})" in output
+        assert self.REFUSE not in output
+        assert self.APPLIED in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_a_control_character_in_an_env_bundle_path_is_escaped(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        # BEL, not ESC: Click strips ANSI sequences from captured output, which
+        # would hide an unescaped path.
+        env_bundle = str(tmp_path / "bel\x07.json")
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", env_bundle)
+
+        output = self._run(config).output
+
+        assert _disp(env_bundle) != env_bundle
+        assert f"{self.NO_BUNDLE}{_disp(env_bundle)}; " in output
+        assert "\x07" not in output
+
+    @pytest.mark.parametrize("how", ["env", "flag"])
+    def test_a_bundle_path_that_cannot_expand_is_not_a_traceback(self, tmp_path, monkeypatch, how):
+        config, _ = _gateway_file(tmp_path)
+        raw = "~nosuchuser-1592/policy.json"
+        real_expanduser = Path.expanduser
+
+        def expanduser(self):
+            if str(self).startswith("~nosuchuser-1592"):
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+        extra: tuple[str, ...] = ()
+        if how == "env":
+            monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", raw)
+        else:
+            extra = ("--bundle", raw)
+
+        output = self._run(config, "strict", *extra).output
+
+        assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
+        if how == "env":
+            assert self.APPLIED in output
+        else:
+            assert f"{self.PUBLISH}{Path(raw)}." in output
 
 
 class TestBindFailureDiagnostics:

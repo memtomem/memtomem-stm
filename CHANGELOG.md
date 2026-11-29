@@ -118,6 +118,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms gateway mode --apply` now says when the environment overrides what it
+  wrote (issue #1592). It reads the configuration the way the server starts,
+  with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
+  there instead of at the path it just wrote.
+  **Behavior change**: when one of the written fields is set by the
+  environment, a warning names it and the `Applied` line no longer names a
+  publish target. The strict warnings depend on the effective profile, not the
+  argument; a bundle path that does not lead to a file reads `no usable policy
+  bundle file at …; strict mode will refuse to start with this config and
+  environment`, a profile mismatch is warned too, and both say so when the
+  proxy is disabled. If the configuration
+  cannot be read as the server reads it, `mode` warns that overrides and the
+  bundle were not checked, instead of checking the written path. A bundle path
+  with an unknown `~user` no longer ends in a traceback after the write.
 - `mms hook` sizes its outer backstop from the surfacing timeout the settings
   build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
   (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`
