@@ -627,6 +627,7 @@ def _runtime_proxy_read(
         _completed_entry_validates,
         _rejected_env_error,
         collect_proxy_env_overrides,
+        env_error_is_too_deep,
         env_var_hint_for_validation_error,
         validation_error_summary,
     )
@@ -645,13 +646,19 @@ def _runtime_proxy_read(
             env_names,
             True,
         )
-    except SettingsError:
+    except SettingsError as exc:
         # SettingsError can carry the raw value in its exception chain. Name
         # candidate variables from the whole STM environment, since the
         # failing field may be outside proxy. Never render the exception.
         names = {name for name in os.environ if name.lower().startswith("memtomem_stm_")}
+        problem = "invalid MEMTOMEM_STM_* settings"
+        if env_error_is_too_deep(exc):
+            # The error's own cause decides the wording (#1590). The candidates
+            # stay the whole list: the decoder's limit is stack depth, so a
+            # variable probed alone can pass where the full build failed.
+            problem = "a MEMTOMEM_STM_* value is nested too deeply to parse"
         suffix = " (check one of: " + ", ".join(sorted(names)) + ")" if names else ""
-        return _RuntimeProxyRead(None, "invalid MEMTOMEM_STM_* settings" + suffix, env_names, True)
+        return _RuntimeProxyRead(None, problem + suffix, env_names, True)
 
     rejected_env_error = _rejected_env_error(overlay)
     if rejected_env_error is not None:
@@ -1977,10 +1984,11 @@ def _gateway_runtime_config(
             path, config_path, servers if isinstance(servers, dict) else None
         )
     except RecursionError as exc:
-        # A MEMTOMEM_STM_* JSON value nested too deeply for the decoder; the
-        # server's own ``STMConfig()`` raises the same. Before this read applied
-        # the environment, an explicit --config never decoded it, so it must
-        # not turn into an empty --json stdout here.
+        # A value too deep for the decoder is a SettingsError by now (#1590).
+        # This catches any other recursion in the runtime read; the known case
+        # is two MEMTOMEM_STM_PROXY* values that each decode but nest too
+        # deeply to merge, which the server's own ``STMConfig()`` raises too.
+        # An explicit --config must not turn it into an empty --json stdout.
         _gateway_fail(
             action,
             "config_invalid",

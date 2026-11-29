@@ -1,0 +1,343 @@
+"""A ``MEMTOMEM_STM_*`` value too deep for the JSON decoder (#1590).
+
+It used to raise ``RecursionError`` out of every settings read, so ``mms``
+commands ended in a traceback and, under ``--json``, an empty stdout. It is now
+a ``SettingsError`` like any other value that cannot be decoded.
+
+Two ways in. The overlay tests pass real 100,000-deep payloads through
+``collect_proxy_env_overrides(environ=...)``, which sets no process variable.
+Everything that reads the process environment injects the decoder's
+``RecursionError`` for a short marker instead: a real payload is 200,000
+characters, past the Windows environment-variable limit.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from pydantic import ValidationError
+from pydantic_settings import PydanticBaseSettingsSource, SettingsError
+
+from memtomem_stm.cli._defaults import resolve_cli_config_path
+from memtomem_stm.cli.proxy import cli
+from memtomem_stm.config import STMConfig, load_env_stm_config
+from memtomem_stm.proxy.config import (
+    ProxyConfig,
+    _rejected_env_error,
+    collect_proxy_env_overrides,
+    env_error_is_too_deep,
+    env_var_hint_for_validation_error,
+)
+
+DEEP = "[" * 100_000 + "]" * 100_000
+MARKER = "deep-1590-marker"
+
+BARE = "MEMTOMEM_STM_PROXY"
+LEAF = "MEMTOMEM_STM_PROXY__TOOLGRAPH__ARGS"
+SERVER = "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__SV"
+
+
+@pytest.fixture
+def decoder_too_deep(monkeypatch):
+    """Make the settings decoder raise ``RecursionError`` for ``MARKER``.
+
+    Patched on the class, before any source is built, so the guard wraps this
+    decoder the way it wraps the real one.
+    """
+    real = PydanticBaseSettingsSource.decode_complex_value
+
+    def decode(self, field_name, field, value):
+        if isinstance(value, str) and MARKER in value:
+            raise RecursionError("injected decoder recursion limit")
+        return real(self, field_name, field, value)
+
+    monkeypatch.setattr(PydanticBaseSettingsSource, "decode_complex_value", decode)
+
+
+# ---------------------------------------------------------------- the overlay
+
+
+@pytest.mark.parametrize(
+    ("env", "name"),
+    [
+        ({BARE: '{"toolgraph": {"env": ' + DEEP + "}}"}, BARE),
+        (
+            {"MEMTOMEM_STM_PROXY__TOOLGRAPH": '{"env": ' + DEEP + "}"},
+            "MEMTOMEM_STM_PROXY__TOOLGRAPH",
+        ),
+        ({LEAF: DEEP}, LEAF),
+        # pydantic-settings keeps an upstream server entry raw when it fails to
+        # decode as a ValueError; the guard must not be swallowed there.
+        ({SERVER: DEEP}, SERVER),
+        ({SERVER: DEEP, SERVER + "__PREFIX": "sv"}, SERVER),
+    ],
+    ids=["bare", "block", "leaf", "server-entry", "server-entry-with-child"],
+)
+def test_overlay_names_a_value_too_deep_to_decode(env, name):
+    overlay = collect_proxy_env_overrides(env)
+
+    assert overlay.too_deep == frozenset({name.lower()})
+    assert name.lower() in overlay.malformed
+
+
+def test_overlay_rejects_a_bare_block_too_deep_and_says_why(caplog):
+    with caplog.at_level("WARNING"):
+        overlay = collect_proxy_env_overrides({BARE: '{"toolgraph": {"env": ' + DEEP + "}}"})
+
+    assert overlay.rejected == frozenset({BARE})
+    assert _rejected_env_error(overlay) == (
+        "MEMTOMEM_STM_PROXY is nested too deeply to parse and was ignored entirely"
+    )
+    assert "(nested too deeply to parse)" in caplog.text
+    assert "[[[[" not in caplog.text
+
+
+def test_overlay_keeps_its_old_wording_for_a_bare_block_that_is_not_json():
+    overlay = collect_proxy_env_overrides({BARE: "{bad"})
+
+    assert overlay.too_deep == frozenset()
+    assert _rejected_env_error(overlay) == (
+        "MEMTOMEM_STM_PROXY could not be decoded as a proxy config object and was ignored entirely"
+    )
+
+
+def test_overlay_does_not_call_an_ordinary_malformed_sibling_too_deep():
+    # The per-variable probes run while the combined depth error is handled,
+    # so each probe's own error has it as ``__context__``.
+    overlay = collect_proxy_env_overrides({LEAF: DEEP, "MEMTOMEM_STM_PROXY__CACHE": "{bad"})
+
+    assert overlay.malformed == frozenset({LEAF.lower(), "memtomem_stm_proxy__cache"})
+    assert overlay.too_deep == frozenset({LEAF.lower()})
+
+
+def test_overlay_keeps_a_config_path_set_beside_a_value_too_deep(tmp_path):
+    other = tmp_path / "other.json"
+    env = {LEAF: DEEP, "MEMTOMEM_STM_PROXY__CONFIG_PATH": str(other)}
+
+    assert collect_proxy_env_overrides(env).fragment["config_path"] == str(other)
+
+
+# ------------------------------------------------------------ settings builds
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {LEAF: MARKER},
+        {SERVER: MARKER, SERVER + "__PREFIX": "sv"},
+        {"MEMTOMEM_STM_SURFACING": MARKER},
+    ],
+    ids=["proxy-leaf", "proxy-server-entry", "outside-proxy"],
+)
+def test_stm_config_raises_a_settings_error_for_a_value_too_deep(
+    decoder_too_deep, monkeypatch, env
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(SettingsError) as info:
+        STMConfig()
+
+    assert env_error_is_too_deep(info.value)
+
+
+def test_a_settings_error_for_another_reason_is_not_too_deep(decoder_too_deep, monkeypatch):
+    # The bare block is decoded first and fails as plain bad JSON.
+    monkeypatch.setenv(BARE, "{bad")
+    monkeypatch.setenv(LEAF, MARKER)
+
+    with pytest.raises(SettingsError) as info:
+        STMConfig()
+
+    assert not env_error_is_too_deep(info.value)
+
+
+def test_hook_and_daemon_build_ignores_every_proxy_value_and_keeps_its_flags(
+    decoder_too_deep, monkeypatch
+):
+    monkeypatch.setenv(LEAF, MARKER)
+    # A valid proxy variable beside it is dropped with it: the retry removes
+    # every proxy variable, not only the one that failed.
+    monkeypatch.setenv("MEMTOMEM_STM_PROXY__ENABLED", "true")
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__ENABLED", "false")
+
+    loaded = load_env_stm_config({"MEMTOMEM_STM_HOOK__USE_DAEMON": "false"})
+
+    assert isinstance(loaded.proxy_error, SettingsError)
+    assert env_error_is_too_deep(loaded.proxy_error)
+    assert ProxyConfig.model_fields["enabled"].default is False
+    assert loaded.config.proxy.enabled is False
+    assert loaded.config.surfacing.enabled is False
+    assert loaded.config.hook.use_daemon is False
+
+
+def test_validation_hint_reads_past_a_value_too_deep_that_a_null_block_hid():
+    # ``MEMTOMEM_STM_PROXY=null`` hides its descendants from the build, so the
+    # deep value is never decoded there and validation fails on an init value;
+    # the hint then reads each variable's JSON itself. ``environ`` keeps the
+    # real payload out of the process environment.
+    with pytest.raises(ValidationError) as info:
+        STMConfig(proxy={"upstream_servers": {"sv": {"command": "echo"}}})  # type: ignore[arg-type]
+    environ = {BARE: "null", "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS": DEEP}
+
+    hint = env_var_hint_for_validation_error(info.value, environ)
+
+    assert hint == ""
+
+
+def test_cli_config_path_resolves_beside_a_value_too_deep(decoder_too_deep, monkeypatch, tmp_path):
+    other = tmp_path / "other.json"
+    monkeypatch.setenv(LEAF, MARKER)
+    monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(other))
+
+    resolved = resolve_cli_config_path(None)
+
+    assert (resolved.path, resolved.source) == (str(other), "env")
+
+
+# ------------------------------------------------------------------ commands
+
+
+def _config_files(tmp_path: Path) -> Path:
+    """A valid config at both the default and an explicit path.
+
+    ``status``, ``list`` and ``health`` stop at ``config_not_found`` before the
+    runtime read when their file is absent.
+    """
+    document = json.dumps(
+        {"enabled": True, "upstream_servers": {"sv": {"prefix": "sv", "command": "echo"}}}
+    )
+    default = Path.home() / ".memtomem" / "stm_proxy.json"
+    default.parent.mkdir(parents=True, exist_ok=True)
+    default.write_text(document, encoding="utf-8")
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text(document, encoding="utf-8")
+    return explicit
+
+
+@pytest.mark.parametrize("command", [["status"], ["list"], ["health"]])
+@pytest.mark.parametrize("with_config", [False, True], ids=["implicit", "explicit"])
+def test_runtime_readers_name_the_variable_too_deep(
+    decoder_too_deep, monkeypatch, tmp_path, command, with_config
+):
+    explicit = _config_files(tmp_path)
+    monkeypatch.setenv(LEAF, MARKER)
+    argv = [*command, *(["--config", str(explicit)] if with_config else []), "--json"]
+
+    result = CliRunner().invoke(cli, argv)
+
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    document = json.loads(result.stdout)
+    assert document["config_valid"] is False
+    assert document["config_error"] == (
+        "a MEMTOMEM_STM_* value is nested too deeply to parse "
+        "(check one of: MEMTOMEM_STM_PROXY__TOOLGRAPH__ARGS)"
+    )
+    assert MARKER not in result.output
+
+
+@pytest.mark.parametrize("command", [["gateway", "status"], ["gateway", "explain", "sv::x"]])
+def test_gateway_commands_without_config_print_a_document(
+    decoder_too_deep, monkeypatch, tmp_path, command
+):
+    # Before #1590 these raised while resolving the config path, before the
+    # #1587 catch; the docs named it as the one exception.
+    _config_files(tmp_path)
+    monkeypatch.setenv(LEAF, MARKER)
+
+    result = CliRunner().invoke(cli, [*command, "--json"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    document = json.loads(result.stdout)
+    assert document["error"] == "config_invalid"
+    assert document["message"] == (
+        "runtime configuration invalid — the server cannot start: "
+        "a MEMTOMEM_STM_* value is nested too deeply to parse "
+        "(check one of: MEMTOMEM_STM_PROXY__TOOLGRAPH__ARGS)"
+    )
+    assert MARKER not in result.output
+
+
+@pytest.mark.parametrize("command", [["stats"], ["tune"], ["doctor"], ["config", "validate"]])
+def test_other_commands_do_not_raise_on_a_value_too_deep(
+    decoder_too_deep, monkeypatch, tmp_path, command
+):
+    _config_files(tmp_path)
+    monkeypatch.setenv(LEAF, MARKER)
+
+    result = CliRunner().invoke(cli, [*command, "--json"])
+
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    json.loads(result.stdout)
+    assert MARKER not in result.output
+
+
+def test_runtime_reader_keeps_every_candidate_for_a_value_too_deep(
+    decoder_too_deep, monkeypatch, tmp_path
+):
+    # The decoder's limit is stack depth, so the overlay's probe of one
+    # variable alone does not establish which one the full build failed on.
+    explicit = _config_files(tmp_path)
+    monkeypatch.setenv(LEAF, MARKER)
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__ENABLED", "false")
+
+    result = CliRunner().invoke(cli, ["status", "--config", str(explicit), "--json"])
+
+    assert json.loads(result.stdout)["config_error"] == (
+        "a MEMTOMEM_STM_* value is nested too deeply to parse (check one of: "
+        "MEMTOMEM_STM_PROXY__TOOLGRAPH__ARGS, MEMTOMEM_STM_SURFACING__ENABLED)"
+    )
+
+
+def test_stm_config_guards_a_dotenv_file_too(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{LEAF}={DEEP}\n", encoding="utf-8")
+
+    with pytest.raises(SettingsError) as info:
+        STMConfig(_env_file=env_file)  # type: ignore[call-arg]
+
+    assert env_error_is_too_deep(info.value)
+
+
+def test_runtime_reader_keeps_the_generic_wording_when_the_cause_is_other(
+    decoder_too_deep, monkeypatch, tmp_path
+):
+    # The overlay finds the leaf too deep on its own, but settings stops at the
+    # bare block's bad JSON first: the message follows the error's cause.
+    explicit = _config_files(tmp_path)
+    monkeypatch.setenv(BARE, "{bad")
+    monkeypatch.setenv(LEAF, MARKER)
+
+    result = CliRunner().invoke(cli, ["status", "--config", str(explicit), "--json"])
+
+    document = json.loads(result.stdout)
+    assert document["config_error"] == (
+        "invalid MEMTOMEM_STM_* settings "
+        "(check one of: MEMTOMEM_STM_PROXY, MEMTOMEM_STM_PROXY__TOOLGRAPH__ARGS)"
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the real payload exceeds the Windows variable limit"
+)
+def test_tune_validates_a_real_server_entry_too_deep(monkeypatch, tmp_path, caplog):
+    # The one real-payload command run: the overlay keeps the entry as its raw
+    # string and validation fails on it. (The hint's attribution trials skip a
+    # value already marked malformed; the test above covers its own read.)
+    _config_files(tmp_path)
+    monkeypatch.setenv(SERVER, DEEP)
+    monkeypatch.setenv(SERVER + "__PREFIX", "sv")
+
+    with caplog.at_level("DEBUG"):
+        result = CliRunner().invoke(cli, ["tune", "--json"])
+
+    assert isinstance(result.exception, SystemExit), result.exception
+    document = json.loads(result.stdout)
+    assert document["error"] == "config_invalid"
+    assert "[[[[" not in result.output
+    assert "[[[[" not in caplog.text

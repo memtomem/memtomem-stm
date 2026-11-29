@@ -106,9 +106,80 @@ class EnvOverlayResult:
     names: dict[str, str]
     malformed: frozenset[str]
     rejected: frozenset[str] = frozenset()
+    # The lowered names in ``malformed`` whose JSON is nested too deeply for
+    # the decoder (#1590), so a message can say so instead of "not valid JSON".
+    too_deep: frozenset[str] = frozenset()
 
     def __bool__(self) -> bool:
         return bool(self.fragment)
+
+
+class EnvValueTooDeepError(ValueError):
+    """A ``MEMTOMEM_STM_*`` JSON value nested too deeply for the decoder (#1590).
+
+    A ``ValueError``, so pydantic-settings raises its usual ``SettingsError``
+    for it, with this as the cause. The message is fixed: the value it is about
+    is the kind of place a credential gets pasted.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("nested too deeply to parse")
+
+
+class _DecodeTooDeep(Exception):
+    """A decoder ``RecursionError`` on its way out of a settings source.
+
+    Not a ``ValueError`` on purpose: pydantic-settings catches ``ValueError``
+    from the decoder where a value may stay a raw string (an upstream server
+    entry, a dict value), and the depth error would be swallowed there.
+    """
+
+
+def guard_env_decode_depth(source: EnvSettingsSource) -> None:
+    """Make *source* raise ``SettingsError`` for a value too deep to decode.
+
+    Only the JSON decoder is guarded: ``RecursionError`` from merging two
+    values that each decoded is not this, and still propagates as it is. The
+    two methods are replaced on the instance, so the source keeps the settings
+    it was built with and any change already made to its ``env_vars``.
+    """
+    decode = source.decode_complex_value
+    prepare = source.prepare_field_value
+
+    def decode_complex_value(field_name: str, field: FieldInfo, value: Any) -> Any:
+        try:
+            return decode(field_name, field, value)
+        except RecursionError:
+            raise _DecodeTooDeep from None
+
+    def prepare_field_value(
+        field_name: str, field: FieldInfo, value: Any, value_is_complex: bool
+    ) -> Any:
+        try:
+            return prepare(field_name, field, value, value_is_complex)
+        except _DecodeTooDeep:
+            raise EnvValueTooDeepError from None
+
+    setattr(source, "decode_complex_value", decode_complex_value)
+    setattr(source, "prepare_field_value", prepare_field_value)
+
+
+def env_error_is_too_deep(exc: BaseException) -> bool:
+    """Whether a settings error was caused by a value too deep to decode.
+
+    Only explicit ``__cause__`` links are followed: pydantic-settings and the
+    guard both chain with ``from``. ``__context__`` would also reach whatever
+    was being handled when the error was raised, so an ordinary malformed value
+    probed inside a handler for a depth error would read as one (#1590).
+    """
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, (EnvValueTooDeepError, _DecodeTooDeep)):
+            return True
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return False
 
 
 def _as_overlay(value: EnvOverlayResult | dict[str, Any] | None) -> EnvOverlayResult | None:
@@ -139,6 +210,7 @@ class _MappingEnvSource(EnvSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings], mapping: dict[str, str]) -> None:
         self._mapping = mapping
         super().__init__(settings_cls)
+        guard_env_decode_depth(self)
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
         return {key.lower(): value for key, value in self._mapping.items()}
@@ -318,19 +390,34 @@ def collect_proxy_env_overrides(environ: dict[str, str] | None = None) -> EnvOve
                 )
                 rejected = frozenset({names[bare]})
     except SettingsError:
-        malformed = frozenset(name for name in scoped if _fails_to_decode(name, scoped[name]))
+        errors = {name: _decode_error(name, scoped[name]) for name in scoped}
+        malformed = frozenset(name for name, error in errors.items() if error is not None)
+        too_deep = frozenset(
+            name
+            for name, error in errors.items()
+            if error is not None and env_error_is_too_deep(error)
+        )
         if bare in malformed and any(name == bare for name, _ in _live_var_paths(scoped)):
             # No dict slot can carry the raw string for the WHOLE block, so
             # the overlay cannot keep it the way it keeps deeper malformed
             # values. The server refuses to start on it (`STMConfig()`
             # raises), so this warning is the CLI-side diagnostic.
             logger.warning(
-                "Ignoring malformed %s payload (not valid JSON) — the server "
+                "Ignoring malformed %s payload (%s) — the server "
                 "itself rejects this environment at startup",
                 names[bare],
+                "nested too deeply to parse" if bare in too_deep else "not valid JSON",
             )
             rejected = frozenset({names[bare]})
         fragment = _fragment_for(scoped, malformed)
+        return EnvOverlayResult(
+            fragment=fragment,
+            scoped=scoped,
+            names=names,
+            malformed=malformed,
+            rejected=rejected,
+            too_deep=too_deep,
+        )
     return EnvOverlayResult(
         fragment=fragment, scoped=scoped, names=names, malformed=malformed, rejected=rejected
     )
@@ -351,19 +438,21 @@ def _rejected_env_error(overlay: EnvOverlayResult | None) -> str | None:
     """
     if overlay is None or not overlay.rejected:
         return None
-    return (
-        f"{', '.join(sorted(overlay.rejected))} could not be decoded as a proxy "
-        "config object and was ignored entirely"
-    )
+    too_deep = {overlay.names[name] for name in overlay.too_deep if name in overlay.names}
+    if overlay.rejected <= too_deep:
+        reason = "is nested too deeply to parse"
+    else:
+        reason = "could not be decoded as a proxy config object"
+    return f"{', '.join(sorted(overlay.rejected))} {reason} and was ignored entirely"
 
 
-def _fails_to_decode(name: str, value: str) -> bool:
-    """Whether this variable alone is one settings refuses to decode."""
+def _decode_error(name: str, value: str) -> SettingsError | None:
+    """Why settings refuses to decode this variable alone, or ``None``."""
     try:
         _settings_proxy_fragment({name: value})
-    except SettingsError:
-        return True
-    return False
+    except SettingsError as exc:
+        return exc
+    return None
 
 
 def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
@@ -1098,8 +1187,12 @@ def implicated_env_vars(
         """
         try:
             node = json.loads(env[name])
-        except (TypeError, ValueError):
-            return False  # a scalar var above the entry declared no entry
+        except (TypeError, ValueError, RecursionError):
+            # A scalar var above the entry declared no entry. One too deep to
+            # decode declared nothing settings read either; it reaches here
+            # when the build never decoded it, a ``null`` block hiding it for
+            # one (#1590).
+            return False
         for key in target[len(path) :]:
             if not isinstance(node, dict):
                 return False

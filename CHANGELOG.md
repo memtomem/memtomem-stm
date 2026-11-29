@@ -118,6 +118,23 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A `MEMTOMEM_STM_*` value whose JSON is nested too deeply for the decoder is
+  now reported like any other value that cannot be decoded, instead of ending
+  `mms` commands with a `RecursionError` traceback and, under `--json`, an
+  empty stdout (issue #1590). Where `status`, `list`, `health`, `doctor` and
+  the gateway commands read the environment the way the server starts, and the
+  first value settings fails on is the too-deep one, they say "nested too
+  deeply to parse" and name the candidate variables, never a value. Two
+  `MEMTOMEM_STM_PROXY*` values that each parse but nest too deeply to merge are
+  not covered: a command that merges them still ends in the traceback, except
+  the gateway commands given `--config`.
+  **Behavior change**: commands that crashed on such a value now run as they
+  do under any other undecodable one, so a command that writes the config
+  file, such as `remove`, now writes it. When the too-deep value is a
+  `MEMTOMEM_STM_PROXY*` one and the rest of the environment builds, `mms hook`
+  and the daemon now build with every `MEMTOMEM_STM_PROXY*` variable ignored,
+  valid ones included, as for other undecodable proxy values. The server still
+  refuses to start, now with a settings error instead of a `RecursionError`.
 - `mms hook` sizes its outer backstop from the surfacing timeout the settings
   build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
   (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`
