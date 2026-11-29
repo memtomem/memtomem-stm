@@ -131,6 +131,29 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
+  arrays and objects, or nests too deeply for the decoder, is now reported like any other
+  value that cannot be decoded, instead of ending `mms` commands with a
+  `RecursionError` traceback and, under `--json`, an empty stdout (issue
+  #1590). The limit is fixed because the decoder's own limit moves with the
+  Python version and stack size. Where `status`, `list`, `health`, `doctor` and
+  the gateway commands read the environment the way the server starts, and the
+  first value settings fails on is the too-deep one, they say "nested too
+  deeply to parse" and name the candidate variables, never a value.
+  Recursion while settings merges two values that each pass is still not
+  guarded (issue #1595); the pair that issue reports, two values each deeper
+  than the limit, is now refused value by value before any merge. A refused
+  bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
+  writing command run without `--config` writes the default file, as for any
+  other refused block (issue #1596).
+  **Behavior change**: a value that decodes to more than 100 levels and used to
+  be accepted is now refused, even under a key the config ignores. Commands that crashed on such a value now run as they
+  do under any other undecodable one, so a command that writes the config
+  file, such as `remove`, now writes it. When the too-deep value is a
+  `MEMTOMEM_STM_PROXY*` one and the rest of the environment builds, `mms hook`
+  and the daemon now build with every `MEMTOMEM_STM_PROXY*` variable ignored,
+  valid ones included, as for other undecodable proxy values. The server still
+  refuses to start, now with a settings error instead of a `RecursionError`.
 - `mms hook` sizes its outer backstop from the surfacing timeout the settings
   build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
   (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`
