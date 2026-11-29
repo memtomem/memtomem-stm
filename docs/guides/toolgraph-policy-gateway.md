@@ -67,6 +67,15 @@ generation, and eligible/rejected counts. Automation should inspect `valid`;
 status commands remain informational and can return a JSON diagnostic for an
 invalid artifact. `explain` reads the bundle only and never calls the upstream.
 
+Both read the configuration the way the server starts, so `MEMTOMEM_STM_*`
+values exported in your shell apply over the file; `env_overrides` names the
+gateway fields they set. Variables set only in an MCP client registration's
+`env` block are not in your shell: run the command with them set to see the
+configuration and bundle decisions that registration starts with. Neither
+command sees a running server's live catalog. See the
+[gateway CLI reference](../reference/cli-gateway.md#toolgraph-policy-gateway)
+for the fields and the cases that still differ from startup.
+
 Restart the MCP client after applying the bundle. STM registers its advertised
 tool list when the MCP server starts, so the client should reconnect before
 you judge which tools are visible.
@@ -101,6 +110,84 @@ tools are no longer advertised, and direct calls through an already registered
 handler are blocked before telemetry, response-cache lookup, or upstream
 dispatch.
 
+## Give each agent role its own tool set
+
+An STM process enforces one Toolgraph agent, so roles such as a reviewer and
+an implementer each get their own bundle, config file and MCP registration.
+In Toolgraph, declare each role as an agent and grant it its tools.
+`ingest-manifest` replaces the graph's authored governance, so edit the full
+manifest rather than loading a fragment. With the quickstart fixture, grant
+`read_note` to both roles and `publish_note` to the implementer only, and
+remove the DENY binding on the drafts resource, which rejects `publish_note`
+for every agent. Ingest the edited manifest, then compile one bundle per role
+from the same directory, so Toolgraph reads the same `.toolgraph/config.json`
+and graph (for the quickstart, `toolgraph-quickstart`); the reviewer's reports
+1 eligible and 1 rejected tool, the implementer's 2 and 0:
+
+```bash
+toolgraph policy compile --agent reviewer --profile strict \
+  --output ~/.memtomem/toolgraph/reviewer.json
+toolgraph policy compile --agent implementer --profile strict \
+  --output ~/.memtomem/toolgraph/implementer.json
+```
+
+Copy the working STM config once per role, for example to
+`~/.memtomem/stm_proxy.reviewer.json`, and make later upstream edits in every
+copy. In each copy set `toolgraph.agent_id` to the role and
+`toolgraph.bundle_path` to its bundle, then run
+`mms gateway mode strict --config <file> --apply`.
+`mms gateway status --config <file> --json` should report `valid: true`, the
+role as `agent` and `profile: "strict"`, and
+`mms gateway explain policy-gateway::publish_note --config <file>` looks up
+that role's decision for one tool. Keep one file per role rather than overriding
+the agent or bundle with environment variables: `status` and `explain` apply
+only the variables in their own environment, so an override set in a
+registration's `env` shows up only when you run them with it.
+
+Register STM once per role, in that role's own client configuration. For
+example, `mms register --config <file> --client json` in a role's project
+directory writes a `.mcp.json` entry that sets
+`MEMTOMEM_STM_PROXY__CONFIG_PATH` to the file. It keeps an existing
+`memtomem-stm` entry unless you pass `--replace-registration`, and replacing
+an entry keeps environment values it does not manage. Check that each entry
+points at its role's file, then restart each client and confirm in each role's
+session that the proxied tools listed are only that role's (STM's own `stm_*`
+tools appear alongside them). With the quickstart grants, the reviewer's call
+to `demo__publish_note` is refused and the implementer's succeeds.
+`mms gateway status` sees the environment it runs in, not the one the client
+starts STM with, so it does not show an override that reaches STM only from
+the client's environment. The session checks verify behavior, not which file was loaded: two
+bundles with the same decisions pass them alike. To confirm the artifact,
+compare the bundle digest `stm_admin(action="proxy_health")` reports in the
+session (with the observability tools enabled, as in step 3) against the
+digest `mms gateway status --config <file>` prints.
+
+After the restart, a strict registration advertises only the proxied tools its
+role's bundle makes eligible, a call to a name it does not advertise fails as
+an unknown tool, and advertised tools still pass the policy check on every
+call. Under `strict`, a bundle whose agent or profile does not match makes
+startup fail; under `review` or `explore`, STM logs a warning, starts, and
+lets the calls through.
+
+STM does not know which agent is calling: the registration is the role. The
+separation holds only when each role's session is given only its own
+registration, and no direct registration of the same upstream; which session
+sees which registration is the host's configuration. STM separates only the
+calls that go through its registration. An agent that runs with the
+operator's file or shell access can edit its own bundle and config, or start
+the upstream itself, so where the split is a security boundary, the host must
+also keep each role away from the policy files, the other registration and the
+upstream. On POSIX systems STM logs a best-effort warning for some ownership
+and permission problems on the bundle's path, but still loads it in `strict`
+(#707). The check is incomplete, so no warning is not an assurance.
+
+The roles separate tool sets, not STM's state. Unless the files set their
+own paths, both processes use the same response cache, metrics and feedback
+stores. One role can be served a response the other role cached when both
+files configure that upstream identically, and strict health filtering
+counts both roles' upstream errors, so one role's failures can withhold a tool
+the other role's bundle grants at its next startup.
+
 ## Updating policy safely
 
 1. Crawl the live upstream again when its tool contract changes.
@@ -126,8 +213,11 @@ ladder like any other — `strict` withholds it, `review` demotes it, `explore`
 ignores it. Under `strict` this means a genuinely new upstream tool cannot be
 advertised until STM restarts, **even when the graph would have granted it**.
 Restart STM/the MCP client to pick it up. Bundle mode has no equivalent state:
-its decisions are rebound against the live catalogue on every refresh, so a new
-tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
+with a valid bundle loaded, its decisions are rebound against the live
+catalogue by the next proxied call or advertisement build after the catalogue
+changes. A new tool the bundle has a decision for, with a matching contract,
+follows that decision; one it has no decision for becomes `toolgraph_unmapped`,
+and one whose contract differs from the decision's becomes `toolgraph_drifted`.
 
 ## Trust and troubleshooting
 
@@ -138,6 +228,16 @@ tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
   annotations changed after Toolgraph crawled the server.
 - `toolgraph_unmapped` usually means STM's upstream connection key does not
   match the server name Toolgraph crawled.
-- Agent/profile mismatch is rejected rather than silently degraded.
+- A bundle whose agent or profile does not match the config is rejected, never
+  adopted. Under `strict` that fails closed; under `review` or `explore` STM
+  warns, reports degraded status, and keeps its last known good snapshot (none
+  at startup, so calls go through). A running STM applies the same checks
+  again at the next proxied call or advertisement build after the config's
+  agent, profile or bundle path changes, even when the bundle file is
+  unchanged. Under `strict` a mismatch then denies proxied calls and withholds
+  the tools from the next advertisement build; under `review` STM reports
+  degraded status, keeps the last valid bundle (rebound to the current
+  `server_name_map` and catalogue) and records would-block calls; `explore`
+  ignores Toolgraph rejections.
 - STM bundle mode never launches Toolgraph. Toolgraph and Ladybug may be fully
   stopped after the bundle is published.

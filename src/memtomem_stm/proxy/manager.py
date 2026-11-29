@@ -209,6 +209,7 @@ from memtomem_stm.proxy.toolgraph_provider import (
     ToolgraphUnreachableError,
     validate_toolgraph_identifier,
 )
+from memtomem_stm.utils.anyio_shutdown import is_only_cancellation
 from memtomem_stm.utils.circuit_breaker import CircuitBreaker
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.local_key import LocalKeyError
@@ -573,14 +574,24 @@ class _UpstreamConnectionOwner:
                 await asyncio.shield(self.task)
             except asyncio.CancelledError:
                 # When nothing cancelled this caller, the owner itself ended
-                # cancelled, and once the session is published only the SDK
-                # task groups it entered do that: one cancels it when the
-                # connection fails. The connection is already unwound; report how the
-                # unwind went rather than cancelling the caller (#1132).
+                # cancelled: an SDK task group it entered cancels it when the
+                # connection fails (#1132), and a signalled shutdown cancels it
+                # directly (#1568). The connection is already unwound; report
+                # how the unwind went rather than cancelling the caller.
                 if current is not None and current.cancelling():
                     raise
-        if self.cleanup_error is not None:
-            raise self.cleanup_error
+        failure = self.cleanup_error
+        if failure is None:
+            return
+        if is_only_cancellation(failure):
+            # The owner's own cancellation, raised out of its unwind (a
+            # signalled shutdown cancels the owner tasks), is not the caller's:
+            # re-raised here it would pass every ``except Exception`` in the
+            # caller's teardown and cut it short (#1568). Report it as the
+            # failed close it is, as the setup path in ``_establish_connection``
+            # does.
+            raise ConnectionError("upstream connection unwind was cancelled") from failure
+        raise failure
 
 
 @dataclass
@@ -800,6 +811,9 @@ def _scrub_model_surrogates(model: BaseModel) -> None:
 def _scrub_result_surrogates(result: Any) -> None:
     """Escape lone surrogates in an upstream ``CallToolResult``, in place (#761, #1101).
 
+    Its output reaches the response cache: a change to it that alters a stored
+    row needs a ``cache._KEY_SCHEMA_VERSION`` bump (rule above that constant).
+
     Every string the result serializes is escaped, dict keys included: each
     content block of every kind with its ``_meta`` and ``annotations``,
     ``structuredContent`` of any JSON type, the result's ``_meta`` and
@@ -1005,6 +1019,15 @@ class _PinHandoff:
         self._release()
 
 
+def _toolgraph_bind_inputs(cfg: ToolgraphConfig) -> tuple[dict[str, str], float]:
+    """The config values ``_apply_toolgraph_policy_snapshot`` reads (#1586).
+
+    Uncopied, so the per-call comparison neither copies nor sorts the map; the
+    bind stores a copy, so an in-place edit of the live map still compares
+    unequal."""
+    return cfg.server_name_map, cfg.risk_penalty_scale
+
+
 def _pending_backend_key(sel_cfg: SelectiveConfig | None) -> tuple[str, str]:
     """The physical pending store *sel_cfg* resolves to (#1362).
 
@@ -1130,6 +1153,11 @@ class ProxyManager:
         # a half-parsed artifact during an atomic producer update.
         self._toolgraph_policy_snapshot: PolicySnapshot | None = None
         self._toolgraph_bundle_stamp: tuple[int, int, int] | None = None
+        # The config values the adopted snapshot was validated against (#1586):
+        # (bundle path, agent, query profile, exposure profile). The stamp is
+        # only the file's identity, and the config reloads live, so an edit of
+        # any of these must force the same full reload startup does.
+        self._toolgraph_bundle_inputs: tuple[str, str, str, str] | None = None
         # WHICH source produced the current verdict fields — ``"bundle"``,
         # ``"stdio"`` or ``None``. Both sources write the same fields, so
         # retirement needs an explicit owner rather than inferring one from
@@ -1163,6 +1191,9 @@ class ProxyManager:
         # contract hashing on every tools/call hot path.
         self._tool_catalog_revision: int = 0
         self._toolgraph_bound_catalog_revision: int | None = None
+        # The config values the current bind read (#1586): the catalog revision
+        # alone missed a live ``server_name_map`` or ``risk_penalty_scale`` edit.
+        self._toolgraph_bound_inputs: tuple[dict[str, str], float] | None = None
         self._connections: dict[str, UpstreamConnection] = {}
         # Configured servers whose startup connect FAILED (#580). Entries never
         # land in ``_connections`` (created only on a successful connect), so
@@ -1309,6 +1340,7 @@ class ProxyManager:
             self._connections.clear()
             self._tool_catalog_revision = 0
             self._toolgraph_bound_catalog_revision = None
+            self._toolgraph_bound_inputs = None
             # Drop stale startup-failure records (#580): a manager reused across
             # ``start()`` calls (new config, or a server removed) must not keep
             # reporting a previous session's failed upstream in
@@ -1565,6 +1597,7 @@ class ProxyManager:
         # leaving strict withholding forever. Forcing the next refresh through
         # a full re-adopt makes recovery automatic.
         self._toolgraph_bundle_stamp = None
+        self._toolgraph_bundle_inputs = None
         # A bundle failure must not INHERIT a stdio consult's verdicts by
         # relabelling them: under review the stale stdio rejects would keep
         # enforcing while health reports bundle enforcement as degraded, and
@@ -1588,6 +1621,10 @@ class ProxyManager:
             self._toolgraph_bind_stats = {}
             self._toolgraph_all_fail_cause = None
             self._toolgraph_all_fail_warned = False
+            # The diagnostics the bind produced are gone, so the bind no longer
+            # describes current state: a later relaxed rejection must rebind
+            # the kept snapshot even when the catalog and bind inputs are equal.
+            self._toolgraph_bound_inputs = None
             if startup:
                 # The split is by exception family, not by proven cause:
                 # OSError/PolicyBundleError are the two the reload raises
@@ -1612,14 +1649,13 @@ class ProxyManager:
             # otherwise the relaxed profile keeps advertising nothing and
             # reporting a strict verdict nothing live agrees with.
             self._toolgraph_withhold_all = None
-            if (
-                self._toolgraph_policy_snapshot is not None
-                and self._toolgraph_bound_catalog_revision != self._tool_catalog_revision
+            if self._toolgraph_policy_snapshot is not None and self._toolgraph_needs_rebind(
+                cfg_live
             ):
                 # Review mode keeps serving the last-known-good policy, but a
-                # changed catalog must still be rebound once so newly added or
-                # drifted tools are counted as would-block instead of escaping
-                # the stale snapshot.
+                # changed catalog or bind input must still be rebound once so
+                # newly added, drifted or remapped tools are counted as
+                # would-block instead of escaping the stale snapshot.
                 self._apply_toolgraph_policy_snapshot(
                     self._toolgraph_policy_snapshot, cfg_live=cfg_live
                 )
@@ -1658,12 +1694,14 @@ class ProxyManager:
         self._reset_toolgraph_verdict_state()
         self._toolgraph_policy_snapshot = None
         self._toolgraph_bundle_stamp = None
+        self._toolgraph_bundle_inputs = None
         self._toolgraph_bundle_digest = None
         self._graph_instance_id = None
         self._toolgraph_bind_stats = {}
         self._toolgraph_all_fail_cause = None
         self._toolgraph_all_fail_warned = False
         self._toolgraph_bound_catalog_revision = None
+        self._toolgraph_bound_inputs = None
         # Re-advise if the same path is adopted again later: the finding is
         # about a directory this manager is no longer watching.
         self._toolgraph_provenance_warned = None
@@ -1718,18 +1756,27 @@ class ProxyManager:
         except Exception as exc:
             self._reject_toolgraph_bundle(exc, startup=startup, cfg_live=cfg_live)
             return
-        if not force and stamp == self._toolgraph_bundle_stamp:
-            # tools/list_changed may have altered the live catalog while
-            # the artifact itself stayed unchanged. Rebind the immutable
-            # decisions so new/mutated tools become UNMAPPED/DRIFTED before
-            # either advertisement or a direct call. Deliberately OUTSIDE the
+        # What the validation below reads from config (#1586). The stamp says
+        # only that the FILE is unchanged; the config reloads live, so an edit
+        # of the agent, either profile, or the path (a hardlink or symlink
+        # target has the old file's stamp) must re-run the checks startup runs.
+        inputs = (str(path), cfg.agent_id, cfg.query_profile, cfg_live.exposure.profile.value)
+        if (
+            not force
+            and stamp == self._toolgraph_bundle_stamp
+            and inputs == self._toolgraph_bundle_inputs
+        ):
+            # tools/list_changed may have altered the live catalog, or a live
+            # edit the bind inputs, while the artifact itself stayed unchanged.
+            # Rebind the immutable decisions so new/mutated/remapped tools
+            # become UNMAPPED/DRIFTED before either advertisement or a direct
+            # call. Deliberately OUTSIDE the
             # reject barrier (like the post-load apply below): a bug in
             # binding is not an invalid bundle, and reporting it as one would
             # send the operator after the artifact instead of the code. It
             # stays loud so the bug is fixed, not degraded around.
-            if (
-                self._toolgraph_policy_snapshot is not None
-                and self._toolgraph_bound_catalog_revision != self._tool_catalog_revision
+            if self._toolgraph_policy_snapshot is not None and self._toolgraph_needs_rebind(
+                cfg_live
             ):
                 self._apply_toolgraph_policy_snapshot(
                     self._toolgraph_policy_snapshot, cfg_live=cfg_live
@@ -1772,6 +1819,7 @@ class ProxyManager:
         self._apply_toolgraph_policy_snapshot(snapshot, cfg_live=cfg_live)
         self._toolgraph_policy_snapshot = snapshot
         self._toolgraph_bundle_stamp = after_stamp
+        self._toolgraph_bundle_inputs = inputs
         self._toolgraph_state_owner = "bundle"
         self._toolgraph_bundle_digest = snapshot.bundle_digest
         self._graph_instance_id = snapshot.instance_id
@@ -1893,6 +1941,18 @@ class ProxyManager:
         }
         self._warn_on_total_bind_failure(catalog_total, stm_unmapped, stm_drifted)
         self._toolgraph_bound_catalog_revision = self._tool_catalog_revision
+        bound_map, bound_scale = _toolgraph_bind_inputs(cfg)
+        self._toolgraph_bound_inputs = (dict(bound_map), bound_scale)
+
+    def _toolgraph_needs_rebind(self, cfg_live: ProxyConfig) -> bool:
+        """Whether the bound maps no longer describe the live catalog or config.
+
+        The bind reads the live catalog and two config values; a change to any
+        of them leaves the maps stale even when the bundle file is unchanged."""
+        return (
+            self._toolgraph_bound_catalog_revision != self._tool_catalog_revision
+            or self._toolgraph_bound_inputs != _toolgraph_bind_inputs(cfg_live.toolgraph)
+        )
 
     def _warn_on_total_bind_failure(self, total: int, unmapped: int, drifted: int) -> None:
         """Name the likely cause when binding rejects the WHOLE live catalog.
@@ -2183,12 +2243,14 @@ class ProxyManager:
         self._reset_toolgraph_verdict_state()
         self._toolgraph_policy_snapshot = None
         self._toolgraph_bundle_stamp = None
+        self._toolgraph_bundle_inputs = None
         self._toolgraph_state_owner = None
         self._toolgraph_bundle_digest = None
         self._graph_instance_id = None
         self._toolgraph_would_block_calls = 0
         self._tool_catalog_revision = 0
         self._toolgraph_bound_catalog_revision = None
+        self._toolgraph_bound_inputs = None
         # The binding diagnostic describes a catalog this lifecycle destroyed.
         # Reset here, not in the double-start guard: the guard only fires when
         # a stack is still open, so a stop() → start() would otherwise carry a
@@ -3472,6 +3534,7 @@ class ProxyManager:
         self._connections.clear()
         self._tool_catalog_revision = 0
         self._toolgraph_bound_catalog_revision = None
+        self._toolgraph_bound_inputs = None
         # Close the lazily-built selective/progressive stores (#583): a restart
         # recovery or a SELECTIVE/HYBRID/progressive call may have opened a
         # SQLite-backed store that ``_connections`` cleanup never touches, so
@@ -6845,6 +6908,10 @@ class ProxyManager:
         record the 0/0 passthrough metric and return either the non-text list or
         the ``"[empty response]"`` sentinel (#558). The caller stays the single
         owner of metric writes and return shapes (R8).
+
+        What this returns feeds the response cache: a change to it that alters a
+        stored row, or whether a response is stored, for unchanged settings
+        needs a ``cache._KEY_SCHEMA_VERSION`` bump (rule above that constant).
         """
         max_upstream = cfg_snap.max_upstream_chars
         text_parts: list[str] = []
@@ -7995,6 +8062,11 @@ class ProxyManager:
     ) -> Callable[[], None] | None:
         """Stage 5: best-effort cache store of the PRE-surfacing ``comp.compressed``
         (so memories stay fresh and surfacing re-runs on a hit).
+
+        A change to what may be stored here — these gates and the INDEX/EXTRACT
+        outcomes behind ``postprocess_retry_required`` — or to what a stored row
+        holds, for unchanged settings, needs a ``cache._KEY_SCHEMA_VERSION``
+        bump (rule above that constant).
 
         Split in two (#1329): the decision runs here and counts an unstorable
         outcome at once, so the call's metrics write, which runs next, carries

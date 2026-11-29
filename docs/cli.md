@@ -85,7 +85,7 @@ each command's `--help` output as the source of truth.
 
 Output is colorized when writing to a terminal; set `NO_COLOR=1` to disable. JSON output (`--json`) and non-TTY streams (pipes, CI) are never colored.
 
-The `--json` single-document contract covers well-formed invocations: success and operational failures (including a config write-lock timeout) emit exactly one JSON object on stdout. That includes a config file the command cannot read or parse: `add`, `remove`, `prune`, `eject`, `status`, `list`, `health`, `gateway status`, `gateway explain`, `tune` and `project route` then emit `{"action": ..., "ok": false, "error": "config_unreadable" | "config_invalid", "message": ..., "path": ...}` with exit 1 — `config_unreadable` when the file cannot be read, `config_invalid` when it is not UTF-8, not JSON, not a JSON object, or has an `upstream_servers` that is not an object (`null` included) — while the same human error still goes to stderr. The remaining operational failures of `tune`, `gateway status`, `gateway explain` and `project route` carry their own codes in the same envelope (#1138): `tune` emits `config_not_found` (no file), from its typed validation with the environment overlay `config_invalid` or `config_unreadable`, and `store_invalid` (with `stores`) when SQLite cannot open or read its metrics or feedback database file; `gateway status` and `gateway explain` emit `config_invalid` when the file fails typed validation, and `gateway explain` adds `source_not_bundle`, `profile_mismatch`, `bundle_unreadable` and `bundle_invalid` (the last two with `bundle_path`) and `unknown_tool` (with `tool_key`); `project route` emits `project_not_initialized`, `project_not_found`, `project_ambiguous`, `project_missing` and, with `--apply`, `result_invalid` when the routed file would fail validation (nothing is written). **Usage errors are outside it** — a malformed invocation (unknown flag, missing argument, an incompatible flag combination such as `add --json --from-clients` without `--all`/`--select`, or `tune --json --apply`) gets Click's standard plain-text usage message on stderr with exit 2 and an empty stdout, same as every read-only `--json` command today. One precedence note: the config write lock wraps the whole command (as it does for every mutator), so under contention a malformed invocation can surface the exit-1 lock-timeout error before argument validation ever runs. For the four mutating result-summary commands (`add` / `remove` / `prune` / `eject`) that timeout is itself rendered in `--json` mode as the JSON envelope (`"error": "config_lock_timeout"`), and so are the other two failures of the write path: `config_lock_unavailable` when the lock file cannot be created or opened, and `config_write_failed` (with `path`) when the pre-apply backup or the atomic replace fails — in both cases the failing write leaves the file as it was (a command that saves twice may already have landed its first save), and the `message` names the step and the exception type; `tune --json` is a preview-only mode and keeps the plain-text rendering of all three.
+The `--json` single-document contract covers well-formed invocations: success and operational failures (including a config write-lock timeout) emit exactly one JSON object on stdout. That includes a config file the command cannot read or parse: `add`, `remove`, `prune`, `eject`, `status`, `list`, `health`, `gateway status`, `gateway explain`, `tune` and `project route` then emit `{"action": ..., "ok": false, "error": "config_unreadable" | "config_invalid", "message": ..., "path": ...}` with exit 1 — `config_unreadable` when the file cannot be read, `config_invalid` when it is not UTF-8, not JSON, not a JSON object, or has an `upstream_servers` that is not an object (`null` included) — while the same human error still goes to stderr. The remaining operational failures of `tune`, `gateway status`, `gateway explain` and `project route` carry their own codes in the same envelope (#1138): `tune` emits `config_not_found` (no file), from its typed validation with the environment overlay `config_invalid` or `config_unreadable`, and `store_invalid` (with `stores`) when SQLite cannot open or read its metrics or feedback database file; `gateway status` and `gateway explain` read the config the way the server starts and emit `config_invalid` when the file fails typed validation with the environment overlay or the `MEMTOMEM_STM_*` settings would stop the server from starting, `config_unreadable` when the file cannot be read at that point (a `MEMTOMEM_STM_*` value that decodes to more than 100 levels, or nests too deeply to parse, is `config_invalid` once that read reaches it; recursion while settings merges values that each pass is not guarded, #1595, and where this read hits it both commands emit `config_invalid` through a backstop), and `gateway explain` adds `source_not_bundle`, `profile_mismatch`, `bundle_unreadable` and `bundle_invalid` (the last two with `bundle_path`) and `unknown_tool` (with `tool_key`); `project route` emits `project_not_initialized`, `project_not_found`, `project_ambiguous`, `project_missing` and, with `--apply`, `result_invalid` when the routed file would fail validation (nothing is written). **Usage errors are outside it** — a malformed invocation (unknown flag, missing argument, an incompatible flag combination such as `add --json --from-clients` without `--all`/`--select`, or `tune --json --apply`) gets Click's standard plain-text usage message on stderr with exit 2 and an empty stdout, same as every read-only `--json` command today. One precedence note: the config write lock wraps the whole command (as it does for every mutator), so under contention a malformed invocation can surface the exit-1 lock-timeout error before argument validation ever runs. For the four mutating result-summary commands (`add` / `remove` / `prune` / `eject`) that timeout is itself rendered in `--json` mode as the JSON envelope (`"error": "config_lock_timeout"`), and so are the other two failures of the write path: `config_lock_unavailable` when the lock file cannot be created or opened, and `config_write_failed` (with `path`) when the pre-apply backup or the atomic replace fails — in both cases the failing write leaves the file as it was (a command that saves twice may already have landed its first save), and the `message` names the step and the exception type; `tune --json` is a preview-only mode and keeps the plain-text rendering of all three.
 
 ### `init`
 
@@ -587,7 +587,7 @@ Options:
                            registration (#261).
 ```
 
-Connects to each configured upstream server (MCP initialize + list-tools) and reports whether it's reachable and how many tools it exposes. The servers probed are the config file's entries with environment overrides applied (`MEMTOMEM_STM_PROXY` / `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS…`), the same map [`mms doctor`](#doctor) checks; an env-only upstream is probed too. The file must still be shaped as health reads it first: `upstream_servers` set to something other than an object (`null`, a list) exits 1 before any probe, even when the environment would supply the servers. Unlike `stm_admin(action="proxy_health")` (the MCP action), this command probes servers directly — the proxy does not need to be running. It also prints a **Surfacing Bootstrap** section that checks surfacing config, feedback DB readiness, and the configured LTM MCP server. `config_valid` / `config_error` (and the text warning) come from the same startup-aware read as [`mms status`](#status), so an environment startup rejects reports invalid here too; health still exits 0, and with no valid overlaid configuration to trust it probes the servers declared in the file.
+Connects to each configured upstream server (MCP initialize + list-tools) and reports whether it's reachable and how many tools it exposes. The servers probed are the config file's entries with environment overrides applied (`MEMTOMEM_STM_PROXY` / `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS…`), the same map [`mms doctor`](#doctor) checks; an env-only upstream is probed too. The file must still be shaped as health reads it first: `upstream_servers` set to something other than an object (`null`, a list) exits 1 before any probe, even when the environment would supply the servers. Unlike `stm_admin(action="proxy_health")` (the MCP action), this command probes servers directly — the proxy does not need to be running. It also prints a **Surfacing Bootstrap** section that checks surfacing config, feedback DB readiness, and the configured LTM MCP server. `config_valid` / `config_error` (and the text warning) come from the same startup-aware read as [`mms status`](#status), so an environment startup rejects reports invalid here too; health still exits 0, and with no valid overlaid configuration to trust it probes the servers declared in the file. With `--config` and the standalone daemon route, the error for an unreachable daemon or an unusable discovery key (in `--json` too) builds its command around `MEMTOMEM_STM_PROXY__CONFIG_PATH` as [`mms doctor`](#doctor) does: on POSIX through `env`, giving the resolved config path to every letter-case spelling of the variable in the environment, or, when the path cannot be displayed safely, saying so in words without it; on Windows without the path.
 
 Probe results are **staged**: a failing server's `DISCONNECTED` line names the last stage that completed (`configured → transport connected → MCP initialized → tools discovered`), so a dead binary, a broken MCP handshake, and a failing `tools/list` are distinguishable at a glance. `--json` server entries carry the additive `stage` / `failed_stage` / `transport` / `nonconforming_tools` keys next to the unchanged `connected` / `tools` / `overflowing` / `error` fields. A tool whose name falls outside the MCP tool-name grammar (`[A-Za-z0-9._-]`, 1–128 characters) is not proxied: it is left out of `tools` and `overflowing` and counted in `nonconforming_tools`, never named. A probe error names the exception type — `ConnectError`, `FileNotFoundError`, `MCPError` — and, for an HTTP error, its status (`HTTP 401 (HTTPStatusError)`); a JSON-RPC error with a reserved code also shows it (`MCPError -32602 (Invalid params)`). The exception's message is never shown: servers and SDKs quote the request URL (query string included), an argument, or part of a header back in it. To see the underlying message, run the server command or reach the endpoint directly. When the SDK rejects a server entry as invalid (a non-string `args` item, say), or a server's reply fails validation, the error names the field location and error type only — `invalid server entry: args.1 (string_type)` / `invalid server response: …` — never the rejected value. For a pass/fail verdict with next actions instead of raw connectivity detail, use [`mms doctor`](#doctor).
 
@@ -719,6 +719,25 @@ The default doctor run is passive: it performs no search or inference and change
 running shared daemon (plus one prime search when cold), discards their content,
 and updates daemon latency telemetry. It never starts a missing daemon and never
 edits STM configuration or LTM content.
+
+When doctor looks up the standalone daemon (the hook's daemon setting is off) and
+`--config` was given, its daemon commands name that file, as
+`env MEMTOMEM_STM_PROXY__CONFIG_PATH=<file> mms daemon start` (`status`, `restart`
+likewise). Settings reads that variable under any letter case, so a
+differently-cased spelling in doctor's environment (such as
+`memtomem_stm_proxy__config_path`) is given the same file in the command too.
+`env` runs the `mms` found on `PATH`, not a shell alias or function. On Windows
+they say to set that variable to the file given to `--config` and do not print
+the path. A bare
+`mms daemon` command builds from the environment alone and can address another
+daemon. The command assumes doctor's environment and working directory otherwise.
+On POSIX, for a path holding characters that cannot be displayed safely, the
+advice prints no path: it says, in words, to run the daemon command through
+`env` with each of those spellings set to the file given to `--config`.
+With `--config`, the `--measure-ltm` warning that no daemon route exists names
+no daemon command: after the setting it suggests, it asks you to rerun
+`mms doctor --measure-ltm --config <file>` (on Windows, or where it cannot
+display the path safely, it says to rerun with the same `--config`).
 
 The surfacing bootstrap payload also carries `rrf_boundary_checks`, using the
 same `id`, `label`, `status`, `detail`, `next_action` row shape as doctor checks.
@@ -1178,11 +1197,17 @@ install writes it, it must read back as a positive finite number. A
 `--surfacing-timeout` that does not (`inf`, `nan`, or a value so large that
 its 15-digit spelling reads back as infinity, such as
 `1.7976931348623157e308`) is a usage error. A deadline resolved from STM's
-configuration that does not (`MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS=inf`,
-or such a large `MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS`) stops install the
-same way a conflict does: non-zero exit, config left as it was, no backup.
+configuration that does not (such a large
+`MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS` or
+`MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS`) stops install the same way a
+conflict does: non-zero exit, config left as it was, no backup.
 The error names the setting and its variable, never the value, and offers
 `--surfacing-timeout` (for the surfacing deadline) or `--inherit-runtime-env`.
+`inf` itself is not valid configuration for either setting: install reports
+it as an invalid `MEMTOMEM_STM_*` value, even beside `--surfacing-timeout`,
+and the variable has to be corrected or unset first. `--inherit-runtime-env`
+reads neither setting and installs; the hook then fails its build only if
+the invalid value is still in the environment it runs in.
 A handler releases wrote with such a deadline is still install's own; its
 deadline is not carried over, so re-installing replaces it.
 
@@ -1470,7 +1495,7 @@ route target:
 
 | Path | Purpose | Commit? |
 |------|---------|---------|
-| `~/.mms/registry.toml` | Global MCP definition catalog (filled by `mms import`; not by `mms add`) | **No** — gitignore |
+| `~/.mms/registry.toml` | Global MCP definition catalog (filled by `mms import --apply`; not by `mms add`) | **No** — gitignore |
 | `~/.mms/projects.toml` | Auto-managed projects index (path + last_seen) | **No** — gitignore |
 | `<project>/.mms/project.toml` | Per-project enabled MCP names | **Yes** |
 | `~/.mms/import_state.toml` | Drift-detection sidecar: the per-server baseline `mms import` records and `mms host` compares against; one per machine, with its own schema version | **No** — gitignore |
@@ -1594,7 +1619,7 @@ state code for a corrupt `~/.mms` file, a `~/.mms` lock that cannot be opened
 
 ## `mms import` — populate the registry from host configs
 
-`mms import` reads MCP definitions out of your existing host configs (Claude Code, Cursor, Codex CLI, Claude Desktop) and writes them to `~/.mms/registry.toml`. `mms add` writes to `~/.memtomem/stm_proxy.json` (the STM proxy bootstrap) instead — the mms registry and the STM proxy config are separate files. `mms host sync --apply` (below) also mutates the registry, reconciling it against host config drift.
+`mms import` reads MCP definitions out of your existing host configs (Claude Code, Cursor, Codex CLI, Claude Desktop) and previews what it would register; with `--apply` it adds the new ones to `~/.mms/registry.toml`, keeping existing definitions. `mms add` writes to `~/.memtomem/stm_proxy.json` (the STM proxy bootstrap) instead — the mms registry and the STM proxy config are separate files. `mms host sync --apply` (below) also mutates the registry, reconciling it against host config drift.
 
 ```
 Usage: mms import [OPTIONS]
@@ -1612,7 +1637,7 @@ Options:
                           Without this flag, --apply refuses to register them.
 ```
 
-`--apply` refuses to register candidates discovered in `<cwd>/.mcp.json` or `<cwd>/.cursor/mcp.json` unless `--allow-project-configs` is passed — a repository checkout can ship those files, so adopting them without acknowledgement would let a checkout register a command that later runs with your privileges. Entries from Claude Code's global config (including the `Claude Code (project)` label) are unaffected, since that file is your own config, not the checkout's. The gate only enforces on `--apply`; `--plan` just prints a footer warning that `--apply` will require the flag.
+`--apply` refuses to register new entries discovered in `<cwd>/.mcp.json`, `<cwd>/.cursor/mcp.json` or a trusted project's `<cwd>/.codex/config.toml` unless `--allow-project-configs` is passed. One such entry refuses the whole apply, before the registry, import-state sidecar or drift key is written. A repository checkout can ship those files, so adopting them without acknowledgement would let a checkout register a command that later runs with your privileges. Entries from Claude Code's global config (including the `Claude Code (project)` label) are unaffected, since that file is your own config, not the checkout's. The gate only enforces on `--apply`; `--plan` prints a footer warning that `--apply` will require the flag when it finds a new project-local entry and the flag was not passed.
 
 Where each host config lives:
 

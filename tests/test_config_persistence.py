@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 
@@ -205,6 +206,29 @@ class TestProxyConfigLoader:
         assert reloaded.upstream_servers["gh"].prefix == "gh"
         assert "gh2" not in reloaded.upstream_servers
 
+    def test_infinite_deadline_reload_keeps_previous_good_config(self, tmp_path, caplog):
+        """``json.loads`` reads ``Infinity``; a deadline field is finite-only
+        (#1560), so a hot reload to such a file keeps the last good config."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(json.dumps({"enabled": True, "lock_timeout_seconds": 5.0}))
+        loader = ProxyConfigLoader(cfg_file)
+        good = loader.get()
+        assert good.lock_timeout_seconds == 5.0
+
+        cfg_file.write_text('{"enabled": true, "lock_timeout_seconds": Infinity}')
+        later = cfg_file.stat().st_mtime + 10
+        os.utime(cfg_file, (later, later))
+
+        with caplog.at_level(logging.WARNING):
+            reloaded = loader.get()
+
+        assert reloaded is good
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage() == "Proxy config parse failed; keeping previous config"
+        ] == ["Proxy config parse failed; keeping previous config"]
+
 
 # ── load_from_file_with_status / unknown-key warning (#611) ──────────────
 
@@ -242,6 +266,20 @@ class TestLoadFromFileWithStatus:
         # loc + type, not the raw validator message (which embeds prefixes).
         assert result.error is not None and "value_error" in result.error
         assert result.unknown_keys == ("bogus_key",)
+
+    def test_infinite_upstream_deadline_fails_the_file(self, tmp_path):
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(
+            '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
+            '"command": "echo", "connect_timeout_seconds": Infinity}}}'
+        )
+
+        result = ProxyConfig.load_from_file_with_status(cfg_file, log_errors=False)
+
+        assert result.config is None
+        assert result.error == (
+            "1 validation error(s): upstream_servers.gh.connect_timeout_seconds (finite_number)"
+        )
 
     def test_missing_file_is_not_an_error(self, tmp_path):
         missing = tmp_path / "nonexistent.json"

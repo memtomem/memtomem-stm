@@ -95,6 +95,19 @@ defers MCP tool schemas via its own `ToolSearch` mechanism so this flag
 has no practical effect there; it's primarily useful for eager-loading
 clients that lack a per-server `disabled_tools` filter of their own.
 
+```bash
+export MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL=true   # opt in
+```
+
+Set it where STM's server process gets its environment — for an MCP client,
+the `env` block of STM's server entry. Off by default. When `true`, STM adds
+`_meta: {"anthropic/alwaysLoad": true}` to `stm_surfacing_feedback` only, which
+Claude Code reads as "load this tool upfront" instead of deferring it behind tool
+search; with tool search active, `"alwaysLoad": false` on the server entry still
+keeps it deferred. Read once at start — restart STM to
+apply a change. What it costs and where it applies:
+[MCP Tools](reference/mcp-tools.md#loading-the-feedback-tool-upfront).
+
 ### Proxy
 
 ```bash
@@ -526,6 +539,13 @@ The per-upstream timeout fields form a three-part contract:
   wall-clock across all attempts of one call: each attempt's effective timeout
   is `min(call_timeout_seconds, remaining deadline)`.
 
+All three must be finite positive numbers, as must `lock_timeout_seconds`,
+`llm_timeout_seconds` ([LLM Compression](compression.md#llm-compression)),
+`toolgraph.timeout_seconds` and `relevance_scorer.embedding_timeout` (the
+embedding HTTP timeout). The proxy file loader rejects `Infinity` (which
+`json.loads` reads) in one of them after applying `MEMTOMEM_STM_PROXY__*`
+overrides; `mms config validate` checks the file as written (#1560).
+
 `circuit_max_failures` / `circuit_reset_seconds` configure the per-upstream
 circuit breaker (#608). The breaker counts **one failure per call** that
 exhausts its retry/deadline budget on a transport fault or timeout — not one
@@ -644,8 +664,14 @@ Use `review` first for a vibe-coding-friendly rollout, inspect decisions with
 `mms gateway explain`, then switch to `strict` after the catalog and grants are
 stable. Both inspection commands take `--json`; their failure codes are listed
 under the `--json` contract in [cli.md](cli.md#mms--memtomem-stm-proxy). `mms gateway mode` previews by default; only `--apply` writes the
-configuration. Applying `strict` warns when the target bundle does not exist;
-the next server start will fail closed until Toolgraph publishes it.
+configuration. After `--apply` it reads the configuration the way the server
+starts: it warns when `MEMTOMEM_STM_*` values override what it wrote, and when
+a `strict` bundle configuration would stop the server from starting because it
+finds no usable file at the bundle path or the two profiles differ (with the
+proxy disabled, once it is enabled). The answer is for the selected config file
+with the command's own environment and working directory, not an MCP client
+registration's `env` block. See the
+[gateway CLI reference](reference/cli-gateway.md#toolgraph-policy-gateway).
 
 With `source: "stdio"`, enabling the block makes the graph's backend a startup
 prerequisite. The four `on_*` knobs choose the posture when the consult
@@ -857,7 +883,7 @@ The config file is **hot-reloaded** — changes take effect on the next tool cal
 | `llm.*` compressor config | Yes | Changing any field closes the old `LLMCompressor` and constructs a new one lazily on the next tool call. |
 | Per-server `prefix` | **No** (restart) | Part of the tool names registered with the client; only an upstream catalogue change re-derives the advertisement (#917), and a `prefix` edit is not one. |
 | Anything shaping **advertised tool metadata** (`max_description_chars`, `host_description_cap`, `description_override`, `recover_upstream_description`, suffix-driving `compression`/`hybrid`, `strip_schema_descriptions`, `advertise_context_query`, `hidden`, `expose_in_profiles`, `exposure.profile`) | **No** (next registration) | Applied where a tool is advertised, so an edit reaches a client only when the advertisement is rebuilt — a restart or an upstream catalogue change. Global values (`max_description_chars`, `host_description_cap`, `strip_schema_descriptions`, `advertise_context_query`, `recover_upstream_description`, `exposure.profile`) are read live but still only at that rebuild, as are the suffix-driving `compression`/`hybrid` values at every level — the suffix predicts what a **call** will do, and calls read those live, so a rebuild resolves them the same way (#924). The remaining per-server and per-tool values (`description_override`, `hidden`, `expose_in_profiles`, per-server `max_description_chars`, `strip_schema_descriptions`) come from the connect-time snapshot, so they need a reconnect on top of the rebuild. `exposure.health_window_hours`, `health_min_calls`, and `health_error_rate_threshold` are **restart-bound**: the health flags they produce are computed once at startup and reused by every later rebuild. Description limits compose as `min(server, global, host_description_cap)` with the host term omitted when unset and `strip_schema_descriptions` as `server or global`, neither as an override — see [Advertised tool descriptions](reference/proxy-config.md#advertised-tool-descriptions). |
-| Toolgraph bundle decisions | Calls: **Yes**; advertised list: only on an upstream catalogue change | A changed strict denial gates the next call before cache/upstream access. The advertised list is rebuilt when an upstream replaces its catalogue (#917); otherwise restart STM/the MCP client. |
+| Toolgraph bundle decisions | Calls: **Yes**; advertised list: only on an upstream catalogue change | A changed strict denial gates the next call before cache/upstream access. A live edit of `toolgraph.agent_id`, `query_profile`, `bundle_path`, `server_name_map` or `exposure.profile` is checked or rebound at the next call too, with the bundle file unchanged (#1586). A `risk_penalty_scale` edit updates the penalty map when the next call or advertisement build binds a snapshot (not while `strict` is rejecting the bundle); relevance ranking uses the penalties captured at the advertisement build. The advertised list is rebuilt when an upstream replaces its catalogue (#917); otherwise restart STM/the MCP client. |
 | Per-server `circuit_*` breaker thresholds | **No** (restart) | The breaker is built at connect time on the connection object (#608). |
 | Adding / removing upstream servers | **No** (restart) | Transport connections are established once at startup. |
 

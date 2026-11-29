@@ -23,7 +23,11 @@ from pydantic_settings import (
 )
 
 from memtomem_stm.cli.host_runtime import HOOK_FLAG_NAMES, active_hook_flags, hook_flags_scope
-from memtomem_stm.proxy.config import ProxyConfig, UpstreamServerCompletionSource
+from memtomem_stm.proxy.config import (
+    ProxyConfig,
+    UpstreamServerCompletionSource,
+    guard_env_decode_depth,
+)
 from memtomem_stm.surfacing.config import SurfacingConfig
 
 
@@ -639,6 +643,19 @@ class STMConfig(BaseSettings):
     the flag costs nothing there either way. Read via env var
     ``MEMTOMEM_STM_ADVERTISE_OBSERVABILITY_TOOLS`` at server import time."""
 
+    always_load_feedback_tool: bool = False
+    """Whether ``stm_surfacing_feedback`` is advertised with
+    ``_meta: {"anthropic/alwaysLoad": true}`` — a per-tool hint that Claude
+    Code documents as loading that tool's schema upfront instead of deferring
+    it behind tool search. The opt-in adds it to no other tool (proxied
+    upstream tools keep the ``_meta`` their servers send). Whether other hosts read
+    the key is not known, and the client's own deferral settings decide.
+    Set ``MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL=true`` in the STM server's
+    environment; it is read once when ``server.main()`` starts, so a change
+    needs a restart. Cost: in the owner's #1033 pilot the initial request's
+    input total, cached input and host overhead included, was 657 tokens
+    higher in every pair — that pilot's number, not a schema size."""
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -661,7 +678,17 @@ class STMConfig(BaseSettings):
         so they outrank every form the environment can give the same field
         (#1537). The completion source still reads the environment source
         itself: the flags never touch ``proxy``.
+
+        A value nested deeper than ``MAX_ENV_JSON_DEPTH``, or too deep for the
+        JSON decoder, raises ``SettingsError`` from the environment and dotenv
+        sources, not ``RecursionError``
+        (``guard_env_decode_depth``, #1590), so every
+        caller that handles a malformed value handles it too.
         """
+        # The dotenv source is one too (``_env_file=`` reads the same values).
+        for source in (env_settings, dotenv_settings):
+            if isinstance(source, EnvSettingsSource):
+                guard_env_decode_depth(source)
         flags = active_hook_flags()
         env_source = _HookFlagsOverEnv(settings_cls, env_settings, flags) if flags else env_settings
         return (

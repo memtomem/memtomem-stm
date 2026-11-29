@@ -16,6 +16,7 @@ variables remain the source of truth at runtime.
 
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import re
@@ -321,6 +322,47 @@ def format_seconds(value: float) -> str:
     return format(value, ".15g")
 
 
+_WORD_DIGITS = decimal.Context(prec=15)
+"""The precision :func:`format_seconds` writes, for stepping a word up."""
+
+
+def _daemon_word(surfacing_word: str, surfacing: float, daemon: float) -> str:
+    """The daemon deadline word to write beside ``surfacing_word``: *daemon*,
+    raised to keep the hook round-trip outside the daemon's LTM deadline.
+
+    The hook timeout covers connect, request framing, the daemon-side LTM
+    search, and the reply, so it needs a margin above the LTM search deadline
+    instead of expiring first and turning a valid late result into an
+    apparent daemon failure. The only place that margin is applied: install
+    (:meth:`HostRuntimePolicy.hook_args`) and the hook
+    (:func:`runtime_env_overrides`) both call this, so they write one word.
+
+    The grace applies to the words the build reads, not to the values before
+    spelling: each word rounds on its own, so ``surfacing + 1`` spelled can
+    read back below the spelled surfacing deadline plus one, or equal to it
+    (#1594). With ``s`` and ``d`` the words read back as floats, the word
+    keeps ``d >= s + 1.0`` in float arithmetic and ``d > s`` (``s + 1.0`` can
+    equal ``s`` from ``2**53``), stepping up one 15-digit unit at a time when
+    the nearest spelling misses.
+
+    It never steps a word that reads as finite to one that reads as infinity,
+    which the build rejects: above the largest word that reads as finite,
+    ``1.79769313486231e+308``, there is none, so that surfacing word keeps an
+    equal daemon word. A surfacing word that reads as infinity (the build
+    rejects it), or a first word that already does, is returned as before."""
+    spelled = float(surfacing_word)
+    if not math.isfinite(spelled):
+        return format_seconds(max(daemon, surfacing + _DAEMON_GRACE_SECONDS))
+    floor = spelled + _DAEMON_GRACE_SECONDS
+    word = format_seconds(max(daemon, floor))
+    while math.isfinite(float(word)) and not (float(word) >= floor and float(word) > spelled):
+        step = format_seconds(float(_WORD_DIGITS.next_plus(decimal.Decimal(word))))
+        if not math.isfinite(float(step)):
+            break
+        word = step
+    return word
+
+
 def writable_seconds(value: float) -> bool:
     """Whether ``value``, written by :func:`format_seconds`, reads back as a
     deadline the hook keeps: a positive finite number. ``inf``, ``nan`` and
@@ -359,25 +401,6 @@ class HostRuntimePolicy:
     daemon_timeout_seconds: float
     persist_query_text: bool = False
 
-    def normalized(self) -> "HostRuntimePolicy":
-        """Keep the hook round-trip outside the daemon's LTM deadline.
-
-        The hook timeout covers connect, request framing, the daemon-side LTM
-        search, and the reply.  It therefore needs a small margin above the LTM
-        search deadline instead of expiring first and turning a valid late
-        result into an apparent daemon failure.
-        """
-        daemon_timeout = max(
-            self.daemon_timeout_seconds,
-            self.surfacing_timeout_seconds + _DAEMON_GRACE_SECONDS,
-        )
-        return HostRuntimePolicy(
-            use_daemon=self.use_daemon,
-            surfacing_timeout_seconds=self.surfacing_timeout_seconds,
-            daemon_timeout_seconds=daemon_timeout,
-            persist_query_text=self.persist_query_text,
-        )
-
     def mcp_env(self) -> dict[str, str]:
         """Environment values managed for a newly-created MCP registration.
 
@@ -387,9 +410,16 @@ class HostRuntimePolicy:
         ``null`` parent block and a case variant of the field in its JSON
         (#1544). The channel wins, so a flat variable edited alone changes
         nothing."""
+        surfacing = self.surfacing_timeout_seconds
         flat = {
             _SURFACING_USE_DAEMON_ENV: "true" if self.use_daemon else "false",
-            _SURFACING_TIMEOUT_ENV: format_seconds(self.surfacing_timeout_seconds),
+            # ``format_seconds`` rounds the largest doubles to a spelling that
+            # reads back as infinity, which STMConfig refuses (#1522). The
+            # server reads this with STMConfig, not the hook's reader, so keep
+            # such a value finite with its shortest exact spelling.
+            _SURFACING_TIMEOUT_ENV: (
+                format_seconds(surfacing) if writable_seconds(surfacing) else repr(surfacing)
+            ),
             _PERSIST_QUERY_TEXT_ENV: "true" if self.persist_query_text else "false",
         }
         return {**flat, SERVER_FLAGS_CHANNEL_ENV: encode_hook_flags_channel(flat)}
@@ -400,17 +430,23 @@ class HostRuntimePolicy:
         Raises :class:`UnwritableDeadlineError` for a deadline the hook would
         drop. The surfacing deadline is checked first: a writable one keeps
         ``surfacing + 1`` writable, so a daemon deadline that fails comes from
-        the daemon setting itself."""
-        normalized = self.normalized()
-        if not writable_seconds(normalized.surfacing_timeout_seconds):
+        the daemon setting itself.
+
+        The daemon word is the one the hook builds from these words
+        (:func:`_daemon_word`), so reading the command back changes nothing."""
+        if not writable_seconds(self.surfacing_timeout_seconds):
             raise UnwritableDeadlineError("surfacing.timeout_seconds")
-        if not writable_seconds(normalized.daemon_timeout_seconds):
+        surfacing_word = format_seconds(self.surfacing_timeout_seconds)
+        daemon_word = _daemon_word(
+            surfacing_word, self.surfacing_timeout_seconds, self.daemon_timeout_seconds
+        )
+        if _parse_positive_float(daemon_word) is None:
             raise UnwritableDeadlineError("hook.daemon_timeout_seconds")
         return _policy_words(
-            _DAEMON_FLAGS[normalized.use_daemon],
-            format_seconds(normalized.surfacing_timeout_seconds),
-            format_seconds(normalized.daemon_timeout_seconds),
-            _PERSIST_FLAGS[normalized.persist_query_text],
+            _DAEMON_FLAGS[self.use_daemon],
+            surfacing_word,
+            daemon_word,
+            _PERSIST_FLAGS[self.persist_query_text],
         )
 
 
@@ -529,8 +565,9 @@ def _hook_settings(policy_words: Sequence[str]) -> PartialHostRuntimePolicy:
     """``policy_words`` parsed into a policy.
 
     Read from :func:`_hook_overlay`, so a deadline that is not a positive
-    finite number is dropped and the daemon deadline is at least a second
-    above a usable surfacing one, as at run time. A value that the overlay
+    finite number is dropped and, beside a usable surfacing deadline, the
+    daemon deadline follows :func:`_daemon_word`'s grace rule and its finite
+    fallback, as at run time. A value that the overlay
     writes but that does not read back as finite is dropped too."""
     overlay = _hook_overlay(policy_words)
     return PartialHostRuntimePolicy(
@@ -595,7 +632,9 @@ def resolve_host_runtime_policy(
             existing.persist_query_text if existing.persist_query_text is not None else False
         ),
     )
-    return policy.normalized()
+    # Not raised above the surfacing deadline here: :meth:`hook_args` raises
+    # the word it writes from the spelled surfacing word, as the hook does.
+    return policy
 
 
 def runtime_env_overrides(
@@ -620,13 +659,11 @@ def runtime_env_overrides(
     surfacing = _parse_positive_float(surfacing_timeout_seconds)
     daemon = _parse_positive_float(daemon_timeout_seconds)
     if surfacing is not None:
-        overrides[_SURFACING_TIMEOUT_ENV] = format_seconds(surfacing)
-    if daemon is not None or surfacing is not None:
-        effective_daemon = daemon or 0.0
-        if surfacing is not None:
-            effective_daemon = max(effective_daemon, surfacing + _DAEMON_GRACE_SECONDS)
-        if effective_daemon > 0.0:
-            overrides[_DAEMON_TIMEOUT_ENV] = format_seconds(effective_daemon)
+        surfacing_word = format_seconds(surfacing)
+        overrides[_SURFACING_TIMEOUT_ENV] = surfacing_word
+        overrides[_DAEMON_TIMEOUT_ENV] = _daemon_word(surfacing_word, surfacing, daemon or 0.0)
+    elif daemon is not None:
+        overrides[_DAEMON_TIMEOUT_ENV] = format_seconds(daemon)
 
     parsed_persist = _parse_bool(persist_query_text)
     if parsed_persist is not None:
