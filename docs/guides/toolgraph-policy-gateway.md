@@ -213,8 +213,11 @@ ladder like any other — `strict` withholds it, `review` demotes it, `explore`
 ignores it. Under `strict` this means a genuinely new upstream tool cannot be
 advertised until STM restarts, **even when the graph would have granted it**.
 Restart STM/the MCP client to pick it up. Bundle mode has no equivalent state:
-its decisions are rebound against the live catalogue on every refresh, so a new
-tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
+with a valid bundle loaded, its decisions are rebound against the live
+catalogue by the next proxied call or advertisement build after the catalogue
+changes. A new tool the bundle has a decision for, with a matching contract,
+follows that decision; one it has no decision for becomes `toolgraph_unmapped`,
+and one whose contract differs from the decision's becomes `toolgraph_drifted`.
 
 ## Trust and troubleshooting
 
@@ -228,7 +231,13 @@ tool becomes `toolgraph_unmapped` or `toolgraph_drifted` instead.
 - A bundle whose agent or profile does not match the config is rejected, never
   adopted. Under `strict` that fails closed; under `review` or `explore` STM
   warns, reports degraded status, and keeps its last known good snapshot (none
-  at startup, so calls go through). After changing the config's agent or
-  profile, restart STM so the bundle is checked against it.
+  at startup, so calls go through). A running STM applies the same checks
+  again at the next proxied call or advertisement build after the config's
+  agent, profile or bundle path changes, even when the bundle file is
+  unchanged. Under `strict` a mismatch then denies proxied calls and withholds
+  the tools from the next advertisement build; under `review` STM reports
+  degraded status, keeps the last valid bundle (rebound to the current
+  `server_name_map` and catalogue) and records would-block calls; `explore`
+  ignores Toolgraph rejections.
 - STM bundle mode never launches Toolgraph. Toolgraph and Ladybug may be fully
   stopped after the bundle is published.

@@ -63,8 +63,22 @@ mms gateway explain server::tool
 `exposure.profile` and `toolgraph.query_profile`, enables `source: "bundle"`,
 and leaves bundle publication to `toolgraph policy compile`. `status --json`
 validates and identifies the exact artifact; `explain` shows one qualified
-tool decision without calling the upstream. Applying `strict` warns if the
-target bundle is missing because the next server start will fail closed.
+tool decision without calling the upstream.
+
+After `--apply`, `mode` reads the configuration the way the server starts and
+warns when `MEMTOMEM_STM_*` values override a field it wrote (the two profile
+fields or `toolgraph.enabled`, `source`, `bundle_path`). It then names no
+publish target. When the resulting configuration is `strict` bundle mode, it
+warns if it finds no usable file at the bundle path or if
+`toolgraph.query_profile` differs from `exposure.profile`, because a server
+would refuse to start; with the proxy disabled the warning says this applies
+once it is enabled. It does not validate the bundle's contents; `status` does.
+If the configuration cannot
+be read that way, `mode` says that overrides and the bundle were not checked.
+The write stands and the exit code is 0 in all of these cases. The answer is
+for the selected config file with the command's own environment and working
+directory, not an MCP client registration's `env` block.
+
 Bundle changes gate proxied calls immediately; restart STM/the MCP client to
 refresh which tools appear in the external MCP `tools/list`. See the
 [Toolgraph Policy Gateway guide](../guides/toolgraph-policy-gateway.md) for the
