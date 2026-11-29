@@ -3781,6 +3781,27 @@ class TestApplyProxyFileConfig:
         assert error is not None
         assert config.proxy.enabled is default_enabled  # fell back, no swap
 
+    def test_infinite_deadline_in_file_is_reported_and_not_swapped_in(self, tmp_path, monkeypatch):
+        """#1560: a file whose ``lock_timeout_seconds`` is ``Infinity`` fails
+        validation, so startup keeps the settings-built config (no file
+        upstream) and returns the error the lifespan pins for health."""
+        from memtomem_stm.server import _apply_proxy_file_config
+
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(
+            '{"enabled": true, "lock_timeout_seconds": Infinity, '
+            '"upstream_servers": {"gh": {"prefix": "gh", "command": "echo"}}}',
+            encoding="utf-8",
+        )
+        config = self._config(monkeypatch)
+        config.proxy.config_path = cfg_file
+
+        error = _apply_proxy_file_config(config, {})
+
+        assert error == "1 validation error(s): lock_timeout_seconds (finite_number)"
+        assert config.proxy.upstream_servers == {}
+        assert config.proxy.lock_timeout_seconds == 30.0
+
     def test_returns_none_for_good_and_missing_files(self, tmp_path, monkeypatch):
         import json
 
