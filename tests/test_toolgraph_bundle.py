@@ -44,6 +44,7 @@ from memtomem_stm.proxy.toolgraph_bundle import (
 )
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.cli import proxy as proxy_cli
+from memtomem_stm.utils.display import _disp
 from memtomem_stm.proxy import manager as manager_mod
 from helpers import count_loader_reads
 
@@ -1767,6 +1768,332 @@ def test_gateway_env_overrides_name_declared_fields_only(tmp_path, monkeypatch):
     assert document["env_overrides"] == []
 
 
+class TestGatewayModeUnderEnvironment:
+    """``gateway mode --apply`` reports on the config the server would start (#1592)."""
+
+    OVERRIDE = "Warning: the environment sets "
+    REFUSE = "strict mode will refuse to start"
+    NO_BUNDLE = "no usable policy bundle file at "
+    MISMATCH = "toolgraph.query_profile does not match exposure.profile"
+    UNCHECKED = "Warning: could not check what the server would start with ("
+    DISABLED = "(once the proxy is enabled; `enabled` is false now)"
+    PUBLISH = "publish a matching bundle to "
+    APPLIED = "Applied gateway mode 'strict'.\n"
+
+    @staticmethod
+    def _run(config: Path, profile: str = "strict", *extra: str, apply: bool = True):
+        argv = ["gateway", "mode", profile, "--config", str(config), *extra]
+        result = CliRunner().invoke(cli, [*argv, "--apply"] if apply else argv)
+        assert result.exit_code == 0, result.output
+        return result
+
+    @staticmethod
+    def _saved_profile(config: Path) -> str:
+        return json.loads(config.read_text())["exposure"]["profile"]
+
+    @staticmethod
+    def _store_review(config: Path) -> None:
+        """Start from another profile, so a strict apply is visible in the file."""
+        data = json.loads(config.read_text())
+        data["exposure"]["profile"] = "review"
+        data["toolgraph"]["query_profile"] = "review"
+        config.write_text(json.dumps(data))
+
+    def test_without_env_the_publish_line_stays_and_nothing_is_added(self, tmp_path):
+        config, bundle = _gateway_file(tmp_path)
+
+        output = self._run(config).output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert "Warning" not in output
+
+    def test_an_env_field_mode_does_not_write_is_not_reported(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__AGENT_ID", "someone-else")
+
+        output = self._run(config).output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert self.OVERRIDE not in output
+
+    def test_a_missing_env_bundle_is_refused_though_the_written_one_exists(
+        self, tmp_path, monkeypatch
+    ):
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-missing.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}toolgraph.bundle_path," in output
+        assert f"{self.NO_BUNDLE}{env_bundle}; {self.REFUSE}" in output
+        assert self.APPLIED in output
+        assert self.DISABLED not in output
+
+    def test_a_present_env_bundle_silences_the_written_one_being_missing(
+        self, tmp_path, monkeypatch
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(bundle))
+
+        output = self._run(config, "strict", "--bundle", str(tmp_path / "absent.json")).output
+
+        assert f"{self.OVERRIDE}toolgraph.bundle_path," in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+
+    def test_an_env_review_profile_is_named_and_predicts_no_refusal(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_an_env_strict_profile_is_a_mismatch_after_applying_review(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config, "review").output
+
+        assert f"{self.MISMATCH}; {self.REFUSE}" in output
+        assert self.NO_BUNDLE not in output
+
+    def test_a_missing_bundle_and_a_mismatch_are_both_reported(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config, "review").output
+
+        assert self.NO_BUNDLE in output
+        assert self.MISMATCH in output
+
+    def test_an_env_query_profile_is_a_mismatch(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__QUERY_PROFILE", "review")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}toolgraph.query_profile," in output
+        assert self.MISMATCH in output
+
+    @pytest.mark.parametrize(
+        ("name", "value", "field"),
+        [
+            ("TOOLGRAPH__ENABLED", "false", "toolgraph.enabled"),
+            ("TOOLGRAPH__SOURCE", "stdio", "toolgraph.source"),
+        ],
+    )
+    def test_bundle_policy_switched_off_by_env_predicts_no_refusal(
+        self, tmp_path, monkeypatch, name, value, field
+    ):
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-unused.json"
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+
+        output = self._run(config).output
+
+        assert field in output
+        assert self.OVERRIDE in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert "env-unused" not in output
+
+    @pytest.mark.parametrize("how", ["env", "file"])
+    def test_a_disabled_proxy_qualifies_the_refusal(self, tmp_path, monkeypatch, how):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        if how == "env":
+            monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+        else:
+            data = json.loads(config.read_text())
+            del data["enabled"]
+            config.write_text(json.dumps(data))
+
+        output = self._run(config).output
+
+        assert f"{self.REFUSE} with this config and environment {self.DISABLED}." in output
+
+    def test_an_env_value_equal_to_the_written_one_is_still_named(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "strict")
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.REFUSE not in output
+
+    def test_a_whole_block_env_value_names_its_fields(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(
+            "MEMTOMEM_STM_PROXY",
+            json.dumps({"exposure": {"profile": "review"}, "toolgraph": {"enabled": False}}),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.OVERRIDE}exposure.profile, toolgraph.enabled," in output
+
+    def test_apply_writes_its_own_values_not_the_environments(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        requested = str(tmp_path / "requested.json")
+        for key, value in {
+            "EXPOSURE__PROFILE": "explore",
+            "TOOLGRAPH__ENABLED": "false",
+            "TOOLGRAPH__SOURCE": "stdio",
+            "TOOLGRAPH__BUNDLE_PATH": str(tmp_path / "from-env.json"),
+            "TOOLGRAPH__QUERY_PROFILE": "review",
+        }.items():
+            monkeypatch.setenv(_GATEWAY_ENV + key, value)
+
+        output = self._run(config, "strict", "--bundle", requested).output
+
+        assert self.APPLIED in output
+        saved = json.loads(config.read_text())
+        assert saved["exposure"]["profile"] == "strict"
+        assert saved["toolgraph"] == {
+            "enabled": True,
+            "source": "bundle",
+            "bundle_path": requested,
+            "agent_id": "stm-proxy",
+            "query_profile": "strict",
+        }
+
+    def test_preview_is_unchanged_under_an_override(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        before = self._run(config, apply=False).output
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
+
+        assert self._run(config, apply=False).output == before
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            (_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592"),
+            ("MEMTOMEM_STM_PROXY", "[]"),
+        ],
+    )
+    def test_an_env_the_server_cannot_start_with_is_reported_not_checked(
+        self, tmp_path, monkeypatch, name, value
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        monkeypatch.setenv(name, value)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.UNCHECKED}runtime configuration invalid" in output
+        assert "environment overrides and the policy bundle were not checked." in output
+        assert "bogus-1592" not in output
+        assert self.REFUSE not in output
+        assert self.PUBLISH not in output
+        assert self._saved_profile(config) == "review"
+
+    def test_a_failing_file_merge_is_reported_not_checked(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        data = json.loads(config.read_text())
+        data["upstream_servers"] = {"a": {"command": "echo", "prefix": "dup1592"}}
+        config.write_text(json.dumps(data))
+        self._store_review(config)
+        monkeypatch.setenv(
+            _GATEWAY_ENV + "UPSTREAM_SERVERS__B",
+            json.dumps({"command": "echo", "prefix": "dup1592"}),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.UNCHECKED}invalid proxy config: " in output
+        assert "dup1592" not in output
+        assert self.REFUSE not in output
+        assert self.APPLIED in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_a_reader_that_raises_does_not_fail_the_applied_write(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("secret-1592")
+
+        monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", boom)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.UNCHECKED}RuntimeError)" in output
+        assert "secret-1592" not in output
+        assert self._saved_profile(config) == "review"
+
+    @pytest.mark.parametrize(
+        ("error", "kind", "detail"),
+        [
+            ("PermissionError", "unreadable", "config could not be read (PermissionError)"),
+            (None, None, "the config file was not found on reread"),
+        ],
+    )
+    def test_a_file_fallback_is_reported_not_checked(
+        self, tmp_path, monkeypatch, error, kind, detail
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        bundle.unlink()
+        self._store_review(config)
+        fallback = proxy_cli._RuntimeProxyRead(
+            ProxyConfig(), error, frozenset(), file_fallback=True, error_kind=kind
+        )
+        monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", lambda *_a, **_k: fallback)
+
+        output = self._run(config).output
+
+        assert f"{self.UNCHECKED}{detail})" in output
+        assert self.REFUSE not in output
+        assert self.APPLIED in output
+        assert self._saved_profile(config) == "strict"
+
+    def test_a_control_character_in_an_env_bundle_path_is_escaped(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        # BEL, not ESC: Click strips ANSI sequences from captured output, which
+        # would hide an unescaped path.
+        env_bundle = str(tmp_path / "bel\x07.json")
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", env_bundle)
+
+        output = self._run(config).output
+
+        assert _disp(env_bundle) != env_bundle
+        assert f"{self.NO_BUNDLE}{_disp(env_bundle)}; " in output
+        assert "\x07" not in output
+
+    @pytest.mark.parametrize("how", ["env", "flag"])
+    def test_a_bundle_path_that_cannot_expand_is_not_a_traceback(self, tmp_path, monkeypatch, how):
+        config, _ = _gateway_file(tmp_path)
+        raw = "~nosuchuser-1592/policy.json"
+        real_expanduser = Path.expanduser
+
+        def expanduser(self):
+            if str(self).startswith("~nosuchuser-1592"):
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+        extra: tuple[str, ...] = ()
+        if how == "env":
+            monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", raw)
+        else:
+            extra = ("--bundle", raw)
+
+        output = self._run(config, "strict", *extra).output
+
+        assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
+        if how == "env":
+            assert self.APPLIED in output
+        else:
+            assert f"{self.PUBLISH}{Path(raw)}." in output
+
+
 class TestBindFailureDiagnostics:
     """A catalog-wide bind failure names its likely cause exactly once.
 
@@ -2721,3 +3048,245 @@ def test_parser_wraps_decoder_recursion_error(monkeypatch):
 def test_parser_rejects_deep_malformed_json():
     with pytest.raises(PolicyBundleError):
         parse_policy_bundle(b"[" * 100_000, expected_agent="stm-proxy", expected_profile="strict")
+
+
+# --- Live config edits against an unchanged bundle (#1586) -----------------
+#
+# The refresh's fast path compared only the bundle file's stamp, so a live edit
+# of an input the validation or the bind reads — the agent, either profile, the
+# bundle path, the server-name map, the penalty scale — never reached them while
+# the file stayed the same. Each edit below goes through the real config loader
+# (file + mtime), as an operator's edit would.
+
+
+def _edit_config(
+    manager,
+    tmp_path: Path,
+    path: Path,
+    *,
+    profile: str = "strict",
+    query_profile: str | None = None,
+    **toolgraph: object,
+) -> None:
+    payload = _bundle_config(path, profile=profile)
+    if query_profile is not None:
+        payload["toolgraph"]["query_profile"] = query_profile
+    payload["toolgraph"].update(toolgraph)
+    _reload_config(manager, tmp_path, payload)
+
+
+def _spy_bundle_loads(monkeypatch) -> Mock:
+    spy = Mock(wraps=manager_mod.load_policy_bundle)
+    monkeypatch.setattr(manager_mod, "load_policy_bundle", spy)
+    return spy
+
+
+@pytest.mark.asyncio
+async def test_live_agent_change_withholds_an_unchanged_strict_bundle_at_the_next_call(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, agent_id="other-agent")
+    # The call is the first thing to run after the edit, so it is the call
+    # path's own refresh that sees the new agent, not an earlier list build.
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] == REASON_TOOLGRAPH_PROTOCOL_ERROR
+
+    _edit_config(manager, tmp_path, path)
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["degraded"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_agent_change_withholds_an_unchanged_strict_bundle_from_the_next_list(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert [item.original_name for item in manager.get_proxy_tools()] == ["read"]
+
+    _edit_config(manager, tmp_path, path, agent_id="other-agent")
+    assert manager.get_proxy_tools() == []
+
+
+@pytest.mark.asyncio
+async def test_live_query_profile_change_alone_withholds_under_strict(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, query_profile="review")
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_live_exposure_profile_change_alone_rejects_the_bundle(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["degraded"] is False
+
+    # exposure moves to review; query_profile stays strict, so they disagree.
+    _edit_config(manager, tmp_path, path, profile="review", query_profile="strict")
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+
+
+@pytest.mark.asyncio
+async def test_live_profile_pair_change_rechecks_the_bundles_declared_profile(tmp_path):
+    """Both settings move together, so the equality guard passes and only the
+    loader's check of the profile the bundle declares can catch the change."""
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, profile="strict")
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_PROTOCOL_ERROR):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_keeps_the_last_known_good_bundle_after_a_live_agent_change(tmp_path):
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review", decision="rejected"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["would_block_calls"] == 1
+
+    _edit_config(manager, tmp_path, path, profile="review", agent_id="other-agent")
+    # The tool is rejected by the kept snapshot, so a call that still counts
+    # as would-block proves the snapshot was kept, not dropped.
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    status = manager.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["using_last_known_good"] is True
+    assert status["would_block_calls"] == 2
+
+
+@pytest.mark.asyncio
+async def test_review_rebinds_the_kept_bundle_to_a_live_server_name_map(tmp_path):
+    manager, path, tool = _manager(tmp_path, profile=ExposureProfile.REVIEW)
+    _write_bundle(path, _bundle(tool, profile="review"))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    path.write_text("broken", encoding="utf-8")
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager.get_toolgraph_status()["using_last_known_good"] is True
+    assert manager.get_toolgraph_status()["would_block_calls"] == 0
+
+    _edit_config(manager, tmp_path, path, profile="review", server_name_map={"srv": "renamed"})
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+    assert manager._toolgraph_external_rejects == {("srv", tool.name): REASON_TOOLGRAPH_UNMAPPED}
+    assert manager.get_toolgraph_status()["would_block_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_strict_rejection_then_review_restores_the_bind_diagnostics(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    bound = manager.get_toolgraph_status()["bind_stats"]
+    assert bound["catalog_total"] == 1
+    path.write_text("broken", encoding="utf-8")
+    manager._refresh_toolgraph_bundle()
+    assert manager.get_toolgraph_status()["bind_stats"] == {}
+
+    _edit_config(manager, tmp_path, path, profile="review")
+    manager._refresh_toolgraph_bundle()
+    status = manager.get_toolgraph_status()
+    assert status["using_last_known_good"] is True
+    assert status["bind_stats"] == bound
+
+
+@pytest.mark.asyncio
+async def test_live_server_name_map_change_rebinds_an_unchanged_strict_bundle(tmp_path):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    manager._call_tool_guarded = AsyncMock(return_value=("ok", False))
+    assert await manager.call_tool("srv", "read", {}) == "ok"
+
+    _edit_config(manager, tmp_path, path, server_name_map={"srv": "renamed"})
+    with pytest.raises(ToolError, match=REASON_TOOLGRAPH_UNMAPPED):
+        await manager.call_tool("srv", "read", {})
+    manager._call_tool_guarded.assert_awaited_once()
+
+
+def test_live_risk_penalty_scale_change_rebinds_without_rereading(tmp_path, monkeypatch):
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert manager._toolgraph_risk_penalties == {("srv", tool.name): 0.8}
+    assert loads.call_count == 1
+
+    _edit_config(manager, tmp_path, path, risk_penalty_scale=0.5)
+    manager._refresh_toolgraph_bundle()
+    assert manager._toolgraph_risk_penalties == {("srv", tool.name): 0.4}
+    assert loads.call_count == 1
+
+
+def test_live_bundle_path_alias_reloads_and_a_failed_bind_retries(tmp_path, monkeypatch):
+    """A hardlink has the stamp of the file it aliases, so only the path can
+    tell the refresh that the config now names another file."""
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert loads.call_count == 1
+    alias = tmp_path / "alias-bundle.json"
+    os.link(path, alias)
+    payload = _bundle_config(alias)
+    _reload_config(manager, tmp_path, payload)
+
+    real_apply = manager._apply_toolgraph_policy_snapshot
+    manager._apply_toolgraph_policy_snapshot = Mock(side_effect=RuntimeError("bind bug"))
+    with pytest.raises(RuntimeError, match="bind bug"):
+        manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 2
+
+    # The failed bind published nothing, so the next refresh tries again.
+    manager._apply_toolgraph_policy_snapshot = real_apply
+    manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 3
+    manager._refresh_toolgraph_bundle()
+    assert loads.call_count == 3
+
+
+def test_an_equal_config_generation_keeps_the_fast_path(tmp_path, monkeypatch):
+    """Control: a reload that changes nothing the refresh reads re-reads nothing."""
+    manager, path, tool = _manager(tmp_path)
+    _write_bundle(path, _bundle(tool))
+    loads = _spy_bundle_loads(monkeypatch)
+    manager._refresh_toolgraph_bundle(force=True, startup=True)
+    assert loads.call_count == 1
+    seeded = manager._config_loader.current
+    binds = Mock(wraps=manager._apply_toolgraph_policy_snapshot)
+    manager._apply_toolgraph_policy_snapshot = binds
+
+    _edit_config(manager, tmp_path, path)
+    manager._refresh_toolgraph_bundle()
+    manager._refresh_toolgraph_bundle()
+    # A new generation was adopted (not the seeded object kept), with equal inputs.
+    assert manager._config_loader.current is not seeded
+    assert manager._config_loader.current.toolgraph.agent_id == "stm-proxy"
+    assert loads.call_count == 1
+    binds.assert_not_called()

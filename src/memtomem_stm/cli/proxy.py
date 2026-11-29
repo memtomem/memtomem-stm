@@ -2248,6 +2248,70 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
             click.echo(f"  environment overrides: {', '.join(env_fields)}")
 
 
+_GATEWAY_MODE_FIELDS = frozenset(
+    {
+        "exposure.profile",
+        "toolgraph.bundle_path",
+        "toolgraph.enabled",
+        "toolgraph.query_profile",
+        "toolgraph.source",
+    }
+)
+"""The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them."""
+
+
+def _gateway_written_config(
+    path: Path, config_path: str
+) -> tuple[ProxyConfig | None, list[str], str | None]:
+    """The config a server would start with after ``gateway mode`` wrote *path*.
+
+    Returns the config, the written fields the environment sets, and ``None``;
+    or no config and why it could not be read. Never fails the command: the
+    write has already landed, so anything raised here is reported, by type
+    only, instead of ending an applied change in a traceback or exit 1.
+    """
+    try:
+        runtime = _runtime_proxy_read(path, config_path)
+    except Exception as exc:
+        return None, [], type(exc).__name__
+    if runtime.startup_error:
+        return None, [], f"{_STARTUP_INVALID_WARNING}: {runtime.error}"
+    if runtime.file_fallback or runtime.config is None:
+        # A fallback config is env/defaults, not what was just written. Its
+        # ``error`` is ``None`` when the file vanished before the reread.
+        if runtime.error is None:
+            return None, [], "the config file was not found on reread"
+        if runtime.error_kind == "unreadable":
+            return None, [], f"config could not be read ({runtime.error})"
+        return None, [], f"invalid proxy config: {runtime.error}"
+    fields = _gateway_env_fields(runtime.env_fragment)
+    return runtime.config, [name for name in fields if name in _GATEWAY_MODE_FIELDS], None
+
+
+def _gateway_strict_refusals(config: ProxyConfig) -> list[str]:
+    """Why a server on *config* would refuse to start in strict bundle mode.
+
+    The bundle check is for a file at the path, not for a valid bundle;
+    ``gateway status`` validates it.
+    """
+    from memtomem_stm.proxy.config import ExposureProfile
+
+    toolgraph = config.toolgraph
+    if not toolgraph.enabled or toolgraph.source != "bundle":
+        return []
+    if config.exposure.profile is not ExposureProfile.STRICT:
+        return []
+    reasons = []
+    bundle = _gateway_bundle_path(toolgraph.bundle_path)
+    # ``os.path.isfile`` answers False rather than raising. "usable", not
+    # "no file": the path may name a file this process cannot reach.
+    if bundle.path is None or not os.path.isfile(bundle.path):
+        reasons.append(f"no usable policy bundle file at {_disp(bundle.shown)}")
+    if toolgraph.query_profile != config.exposure.profile.value:
+        reasons.append("toolgraph.query_profile does not match exposure.profile")
+    return reasons
+
+
 @gateway_group.command(name="mode")
 @click.argument("profile", type=click.Choice(["strict", "review", "explore"]))
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
@@ -2265,7 +2329,10 @@ def gateway_mode(
     """Preview or apply the bundle enforcement profile.
 
     The default is a safe preview. Use ``--apply`` to enable the bundle source
-    and atomically align both Toolgraph query and STM exposure profiles.
+    and atomically align both Toolgraph query and STM exposure profiles. After
+    the write, the config is read the way the server starts, with this
+    command's ``MEMTOMEM_STM_*`` values, and the output says when they override
+    what was written.
     """
     config_path = resolve_cli_config_path(config_path).path
     if do_apply and dry_run:
@@ -2299,17 +2366,36 @@ def gateway_mode(
         }
     )
     _save(path, data)
+    config, overridden, unchecked = _gateway_written_config(path, config_path)
     # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
     # surrogateescaped byte, and the config write above has already landed.
-    click.echo(
-        f"{_ok('Applied')} gateway mode {profile!r}; publish a matching bundle to "
-        f"{_disp(str(target_bundle.expanduser()))}."
-    )
-    expanded_bundle = target_bundle.expanduser()
-    if profile == "strict" and not expanded_bundle.is_file():
+    # The written path is named as the publish target only when the server is
+    # known to take every written field from the file.
+    publish = ""
+    if unchecked is None and not overridden:
+        shown = _gateway_bundle_path(target_bundle).shown
+        publish = f"; publish a matching bundle to {_disp(shown)}"
+    click.echo(f"{_ok('Applied')} gateway mode {profile!r}{publish}.")
+    if config is None:
         click.echo(
-            f"{_warn('Warning:')} no policy bundle exists at {_disp(str(expanded_bundle))}; "
-            "strict mode will refuse to start until one is published.",
+            f"{_warn('Warning:')} could not check what the server would start with "
+            f"({_disp(str(unchecked))}); environment overrides and the policy bundle "
+            "were not checked.",
+            err=True,
+        )
+        return
+    if overridden:
+        click.echo(
+            f"{_warn('Warning:')} the environment sets {', '.join(overridden)}, which "
+            "this command wrote; the server uses the environment values, not the "
+            "file's. Run `mms gateway status` with the same --config to see the result.",
+            err=True,
+        )
+    disabled = "" if config.enabled else " (once the proxy is enabled; `enabled` is false now)"
+    for reason in _gateway_strict_refusals(config):
+        click.echo(
+            f"{_warn('Warning:')} {reason}; strict mode will refuse to start with this "
+            f"config and environment{disabled}.",
             err=True,
         )
 

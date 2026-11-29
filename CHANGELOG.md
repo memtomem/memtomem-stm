@@ -131,6 +131,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms gateway mode --apply` now says when the environment overrides what it
+  wrote (issue #1592). It reads the configuration the way the server starts,
+  with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
+  there instead of at the path it just wrote.
+  **Behavior change**: when one of the written fields is set by the
+  environment, a warning names it and the `Applied` line no longer names a
+  publish target. The strict warnings depend on the effective profile, not the
+  argument; a bundle path that does not lead to a file reads `no usable policy
+  bundle file at …; strict mode will refuse to start with this config and
+  environment`, a profile mismatch is warned too, and both say so when the
+  proxy is disabled. If the configuration cannot be read as the server reads it,
+  `mode` warns that overrides and the bundle were not checked, instead of
+  checking the written path. A bundle path with an unknown `~user` no longer
+  ends in a traceback after the write.
 - Three JSON reads no longer let a `RecursionError` escape on input nested too
   deeply to decode (#1559, issue #1349): the `mms hook` payload, the tool-graph
   `eligible_tools` reply, and a tool-graph consult-cache row. Python's decoder
@@ -147,6 +161,15 @@ changes inline only. See the deprecation policy in
   traceback for it; this covers decoding only. An out-of-range escape such
   as `\U99999999` is no longer decoded: like any other `\X`, it keeps the `U`
   and the digits and loses the backslash.
+- A running STM now checks an unchanged Toolgraph policy bundle again when the
+  config's `toolgraph.agent_id`, `toolgraph.query_profile`,
+  `exposure.profile` or `toolgraph.bundle_path` changes, at the next proxied
+  call or advertisement build, instead of keeping the snapshot it had checked
+  against the old values until the bundle file changed or STM restarted. Under
+  `strict`, a bundle compiled for another agent or profile now denies proxied
+  calls after such an edit, as it fails startup. A live `server_name_map` or
+  `risk_penalty_scale` edit now rebinds the loaded bundle too; while the bundle
+  is unchanged and valid, that rebind does not re-read it (#1586).
 - An LTM adapter owner task cancelled while idle now closes its MCP client
   contexts in its own task, as the upstream owners do. A SIGTERM or SIGINT
   cancels every task the server started, this owner included, and with a warm
