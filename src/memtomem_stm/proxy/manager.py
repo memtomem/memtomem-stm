@@ -583,15 +583,31 @@ class _UpstreamConnectionOwner:
         failure = self.cleanup_error
         if failure is None:
             return
+        if isinstance(failure, Exception) or _carries_process_exit(failure):
+            raise failure
+        # Any other ``BaseException`` — the owner's own cancellation, raised out
+        # of its unwind when a signalled shutdown cancels the owner tasks
+        # (#1568), or a group mixing that cancellation with a real error
+        # (#1572) — is not the caller's: re-raised here it would pass every
+        # ``except Exception`` in the caller's teardown and cut it short.
+        # Report it as the failed close it is, as the cancelled-``ready``
+        # branch of ``_establish_connection`` does with a cleanup error.
         if is_only_cancellation(failure):
-            # The owner's own cancellation, raised out of its unwind (a
-            # signalled shutdown cancels the owner tasks), is not the caller's:
-            # re-raised here it would pass every ``except Exception`` in the
-            # caller's teardown and cut it short (#1568). Report it as the
-            # failed close it is, as the setup path in ``_establish_connection``
-            # does.
             raise ConnectionError("upstream connection unwind was cancelled") from failure
-        raise failure
+        raise ConnectionError("upstream connection unwind failed") from failure
+
+
+def _carries_process_exit(exc: BaseException) -> bool:
+    """True when *exc* is, or groups, a ``KeyboardInterrupt`` or ``SystemExit``.
+
+    Those ask the process to stop, so a teardown must not absorb them as a
+    failed close, even inside a group.
+    """
+    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return exc.subgroup((KeyboardInterrupt, SystemExit)) is not None
+    return False
 
 
 @dataclass
