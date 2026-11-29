@@ -415,9 +415,9 @@ class DaemonServer:
         ``adapter.stop()`` succeeds cleanly in the common case. The sweep is
         retained as belt-and-braces — but it must run whether ``stop()``
         raised OR returned: ``stop()`` now *returns normally* while abandoning
-        a live child in two cases (owner task lost mid-lifetime, so its
-        contexts are abandoned unclosed; or ``stop()``'s own bounded-join
-        timeout against a stuck ``aclose``). Keying the sweep off an exception
+        a live child in two cases (an owner cancelled from outside whose own
+        in-task close failed or was cut short, #1571; or ``stop()``'s own
+        bounded-join timeout against a stuck ``aclose``). Keying the sweep off an exception
         (as the pre-#663 cross-task error did) would silently skip it there.
         So always compare the direct children before and after: one present in
         both snapshots is the leaked LTM child — this process spawns no other

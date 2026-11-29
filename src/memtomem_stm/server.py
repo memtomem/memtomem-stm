@@ -740,9 +740,9 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
     finally:
         # Each component below owns stdio children that its ``stop()`` kills
         # *if the context is actually exited*. A stop() that returns while
-        # abandoning one — owner task lost mid-lifetime, bounded join that gave
-        # up (see ``McpClientSearchAdapter.stop``, which names the daemon's
-        # sweep as its backstop) — leaves a live child of a process about to
+        # abandoning one — a bounded join that gave up, an owner whose in-task
+        # close failed or was cut short (see ``McpClientSearchAdapter.stop``,
+        # which names the sweep as its backstop) — leaves a live child of a process about to
         # exit, which then outlives us as an orphan (#906). The sweep is that
         # backstop, so it runs in a ``finally`` of its own: a ``CancelledError``
         # from any step below propagates past their ``except Exception`` guards,
