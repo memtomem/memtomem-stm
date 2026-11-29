@@ -197,11 +197,13 @@ changes inline only. See the deprecation policy in
   spelled with up to 15 significant digits and no exponent below `1e+15`, so
   `1e+06` reads `1000000`. The hook's own handling of its flags is unchanged.
 - The hook's daemon deadline keeps its one-second grace above the surfacing
-  deadline in the words its settings build reads (issue #1594). The grace was
-  added before both deadlines were spelled with 15 significant digits, and each
-  spelling rounds on its own, so from about `1e14` s the two could build less
-  than a second apart: a surfacing flag of `99999999999999.5` left 0.5 s, and
-  `327321033192103.5` built both deadlines as `327321033192104`. The daemon
+  deadline in the words its settings build reads (#1600, issue #1594). The grace
+  was added before both deadlines were spelled with 15 significant digits, and
+  each spelling rounds on its own, so the two could build slightly less than a
+  second apart at any size (`3.004857197904855` left `0.99999999999999` s), and
+  from about `1e14` s substantially less: a surfacing flag of
+  `99999999999999.5` left 0.5 s, and `327321033192103.5` built both deadlines
+  as `327321033192104`. The daemon
   deadline is now raised from the spelled surfacing deadline, to the next
   15-digit word up when the nearest one reads back short, and reads back above
   it, except beside `1.79769313486231e+308`, the largest word that reads back as

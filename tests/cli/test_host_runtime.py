@@ -548,6 +548,9 @@ def test_writable_seconds(value: float, expected: bool) -> None:
         (1.7976931348623157e308, 3.5, "surfacing.timeout_seconds"),
         (3.0, 1.7976931348623157e308, "hook.daemon_timeout_seconds"),
         (3.0, float("inf"), "hook.daemon_timeout_seconds"),
+        # ``nan`` compares false both ways, so it must not be lost to the grace
+        # floor on its way to the daemon word.
+        (3.0, float("nan"), "hook.daemon_timeout_seconds"),
     ],
 )
 def test_hook_args_refuses_a_deadline_the_hook_would_drop(
