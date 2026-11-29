@@ -165,6 +165,9 @@ def test_two_overlapping_values_past_the_limit_are_refused_before_any_merge():
     assert overlay.too_deep == frozenset({BARE.lower(), tool.lower()})
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 14), reason="the decoder's limit is the C stack from 3.14"
+)
 def test_a_value_is_too_deep_even_where_the_decoder_has_stack_to_spare():
     # On 3.14 the decoder's limit is the C stack, so with enough of it DEEP
     # decodes, and failed later instead (#1590, Linux CI). The outcome must
@@ -180,16 +183,19 @@ def test_a_value_is_too_deep_even_where_the_decoder_has_stack_to_spare():
         outcome["too_deep"] = collect_proxy_env_overrides({LEAF: DEEP}).too_deep
 
     try:
-        previous = threading.stack_size(512 * 1024 * 1024)
+        previous = threading.stack_size(256 * 1024 * 1024)
     except (ValueError, RuntimeError, OverflowError) as exc:
         pytest.skip(f"cannot size a thread stack here: {exc}")
     try:
         thread = threading.Thread(target=probe)
         thread.start()
+    except RuntimeError as exc:
+        pytest.skip(f"cannot start a thread with that stack here: {exc}")
     finally:
         threading.stack_size(previous)
     thread.join()
 
+    assert "too_deep" in outcome, "the probe raised; see the thread exception above"
     if not outcome["decoded"]:
         pytest.skip("the decoder still runs out of stack here")
     assert outcome["too_deep"] == frozenset({LEAF.lower()})

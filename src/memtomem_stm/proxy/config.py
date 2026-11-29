@@ -130,7 +130,10 @@ class EnvValueTooDeepError(ValueError):
 
 
 class _DecodeTooDeep(Exception):
-    """A decoder ``RecursionError`` on its way out of a settings source.
+    """A value too deep to accept, on its way out of a settings source.
+
+    Raised for a decoder ``RecursionError`` and for a value that decodes to
+    more than ``MAX_ENV_JSON_DEPTH`` levels.
 
     Not a ``ValueError`` on purpose: pydantic-settings catches ``ValueError``
     from the decoder where a value may stay a raw string (an upstream server

@@ -118,8 +118,8 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- A `MEMTOMEM_STM_*` value whose JSON nests more than 100 levels of arrays
-  and objects, or too deeply for the decoder, is now reported like any other
+- A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
+  arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
   `RecursionError` traceback and, under `--json`, an empty stdout (issue
   #1590). The limit is fixed because the decoder's own limit moves with the
@@ -130,8 +130,8 @@ changes inline only. See the deprecation policy in
   Recursion while settings merges two values that each pass is still not
   guarded (issue #1595); the pair that issue reports, two values each deeper
   than the limit, is now refused value by value before any merge.
-  **Behavior change**: a value nested more than 100 levels deep that used to
-  decode is now refused. Commands that crashed on such a value now run as they
+  **Behavior change**: a value that decodes to more than 100 levels and used to
+  be accepted is now refused, even under a key the config ignores. Commands that crashed on such a value now run as they
   do under any other undecodable one, so a command that writes the config
   file, such as `remove`, now writes it. When the too-deep value is a
   `MEMTOMEM_STM_PROXY*` one and the rest of the environment builds, `mms hook`
