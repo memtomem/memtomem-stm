@@ -70,6 +70,7 @@ Commands:
   stats      Show proxy compression and surfacing stats from the...
   status     Show proxy gateway config summary (path, enabled flag,...
   surfacing  Toggle proactive memory surfacing for an upstream server.
+  try        Compare original and compressed responses on a local issue thread.
   tune       Preview and apply per-tool compression tuning recommendations.
   version    Show the installed memtomem-stm version.
 ```
@@ -807,8 +808,20 @@ Options:
                              rows only. Progressive delivery likewise
                              counts purged reads since its rollup was
                              installed; surfacing stays retained.
+  --week                     Report recorded activity for seven UTC dates including today.
   --json                     Output as JSON for scripting.
 ```
+
+`mms stats --week` counts the current UTC date and the preceding six.
+Each MCP tool row includes retained calls, trimmed calls from a valid daily rollup, recorded cache hits, the
+initial text character difference for successful responses with known
+accounting, upstream calls avoided by cache hits, and observed follow-ups
+(`read_more` and `select_chunks`). A structured delivery or an older row with
+unknown accounting contributes to call volume only. Text differences cover classifiable initial text, excluding follow-up text, cache hits, and trimmed buckets that mix errors or unknown measurements. Hook observations have their own section.
+Retention and disabled collection can shorten coverage. Selective reads need
+a selection key issued by a build recording its originating tool. A missing
+store or unknown measurement displays as `n/a`. The weekly view supports
+`--source`, `--tool`, `--config` and `--json`. Use `--all-time` separately.
 
 Shows proxy compression and surfacing statistics from the persistent databases (`proxy_metrics.db` and `stm_feedback.db`). `--source mcp` limits the compression rows to proxied upstream tools, `--source hook` to native built-in tools recorded by `mms hook`; omit it to include both. 
 

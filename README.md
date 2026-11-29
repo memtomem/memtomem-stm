@@ -29,6 +29,29 @@ It sits between your AI agent and its upstream MCP servers, compressing tool res
   <img src="https://raw.githubusercontent.com/memtomem/memtomem-stm/main/docs/assets/architecture.svg" width="480" alt="Your agent, such as Claude Code, Cursor, or Claude Desktop, talks MCP to memtomem-stm, which passes tool responses through CLEAN, COMPRESS, then SURFACE. STM forwards tool calls over MCP (stdio, SSE, or HTTP) to upstream servers such as filesystem, github, or any other MCP server. When a memtomem LTM server is configured, SURFACE reads relevant memories from it, also over MCP.">
 </p>
 
+## Try a long MCP response
+
+After installing STM, run the local issue-thread comparison:
+
+```bash
+mms try
+```
+
+```text
+Direct MCP: 10,036 text characters
+STM: 1,494 text characters including follow-up responses
+Follow-up calls: 1
+Ship the SQLite cache with a one-hour TTL. The replay returned identical results on all 120 read-only requests.
+```
+
+These are measured text lengths for the bundled example. STM retrieves the
+decision from the thread and checks its evidence. The trial uses a temporary
+directory and runs offline with your client closed. To try a server you already
+use, run `mms add --import` and select one server. The importer prints the
+client prompt, verification step and undo command. For a stdio definition
+stored only in Codex TOML, follow the
+[Codex registry and project routing guide](https://github.com/memtomem/memtomem-stm/blob/main/docs/guides/project-scoped-mcps.md).
+
 ## Installation
 
 Python **3.12 and 3.13** are supported. Python **3.14 is experimental** and
@@ -94,7 +117,7 @@ mms doctor    # exit 0 (WARNs allowed) means the proxy setup is usable
 ```
 
 Restart the selected client and ask it to call `demo__demo_search`, for example
-with `{"query": "cache"}`. A client may display the same MCP wire tool as
+with `{"topic": "cache"}`. A client may display the same MCP wire tool as
 `mcp__memtomem-stm__demo__demo_search`; `demo__demo_search` is the alias STM
 advertises, while the leading `mcp__<client-server>__` portion is added only by
 some client UIs.
@@ -213,7 +236,7 @@ clients that turn it on pay for one tool schema, not eight. A second opt-in
 tool, `stm_memory_propose`, appears only with
 `MEMTOMEM_STM_FORMATION__ENABLED=true` and submits review-first candidates.
 
-**Command map.** Setup: `mms init`, `mms add`, `mms remove`, `mms register`,
+**Command map.** Setup: `mms try`, `mms init`, `mms add`, `mms remove`, `mms register`,
 `mms import`, `mms eject`, `mms prune`. Inspection: `mms status`, `mms list`,
 `mms health`, `mms doctor`, `mms config`, `mms stats`, `mms version`.
 Tuning and runtime: `mms tune`, `mms surfacing`, `mms daemon`, `mms hook`.

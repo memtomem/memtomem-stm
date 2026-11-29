@@ -117,3 +117,15 @@ best effort, so a call count is a count of rows, not of how often a tool ran.
 - The rules above that name upstreams, core, fixtures, tokenizers, or
   `delivery_format` are for MCP-routed examples. For the hook-observed
   scenario, record the host and STM versions and the hook registration.
+
+## First-use pilot
+
+Give ten developers who already use an MCP server the same STM start link.
+Start the timer when they open it. Record whether each participant completes
+the trial, then makes a verified proxied call on their own server within ten
+minutes without coaching. Confirm with the per-tool count before and after the
+lookup. Count only calls to the participant’s own MCP server. Ask participants to
+confirm a second real lookup on a different day within seven days. Record the
+first step where anyone stopped and their reason. Pilot targets are seven
+first calls and four return users out of the original ten. These are targets
+for a future pilot. Participants can share counts without sharing tool output.

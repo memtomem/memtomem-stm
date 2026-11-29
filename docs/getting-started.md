@@ -35,6 +35,24 @@ mms doctor
 Existing client registrations are preserved unless `--replace-registration` is
 explicit.
 
+## Try compression before registering a client
+
+Run `mms try` to read the same bundled issue directly and through STM. It
+counts the characters in every returned text block, including the follow-up
+that retrieves the final decision, and checks the supporting sentence.
+The temporary proxy and its local stores are discarded at exit.
+
+To use your own server, run `mms add --import` from the project you use in
+Claude Code or Codex. Choose one server, check its proposed tool prefix and
+save the import. Keep the direct registration while trying the proxy. Register
+with your chosen client, restart it and paste the prompt printed by the
+importer. Run `mms stats --week --source mcp` before and after the lookup and
+check that the count increases for your server and tool. To undo an import
+whose direct registration you kept, run the displayed `mms remove` command.
+If the server is defined only in Codex TOML, follow the
+[Codex stdio import and project routing steps](guides/project-scoped-mcps.md),
+then register with `mms register --client codex` and verify the count as above.
+
 ## 2. Add an upstream
 
 The shortest path uses a bundled read-only server, needs no Node.js or network,
@@ -46,7 +64,7 @@ mms doctor
 ```
 
 After restarting the selected client, ask it to call
-`demo__demo_search({"query": "cache"})`. The demo path exposes
+`demo__demo_search({"topic": "cache"})`. The demo path exposes
 `demo__demo_search`; it does not expose filesystem tools.
 
 On Windows 11, run the same commands in PowerShell (`py -m pip install
