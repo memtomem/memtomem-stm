@@ -1310,6 +1310,121 @@ def test_a_surfacing_deadline_too_large_to_double_still_gets_a_report(
     ), row
 
 
+# A required hook deadline with more significant digits than ``:g`` keeps: the
+# advice used to print a value below it, so applying it brought the warning back
+# (#1577). Each case applies the advice through the reader it names and runs
+# doctor again.
+_NEED = "outer hook deadline truncates the inner surfacing budget (need >= "
+
+
+def _passed(detail: str) -> dict[str, Any]:
+    return {
+        "id": "hook_daemon_timeout",
+        "label": "hook daemon timeout",
+        "status": "PASS",
+        "detail": detail,
+        "next_action": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("surfacing", "need", "advised"),
+    [
+        ("1234561", "1234561.5", "1234561.5"),
+        (_EXTREME, _EXTREME, _EXTREME),
+    ],
+    ids=["seven-digits", "largest-double"],
+)
+def test_the_exported_hook_deadline_advice_clears_the_warning(
+    home, proxy_file, monkeypatch, tmp_path, surfacing, need, advised
+):
+    monkeypatch.setenv(SURFACING_TIMEOUT, surfacing)
+    monkeypatch.setenv(DAEMON_TIMEOUT, "1")
+    _install(monkeypatch, AnswerEveryDaemon(_telemetry()))
+
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    row = checks["hook_daemon_timeout"]
+    assert (row["status"], row["detail"], row["next_action"]) == (
+        "WARN",
+        f"configured 1s; {_NEED}{need}s)",
+        f"export {DAEMON_TIMEOUT}={advised}",
+    ), row
+
+    monkeypatch.setenv(DAEMON_TIMEOUT, advised)
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    assert checks["hook_daemon_timeout"] == _passed(f"configured {advised}s >= required {need}s")
+
+
+def test_the_hook_flag_deadline_advice_clears_the_warning(home, proxy_file, monkeypatch, tmp_path):
+    # The hook raises the daemon word to the surfacing word plus its one-second
+    # grace (1000000000000007), then spells both with ``format_seconds`` (15
+    # significant digits) before its build reads them, so both deadlines build
+    # as 1000000000000010 and the requirement is half a second above that.
+    _settings(home, _cmd(_written("1000000000000006", "4")))
+    _install(monkeypatch, AnswerEveryDaemon(_telemetry()))
+
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    row = checks["hook_daemon_timeout"]
+    assert (row["status"], row["detail"], row["next_action"]) == (
+        "WARN",
+        f"configured 1000000000000010.0s; {_NEED}1000000000000010.5s)",
+        f"set --daemon-timeout-seconds to 1.00000000000002e+15 in the STM hook command at "
+        f"{FIRST} (Claude Code user settings); its timeout options override an exported "
+        f"{DAEMON_TIMEOUT}",
+    ), row
+
+    _settings(home, _cmd(_written("1000000000000006", "1.00000000000002e+15")))
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    assert checks["hook_daemon_timeout"] == _passed(
+        "configured 1000000000000020.0s >= required 1000000000000010.5s"
+    )
+
+
+def test_a_hook_deadline_no_flag_word_can_carry_is_not_advised_as_one(
+    home, proxy_file, monkeypatch, tmp_path
+):
+    # The hook drops the ``inf`` surfacing word and builds the largest double
+    # from the environment, so the command's daemon word sets the deadline.
+    # The hook spells every word at or above that requirement back as
+    # ``1.79769313486232e+308``, which reads as infinity, and the build refuses it.
+    monkeypatch.setenv(SURFACING_TIMEOUT, _EXTREME)
+    _settings(home, _cmd(_written("inf", "4")))
+    _install(monkeypatch, AnswerEveryDaemon(_telemetry()))
+
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    row = checks["hook_daemon_timeout"]
+    assert (row["status"], row["detail"], row["next_action"]) == (
+        "WARN",
+        f"configured 4s; {_NEED}{_EXTREME}s)",
+        "lower surfacing.timeout_seconds, then run doctor again for a --daemon-timeout-seconds "
+        "value: --daemon-timeout-seconds in the STM hook command "
+        f"at {FIRST} (Claude Code user settings) cannot carry {_EXTREME}s, and its timeout "
+        f"options override an exported {DAEMON_TIMEOUT}",
+    ), row
+
+    # Lowered, the requirement is one the command's daemon word can carry.
+    monkeypatch.setenv(SURFACING_TIMEOUT, "3")
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    row = checks["hook_daemon_timeout"]
+    assert (row["status"], row["next_action"]) == (
+        "WARN",
+        f"set --daemon-timeout-seconds to 10 in the STM hook command at {FIRST} "
+        "(Claude Code user settings); its timeout options override an exported "
+        f"{DAEMON_TIMEOUT}",
+    ), row
+
+    _settings(home, _cmd(_written("inf", "10")))
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file))
+
+    assert checks["hook_daemon_timeout"] == _passed("configured 10s >= required 10s")
+
+
 def test_an_advice_failure_keeps_the_probe_result(home, proxy_file, monkeypatch, tmp_path):
     from memtomem_stm.cli import proxy as proxy_mod
 
