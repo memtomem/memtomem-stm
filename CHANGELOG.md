@@ -13,6 +13,31 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- The Toolgraph policy gateway guide adds a section on giving each agent role
+  its own tool set: one bundle, config file and STM registration per role. It
+  says that the registration, not the caller, carries the role, and which STM
+  stores the roles still share. `docs/use-cases.md` links it (#1584).
+- `MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL=true` adds
+  `_meta: {"anthropic/alwaysLoad": true}` to `stm_surfacing_feedback` only.
+  Claude Code reads the key as "load this tool upfront" instead of deferring it
+  behind tool search; with tool search active, a server entry with
+  `"alwaysLoad": false` still defers it. Off by default; read once when the
+  server starts. In the owner's #1033 pilot of the same metadata, the initial
+  request's input total (cached input and host overhead included) was 657
+  tokens higher in every pair. Whether it raises rating uptake in practice is
+  not measured (#1033).
+- `mms host scan --from <host>` suggests scanning every host when the
+  single-host scan returns no entries from that host's configs (#1581).
+  **Behavior change**: in that case the text output has one more line under
+  `No MCP entries discovered in <host>.`:
+  ``Run `mms host scan` without --from to check every host.`` A scan of all
+  hosts, a scan that returns entries and `--json` output are unchanged.
+- `docs/use-cases.md` adds a scenario for reading how much text native tools
+  return, per host and tool, with `mms stats --source hook`. It says what a
+  row holds and why the totals are an inventory rather than a savings figure
+  or a comparison between hosts, and links the references for the rest. The
+  page's opening and its evidence rules now cover a hook-observed scenario
+  (#1576).
 - `mms prune --help` shows preview and prune examples, and says that the
   upstream stays in STM's config. The sentence "STM's own config is not
   touched." is gone: a prune may update the upstream's recorded origin.
@@ -53,6 +78,47 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- `surfacing.timeout_seconds` must be finite, as `hook.daemon_timeout_seconds`
+  already is (#1564, issue #1522). `inf` was accepted but was not "no
+  deadline": on the shared-daemon route, the LTM operations that use the
+  full surfacing timeout turned it into a request deadline the daemon wire
+  cannot carry, so the daemon client sent nothing; and a hook command drops
+  it when reading its flags. `mms register` and `mms init` now write the
+  largest finite values (such as `1.7976931348623157e308`) into a
+  registration with a spelling that reads back finite; they used to write
+  `1.79769313486232e+308`, which reads back as infinity.
+  **Behavior change**: when the surfacing timeout in effect — after the
+  flags a hook command or an MCP registration pins — is `inf`, `infinity`
+  or a spelling that reads back as infinity, `STMConfig` construction now
+  fails, and the command handles it as it handles any other invalid
+  `MEMTOMEM_STM_*` value. Measured with
+  `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS=inf`: `mms hook --host claude`
+  passes the tool output through (`{}`, exit 0) and logs the variable's
+  name; `mms daemon run` and the MCP server log it and exit 1 (all three
+  started with this value before). `mms hook install` exits 1 with
+  "invalid MEMTOMEM_STM_* configuration prevented resolving the hook
+  runtime policy", also with `--surfacing-timeout`; with
+  `--inherit-runtime-env` it still installs, and the installed hook fails
+  its build when it runs only if the value is still in the environment the
+  hook runs in. A hook command that pins a `--surfacing-timeout-seconds`
+  such as `3` builds over an ambient `inf`. Other commands that build
+  `STMConfig` from the environment
+  (`mms daemon start`/`status`/`restart`/`stop`, `mms init`/`register`,
+  `mms doctor`, `mms status`/`list`/`health`, `mms stats`) keep their
+  existing handling of an invalid value; that was not re-measured here.
+- The proxy's deadline fields must be finite, as `surfacing.timeout_seconds`
+  now is (#1601, issue #1560): per upstream `connect_timeout_seconds`,
+  `call_timeout_seconds` and `overall_deadline_seconds`, and
+  `lock_timeout_seconds`, `llm_timeout_seconds`, `toolgraph.timeout_seconds`
+  and `relevance_scorer.embedding_timeout`.
+  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is now
+  refused for each of them; it was accepted before (for `call_timeout_seconds`
+  only when `overall_deadline_seconds` was `inf` too). `nan` and `-inf` were
+  already refused and now report `finite_number`. Measured with
+  `MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS=inf`, the MCP server exits 1
+  (it started before); with `"lock_timeout_seconds": Infinity` in the file,
+  `mms config validate` and `mms tune` exit 1 (exit 0 before). An invalid
+  value is handled as any other invalid proxy config is.
 - `mms project show NAME` now points to `mms project list` when `NAME` is
   unknown (#1556, issue #1553).
   **Behavior change**: the unknown-name error on stderr gains
@@ -81,6 +147,128 @@ changes inline only. See the deprecation policy in
   traceback for it; this covers decoding only. An out-of-range escape such
   as `\U99999999` is no longer decoded: like any other `\X`, it keeps the `U`
   and the digits and loses the backslash.
+- `mms hook` sizes its outer backstop from the surfacing timeout the settings
+  build, not from the text of `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`
+  (issue #1573). The two could differ: with `MEMTOMEM_STM_SURFACING=null`
+  beside `inf` the build used `3.0` while the backstop was infinite, and a
+  timeout of 60 given in the `MEMTOMEM_STM_SURFACING` JSON, or under a
+  lower-case variable name on POSIX, left the backstop at 12 seconds.
+  **Behavior change**: the backstop follows those spellings, and a flat value
+  that the build ignores no longer lengthens it. It now covers the surfacing
+  call only, so its clock starts after the config load and compression. At
+  expiry it requests cancellation; it is not a ceiling on the hook process.
+- The response cache no longer serves a reply stored by a release whose
+  cleaner wrote it differently (#1580, issue #1540). The cache key covers the
+  cleaning and compression settings, not what the code does with them, and a
+  hit is served before cleaning runs, so a row from the previous release kept
+  returning its old text for as long as it stayed in the cache, and a row
+  with no TTL has no time-based expiry. The cache key schema moves to v9,
+  which empties the response cache on its first successful open after the
+  upgrade; this retires replies 0.7.11 and earlier stored with markup removed
+  across text blocks (#1538, issue #1531) or with a spurious truncation
+  notice (#1536, issue #1530). `CONTRIBUTING.md`
+  now says when a change must bump the schema again.
+  **Behavior change**: the response cache starts empty once after upgrading;
+  metrics and feedback stores are untouched. Stop every proxy of the previous
+  release before starting the new one: one still running can write old-style
+  rows after the purge, which the new release does not read but which count
+  against `max_entries` until they are removed, and which a process of the
+  previous release can still serve while they are valid.
+- `mms gateway status` and `mms gateway explain` now read the configuration the
+  way the server starts, with `MEMTOMEM_STM_*` environment values applied over
+  the file (#1587, issue #1583). They used to validate the file as written, so an
+  inherited `MEMTOMEM_STM_PROXY__TOOLGRAPH__ENABLED=false`, `__AGENT_ID`,
+  `__BUNDLE_PATH` or `MEMTOMEM_STM_PROXY__EXPOSURE__PROFILE` was not in their
+  answer. The environment is the command's own; a variable set only in an MCP
+  client registration's `env` applies when the command is run with it.
+  **Behavior change**: under such an environment both commands describe the
+  overridden config. Their `--json` success documents gain `env_overrides` (the
+  gateway fields the environment set) and `proxy_enabled`; `explain` also gains
+  `toolgraph_enabled` and `profile`, and its human output says when either
+  switch is off. `status` labels a valid bundle `validated:` rather than
+  `active:` when the proxy is disabled. A `config_invalid` message for a failed
+  validation now reads `invalid proxy config: N validation error(s): …`; a file
+  that becomes unreadable between the command's two reads is
+  `config_unreadable`; and a runtime configuration the server cannot start
+  from is now `config_invalid`
+  (with `--config` given: without it, a `MEMTOMEM_STM_PROXY` value nested too
+  deeply to parse still stops both commands with a traceback, when the config
+  path is resolved, before this read). The bundle path is resolved as the
+  server resolves it: one that cannot be expanded (unknown `~user`), holds a
+  NUL or cannot be `stat`ed is reported as an invalid bundle (`status`) or
+  `bundle_unreadable` (`explain`) instead of a traceback or a bundle the server
+  would reject. `explain`'s `unknown_tool` message says "not in the bundle"
+  rather than "not in the active bundle".
+- An upstream connection's own cancellation no longer cuts a signalled
+  shutdown short under anyio 4.16 (#1569, issue #1568). A SIGTERM or SIGINT cancels the
+  upstream connection owner tasks, and anyio 4.16 raises that cancellation out
+  of the owner's unwind. The owner stored it as its cleanup error and re-raised
+  it into the server's teardown, which skipped the rest of the close sequence
+  after the proxy manager stop (the leaked-child sweep still ran) and exited
+  with status 1. A cleanup error that is only
+  cancellation is now reported as a failed close (`ConnectionError`, logged at
+  debug), as connection setup already does. With the locked anyio 4.15.1 the
+  signal-shutdown tests showed no such cleanup error, so their outcome is the
+  same there.
+- `mms doctor`'s `hook daemon timeout` advice no longer names a deadline below
+  the one it requires (#1593, issue #1577). The row printed the required deadline with 6
+  significant digits, so a requirement such as `1234561.5` s was advised as
+  `1.23456e+06`, and applying it brought the warning back. The detail and the
+  exported variable now print the deadline exactly. A
+  `--daemon-timeout-seconds` flag is advised with a value the hook keeps after it
+  re-spells the flag to 15 significant digits: the nearest such value, or the next
+  one up when the nearest is below the requirement. Above
+  `1.79769313486231e+308`, where every such value reads back as infinity, the
+  command is told to lower `surfacing.timeout_seconds` and run doctor again for a
+  flag value.
+  **Behavior change**: the row's detail and export advice change only for a
+  deadline that 6 significant digits do not print exactly. Flag advice is now
+  spelled with up to 15 significant digits and no exponent below `1e+15`, so
+  `1e+06` reads `1000000`. The hook's own handling of its flags is unchanged.
+- `mms doctor` no longer aborts with `OverflowError` when the surfacing deadline
+  is above about `9e307` seconds (#1575, issue #1561). Rounding the hook deadline it
+  requires up to 0.5 s doubled the value, which overflowed; a value that large
+  is already whole and is now kept as it is.
+  **Behavior change**: a run that reached the hook deadline check with such a
+  deadline exited 1 before emitting any report; it now emits its normal
+  report, including the `hook daemon timeout` row, and the exit code follows
+  the checks as for any other report.
+- The standalone daemon commands that `mms doctor` and `mms health` advise with
+  `--config` now give the file to every letter-case spelling of
+  `MEMTOMEM_STM_PROXY__CONFIG_PATH` in the environment (issue #1566). Settings
+  reads the variable case-insensitively, so an exported
+  `memtomem_stm_proxy__config_path` naming another file could outrank the
+  advised assignment in `sh` and `bash`, and the command then addressed the
+  other file's daemon.
+  **Behavior change**: on POSIX the command now starts with `env` and assigns
+  the file to each differently-cased spelling the environment holds, followed
+  by the canonical name (`env MEMTOMEM_STM_PROXY__CONFIG_PATH=<file> mms daemon start`
+  when there is none).
+  For a path that cannot be displayed safely, the note that no copy/paste hint
+  is available is replaced by an instruction, in words and without the path,
+  to run the command through `env` with each spelling set to the file given to
+  `--config`. Windows output is unchanged.
+- `mms doctor` and `mms health` run with `--config` now name that file in the
+  daemon commands for the standalone daemon (#1558, issue #1504). The advised bare
+  `mms daemon start` built from the environment alone, which can be a different
+  daemon from the one looked up.
+  **Behavior change**: on that route the `next:` lines and the daemon error text
+  (`health --json` included) put a
+  `MEMTOMEM_STM_PROXY__CONFIG_PATH=<file>` assignment, with the resolved path,
+  before the command; a path that cannot be displayed safely is omitted. On
+  Windows they say to set that variable to the file given to `--config` and
+  print no path. The `--measure-ltm` warning that no daemon route exists now
+  asks for a doctor rerun with that `--config` instead of naming
+  `mms daemon start`. Output without `--config`, and for the hook's daemon, is
+  unchanged. On POSIX the command now goes through `env` and covers every
+  letter-case spelling of the variable (issue #1566, the entry above).
+- The docs no longer say that `mms import --from codex` writes the registry
+  without `--apply`, or that a trusted project's `.codex/config.toml` is read
+  only with `--allow-project-configs`: the preview reads it, and the flag is
+  needed to apply a new entry from it. `SECURITY.md` and the CLI reference now
+  name that file in the project-config gate (#1557).
+  **Behavior change**: none external.
+
 - `mms stats --all-time` no longer labels hook status counts all-time after
   a trim that one of the two rollups missed had put them out of step with
   the totals beside them (#1547). The status rollup
@@ -248,9 +436,9 @@ changes inline only. See the deprecation policy in
   before. **Behavior change**: such a reply now keeps that text
   (`Intro Release notes` / `Rollback instructions end`), and a block ending
   in a lone `\r` now ends its own line instead of merging with the newline
-  that joins it to the next block; any other reply is unchanged. A cache hit
-  can still serve a reply stored earlier while that entry stays valid
-  (#1540).
+  that joins it to the next block; any other reply is unchanged. Replies the
+  response cache stored under the old cleaner are purged on its first
+  successful open after the upgrade (cache key schema v9, issue #1540).
 - `mms hook install` and `mms hook uninstall` no longer manage a Claude Code
   handler whose `shell` field is present and anything but `"bash"` (issue
   #1497). Install writes a POSIX line; with `"shell": "powershell"`
@@ -272,8 +460,9 @@ changes inline only. See the deprecation policy in
   text, and a truncation warning in the log; the guard now fires only when
   a block with text loses some or all of it. **Behavior change**: such a
   reply is now delivered without that notice and no longer logs the
-  warning; a reply that really is cut is unchanged. A cache hit can still
-  serve a notice stored earlier while that entry stays valid.
+  warning; a reply that really is cut is unchanged. Replies the response
+  cache stored with that notice are purged on its first successful open
+  after the upgrade (cache key schema v9, issue #1540).
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`

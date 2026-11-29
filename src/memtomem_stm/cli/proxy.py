@@ -9,6 +9,7 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -25,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard
@@ -55,7 +57,11 @@ from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
 from memtomem_stm.cli._write_lock import ConfigWriteError, with_config_write_lock
-from memtomem_stm.cli.host_runtime import hook_launcher, resolve_host_runtime_policy
+from memtomem_stm.cli.host_runtime import (
+    format_seconds,
+    hook_launcher,
+    resolve_host_runtime_policy,
+)
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
     ClaudeConfigUnknown,
@@ -601,6 +607,11 @@ class _RuntimeProxyRead:
     startup_error: bool = False
     file_fallback: bool = False
     completed_file_server_names: frozenset[str] = frozenset()
+    error_kind: Literal["unreadable", "invalid"] | None = None
+    # The overlay fragment this read loaded with, so a caller naming what the
+    # environment set reads the same overlay the config came from. Kept out of
+    # the repr: a fragment can carry a credential.
+    env_fragment: dict[str, Any] = dataclass_field(default_factory=dict, repr=False)
 
 
 def _runtime_proxy_read(
@@ -672,8 +683,10 @@ def _runtime_proxy_read(
             env_names,
             file_fallback=True,
             completed_file_server_names=frozenset(completed),
+            error_kind=loaded.error_kind,
+            env_fragment=overlay.fragment,
         )
-    return _RuntimeProxyRead(loaded.config, None, env_names)
+    return _RuntimeProxyRead(loaded.config, None, env_names, env_fragment=overlay.fragment)
 
 
 _CONFIG_INVALID_WARNING = (
@@ -1925,40 +1938,147 @@ def gateway_group() -> None:
     """Inspect and configure Toolgraph-backed gateway policy."""
 
 
+def _gateway_env_fields(fragment: dict[str, Any]) -> list[str]:
+    """The gateway fields the ``MEMTOMEM_STM_PROXY*`` environment set, sorted.
+
+    Read from the overlay fragment the config was loaded with: settings' own
+    resolution of the environment, so these are field names, never variable
+    names reconstructed from them (#843). Only declared fields count — a key
+    the model ignores set nothing — and a mapping-valued field is named, not
+    its keys.
+    """
+    from memtomem_stm.proxy.config import ExposureConfig, ToolgraphConfig
+
+    fields = ["enabled"] if "enabled" in fragment else []
+    for section, model in (("exposure", ExposureConfig), ("toolgraph", ToolgraphConfig)):
+        values = fragment.get(section)
+        if isinstance(values, dict):
+            fields.extend(f"{section}.{key}" for key in values if key in model.model_fields)
+    return sorted(fields)
+
+
+def _gateway_runtime_config(
+    path: Path, config_path: str, *, action: str, as_json: bool
+) -> tuple[ProxyConfig, list[str]]:
+    """The proxy config the server would start with, and the gateway fields env set.
+
+    The file's read and shape guards run first, so an unreadable or unparsable
+    file keeps its failure document. The config itself is read the way startup
+    reads it (``_runtime_proxy_read``): settings over the whole environment,
+    then the file with the proxy overlay on top (#1583). A read the server
+    could not start from, or one where it would fall back to env/defaults
+    because the file or the merge fails, is a failure here, not a description.
+    """
+    data = _load(path, json_action=action if as_json else None)
+    servers = data.get("upstream_servers")
+    resolved = str(path.expanduser().resolve())
+    try:
+        runtime = _runtime_proxy_read(
+            path, config_path, servers if isinstance(servers, dict) else None
+        )
+    except RecursionError as exc:
+        # A MEMTOMEM_STM_* JSON value nested too deeply for the decoder; the
+        # server's own ``STMConfig()`` raises the same. Before this read applied
+        # the environment, an explicit --config never decoded it, so it must
+        # not turn into an empty --json stdout here.
+        _gateway_fail(
+            action,
+            "config_invalid",
+            f"{_STARTUP_INVALID_WARNING}: a MEMTOMEM_STM_* value is nested too deeply to parse",
+            as_json=as_json,
+            cause=exc,
+            path=resolved,
+        )
+    except OSError as exc:
+        # The file became unreachable after ``_load`` read it: the shared
+        # loader probes it outside its own error handler. Named by type only,
+        # like every other config-read failure here.
+        _gateway_fail(
+            action,
+            "config_unreadable",
+            f"config could not be read ({type(exc).__name__})",
+            as_json=as_json,
+            cause=exc,
+            path=resolved,
+        )
+    if runtime.startup_error or runtime.config is None:
+        _gateway_fail(
+            action,
+            "config_invalid",
+            f"{_STARTUP_INVALID_WARNING}: {runtime.error}",
+            as_json=as_json,
+            path=resolved,
+        )
+    if runtime.error is not None:
+        if runtime.error_kind == "unreadable":
+            code, message = "config_unreadable", f"config could not be read ({runtime.error})"
+        else:
+            code, message = "config_invalid", f"invalid proxy config: {runtime.error}"
+        _gateway_fail(action, code, message, as_json=as_json, path=resolved)
+    return runtime.config, _gateway_env_fields(runtime.env_fragment)
+
+
+class _GatewayBundlePath(NamedTuple):
+    shown: str
+    """The path to display: expanded when expansion worked, else as configured."""
+    path: Path | None
+    """The expanded path to load, or ``None`` when ``error`` says why not."""
+    error: str | None
+
+
+def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
+    """Resolve the bundle path inside the runtime's own reject barrier.
+
+    ``ProxyManager._refresh_toolgraph_bundle`` runs ``expanduser()`` and
+    ``stat()`` under one ``except Exception`` and rejects the bundle on any
+    failure, because their failures are not all ``OSError`` (an unknown
+    ``~user`` raises ``RuntimeError``, a NUL ``ValueError``). The same barrier
+    here, so these commands reject what startup rejects. A ``stat()``
+    ``OSError`` keeps the bundle loader's wording, so a missing bundle reads
+    as it always has; anything else is named by type only.
+    """
+    expanded: Path | None = None
+    try:
+        expanded = raw.expanduser()
+        expanded.stat()
+    except Exception as exc:
+        if isinstance(exc, OSError) and expanded is not None:
+            error = f"cannot read policy bundle {expanded}: {exc}"
+        else:
+            error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
+        return _GatewayBundlePath(str(expanded if expanded is not None else raw), None, error)
+    return _GatewayBundlePath(str(expanded), expanded, None)
+
+
 @gateway_group.command(name="status")
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
-    """Show the configured policy source and validate the active bundle."""
-    config_path = resolve_cli_config_path(config_path).path
-    from pydantic import ValidationError
+    """Show the policy source the server would start with and validate its bundle.
 
-    from memtomem_stm.proxy.config import ProxyConfig, validation_error_summary
+    The config is read the way the server starts: ``MEMTOMEM_STM_*`` values in
+    this command's environment apply over the file, and the output names the
+    gateway fields they set.
+    """
+    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.proxy.toolgraph_bundle import PolicyBundleError, load_policy_bundle
 
     path = Path(config_path)
-    try:
-        config = ProxyConfig.model_validate(
-            _load(path, json_action="gateway-status" if as_json else None)
-        )
-    except ValidationError as exc:
-        _gateway_fail(
-            "gateway-status",
-            "config_invalid",
-            f"invalid proxy config: {validation_error_summary(exc)}",
-            as_json=as_json,
-            cause=exc,
-            path=str(path.expanduser().resolve()),
-        )
+    config, env_fields = _gateway_runtime_config(
+        path, config_path, action="gateway-status", as_json=as_json
+    )
     tg = config.toolgraph
     result: dict[str, Any] = {
         "enabled": tg.enabled,
         "source": tg.source,
         "agent": tg.agent_id,
         "profile": config.exposure.profile.value,
+        "proxy_enabled": config.enabled,
+        "env_overrides": env_fields,
     }
     if tg.enabled and tg.source == "bundle":
-        result["bundle_path"] = str(tg.bundle_path.expanduser())
+        bundle = _gateway_bundle_path(tg.bundle_path)
+        result["bundle_path"] = bundle.shown
         if tg.query_profile != config.exposure.profile.value:
             result.update(
                 {
@@ -1966,10 +2086,12 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
                     "error": "toolgraph.query_profile must match exposure.profile in bundle mode",
                 }
             )
+        elif bundle.path is None:
+            result.update({"valid": False, "error": bundle.error})
         else:
             try:
                 snapshot = load_policy_bundle(
-                    tg.bundle_path,
+                    bundle.path,
                     expected_agent=tg.agent_id,
                     expected_profile=config.exposure.profile.value,
                 )
@@ -1990,13 +2112,22 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
     if as_json:
         click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
         return
-    click.echo(f"Gateway policy: {'enabled' if tg.enabled else 'disabled'} ({_disp(tg.source)})")
+    proxy_note = "" if config.enabled else "; proxy disabled"
+    click.echo(
+        f"Gateway policy: {'enabled' if tg.enabled else 'disabled'} "
+        f"({_disp(tg.source)}){proxy_note}"
+    )
     click.echo(f"  agent/profile: {_disp(tg.agent_id)} / {config.exposure.profile.value}")
+    if env_fields:
+        click.echo(f"  environment overrides: {', '.join(env_fields)}")
     if tg.source == "bundle" and tg.enabled:
         click.echo(f"  bundle: {_disp(str(result['bundle_path']))}")
         if result.get("valid"):
+            # With the proxy off, startup never loads the bundle: it is only
+            # checked here, not in force.
+            label = "active" if config.enabled else "validated"
             click.echo(
-                f"  active: graph generation {result['graph_generation']}, "
+                f"  {label}: graph generation {result['graph_generation']}, "
                 f"{result['eligible']} eligible / {result['rejected']} rejected"
             )
             click.echo(f"  digest: {_disp(str(result['bundle_digest']))}")
@@ -2010,27 +2141,19 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = False) -> None:
-    """Explain one qualified ``server::tool`` decision from the bundle."""
-    config_path = resolve_cli_config_path(config_path).path
-    from pydantic import ValidationError
+    """Explain one qualified ``server::tool`` decision from the bundle.
 
-    from memtomem_stm.proxy.config import ProxyConfig, validation_error_summary
+    The config is read the way the server starts, as ``gateway status`` reads
+    it. The decision is the bundle's; the output says when a switch keeps the
+    server from applying it.
+    """
+    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.proxy.toolgraph_bundle import PolicyBundleError, load_policy_bundle
 
     path = Path(config_path)
-    try:
-        config = ProxyConfig.model_validate(
-            _load(path, json_action="gateway-explain" if as_json else None)
-        )
-    except ValidationError as exc:
-        _gateway_fail(
-            "gateway-explain",
-            "config_invalid",
-            f"invalid proxy config: {validation_error_summary(exc)}",
-            as_json=as_json,
-            cause=exc,
-            path=str(path.expanduser().resolve()),
-        )
+    config, env_fields = _gateway_runtime_config(
+        path, config_path, action="gateway-explain", as_json=as_json
+    )
     # Each failure keeps its own code: the first two are config problems a
     # script fixes with `mms gateway mode`, the third is the bundle file itself.
     if config.toolgraph.source != "bundle":
@@ -2047,10 +2170,18 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
             "toolgraph.query_profile must match exposure.profile in bundle mode",
             as_json=as_json,
         )
-    bundle_path = config.toolgraph.bundle_path.expanduser()
+    bundle = _gateway_bundle_path(config.toolgraph.bundle_path)
+    if bundle.path is None:
+        _gateway_fail(
+            "gateway-explain",
+            "bundle_unreadable",
+            str(bundle.error),
+            as_json=as_json,
+            bundle_path=bundle.shown,
+        )
     try:
         snapshot = load_policy_bundle(
-            config.toolgraph.bundle_path,
+            bundle.path,
             expected_agent=config.toolgraph.agent_id,
             expected_profile=config.exposure.profile.value,
         )
@@ -2065,14 +2196,16 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
             str(exc),
             as_json=as_json,
             cause=exc,
-            bundle_path=str(bundle_path),
+            bundle_path=bundle.shown,
         )
     decision = snapshot.decisions.get(tool_key)
     if decision is None:
+        # "the bundle", not "the active bundle": with a switch off, startup
+        # never loads it.
         _gateway_fail(
             "gateway-explain",
             "unknown_tool",
-            f"{tool_key!r} is not in the active bundle; strict mode treats it as unmapped",
+            f"{tool_key!r} is not in the bundle; strict mode treats it as unmapped",
             as_json=as_json,
             tool_key=tool_key,
         )
@@ -2084,6 +2217,10 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
         "tool_contract_digest": decision.contract_digest,
         "bundle_digest": snapshot.bundle_digest,
         "graph_generation": snapshot.generation,
+        "profile": config.exposure.profile.value,
+        "proxy_enabled": config.enabled,
+        "toolgraph_enabled": config.toolgraph.enabled,
+        "env_overrides": env_fields,
     }
     if as_json:
         click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
@@ -2094,6 +2231,13 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
         risk_score = decision.risk_score if decision.risk_score is not None else "n/a"
         click.echo(f"  risk score: {risk_score}")
         click.echo(f"  graph generation: {snapshot.generation}")
+        switches = (("enabled", config.enabled), ("toolgraph.enabled", config.toolgraph.enabled))
+        off = [name for name, on in switches if not on]
+        if off:
+            verb = "is" if len(off) == 1 else "are"
+            click.echo(f"  not applied: {' and '.join(off)} {verb} false")
+        if env_fields:
+            click.echo(f"  environment overrides: {', '.join(env_fields)}")
 
 
 @gateway_group.command(name="mode")
@@ -10147,28 +10291,111 @@ def _known_ltm_state(value: object) -> str:
 
 
 # Fixed text, not the exception's message: that one quotes ``data_dir`` and
-# the OS error, and this report carries no config-derived values (#1079).
-# ``mms daemon status`` is where the file is named.
-def _discovery_key_error(*, hook_command: bool = False) -> str:
+# the OS error, which stay out of this report (#1079). ``mms daemon status`` is
+# where the key file is named. On POSIX the command may carry the operator's
+# own ``--config`` path (#1504).
+def _discovery_key_error(*, hook_command: bool = False, config_file: Path | None = None) -> str:
+    run = _run_daemon_command("status", hook_command=hook_command, config_file=config_file)
     return (
         "the daemon discovery key (stm-discovery.key under data_dir) cannot be used "
-        f"(LocalKeyError); run `{_daemon_command('status', hook_command=hook_command)}`"
+        f"(LocalKeyError); {run}"
     )
 
 
 _HOOK_COMMAND_OPTION = "--hook-command claude"
+# Windows advice names the variable, never the path (#1504).
+_WIN_SET_CONFIG_PATH = f"set {_CONFIG_PATH_ENV} to the file given to --config"
 
 
-def _daemon_command(sub: str, *, hook_command: bool) -> str:
-    """``mms daemon <sub>``, with ``--hook-command claude`` for the hook's daemon.
+def _daemon_command(sub: str, *, hook_command: bool, config_file: Path | None = None) -> str:
+    """``mms daemon <sub>``, naming the build of the daemon doctor looked under.
 
     *hook_command* is set when doctor built the hook's configuration from the
     one STM hook command it read (route the hook's, view ``found``): that
     option builds as the command does (#1515), and the bare command, from the
     shell's environment alone, can address another daemon.
+
+    *config_file* is set on the standalone route when ``--config`` was given
+    (#1504): ``mms daemon`` has no such option, so the file goes in the
+    variable it builds from. Windows gets prose without the path: cmd.exe and
+    PowerShell share neither a one-line assignment nor quoting rules, and the
+    operator has just typed it. The two are never both set.
+
+    On POSIX the file goes through ``env`` under every spelling of the variable
+    doctor's environment holds (#1566): settings folds case, and which of two
+    case-equivalent names wins follows the shell's environment order, so each
+    one gets the file. ``env`` rather than a shell assignment, which a readonly
+    variable defeats while still running the command. A path that cannot be
+    displayed safely is withheld; the line then says what to run in words.
     """
     command = f"mms daemon {sub}"
-    return f"{command} {_HOOK_COMMAND_OPTION}" if hook_command else command
+    if hook_command:
+        return f"{command} {_HOOK_COMMAND_OPTION}"
+    if config_file is None:
+        return command
+    if sys.platform == "win32":
+        return f"{_WIN_SET_CONFIG_PATH}, then run {command}"
+    names = _config_path_spellings()
+    value = _shell_join([str(config_file)])
+    if value == _HINT_UNRENDERABLE:
+        return f"# {_config_path_by_hand(names, command)}"
+    return "env " + " ".join(f"{name}={value}" for name in names) + f" {command}"
+
+
+def _config_path_spellings(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Every name settings reads as ``MEMTOMEM_STM_PROXY__CONFIG_PATH``, canonical last.
+
+    Settings matches environment names by ``str.lower()``. A name that folds onto
+    this ASCII one is itself ASCII letters and ``_``, so it is safe to display;
+    ``isascii`` keeps that true whatever the folding table does.
+    """
+    env = os.environ if environ is None else environ
+    folded = _CONFIG_PATH_ENV.lower()
+    shadows = sorted(
+        name
+        for name in env
+        if name != _CONFIG_PATH_ENV and name.isascii() and name.lower() == folded
+    )
+    return [*shadows, _CONFIG_PATH_ENV]
+
+
+def _config_path_by_hand(names: list[str], command: str) -> str:
+    """What to run when the ``--config`` path cannot be shown (#1566).
+
+    Words only — no backtick, ``<``, parenthesis or other shell syntax: with
+    ``INTERACTIVE_COMMENTS`` off (zsh's interactive default) a pasted ``#`` line
+    is parsed as a command, and a placeholder such as ``<file>`` truncates files.
+    """
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"run {command} with env, setting {listed} to the file given to --config"
+
+
+def _run_daemon_command(sub: str, *, hook_command: bool, config_file: Path | None = None) -> str:
+    """:func:`_daemon_command` inside a sentence: ``run `…```.
+
+    The Windows variable stays outside the backticks, and the line for a path
+    that cannot be shown loses the leading ``#`` that marks it as prose on its own.
+    """
+    command = _daemon_command(sub, hook_command=hook_command, config_file=config_file)
+    if config_file is not None:
+        if sys.platform == "win32":
+            return f"{_WIN_SET_CONFIG_PATH}, then run `mms daemon {sub}`"
+        if command.startswith("# "):
+            return command.removeprefix("# ")
+    return f"run `{command}`"
+
+
+def _measure_rerun(config_file: Path) -> str:
+    """Ask for a second measurement instead of naming a daemon command (#1504).
+
+    With no daemon route yet, doctor offers two settings that lead to different
+    daemons; the rerun's own rows name the command for the one chosen.
+    """
+    same_config = "then rerun mms doctor --measure-ltm with the same --config"
+    if sys.platform == "win32":
+        return same_config
+    command = _shell_join(["mms", "doctor", "--measure-ltm", "--config", str(config_file)])
+    return same_config if command == _HINT_UNRENDERABLE else f"then rerun `{command}`"
 
 
 def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
@@ -10188,7 +10415,12 @@ _DISCOVERY_KEY_ERROR = _discovery_key_error()
 
 
 def _ltm_daemon_status(
-    config: Any, timeout: float, *, measure_ltm: bool = False, hook_command: bool = False
+    config: Any,
+    timeout: float,
+    *,
+    measure_ltm: bool = False,
+    hook_command: bool = False,
+    config_file: Path | None = None,
 ) -> dict[str, Any]:
     """Shared-daemon readiness and telemetry; active only with ``measure_ltm``.
 
@@ -10203,11 +10435,15 @@ def _ltm_daemon_status(
 
     try:
         return _ltm_daemon_probe(
-            config, timeout, measure_ltm=measure_ltm, hook_command=hook_command
+            config,
+            timeout,
+            measure_ltm=measure_ltm,
+            hook_command=hook_command,
+            config_file=config_file,
         )
     except LocalKeyError:
         status = _ltm_daemon_status_base(config)
-        status["error"] = _discovery_key_error(hook_command=hook_command)
+        status["error"] = _discovery_key_error(hook_command=hook_command, config_file=config_file)
         status["discovery_key_unusable"] = True
         return status
 
@@ -10234,7 +10470,12 @@ def _ltm_daemon_status_base(config: Any) -> dict[str, Any]:
 
 
 def _ltm_daemon_probe(
-    config: Any, timeout: float, *, measure_ltm: bool, hook_command: bool = False
+    config: Any,
+    timeout: float,
+    *,
+    measure_ltm: bool,
+    hook_command: bool = False,
+    config_file: Path | None = None,
 ) -> dict[str, Any]:
     from memtomem_stm.daemon import client as daemon_client
 
@@ -10245,10 +10486,8 @@ def _ltm_daemon_probe(
         return status
     hs = asyncio.run(daemon_client.ping(config, timeout=max(0.1, float(timeout))))
     if hs is None:
-        status["error"] = (
-            "shared daemon is not reachable; run "
-            f"`{_daemon_command('status', hook_command=hook_command)}`"
-        )
+        run = _run_daemon_command("status", hook_command=hook_command, config_file=config_file)
+        status["error"] = f"shared daemon is not reachable; {run}"
         return status
     # A missing field keeps the old "cold" default; a present value outside
     # the known set is "unknown", whatever it is.
@@ -10295,16 +10534,22 @@ def _ltm_status(
     measure_ltm: bool = False,
     hook_route: bool = False,
     hook_command: bool = False,
+    config_file: Path | None = None,
 ) -> dict[str, Any]:
     # Standalone proxy surfacing and native hooks have independent routing
     # knobs. *hook_route* is the caller's decision that the row describes the
     # hook's daemon (see ``_surfacing_bootstrap_status``), and *config* is then
     # the hook's own build; otherwise this is the standalone route.
     # *hook_command*: that build came from one STM hook command
-    # (:func:`_daemon_command`).
+    # (:func:`_daemon_command`). *config_file*: the explicit ``--config`` of
+    # the standalone build.
     if hook_route or config.surfacing.use_daemon:
         return _ltm_daemon_status(
-            config, timeout, measure_ltm=measure_ltm, hook_command=hook_route and hook_command
+            config,
+            timeout,
+            measure_ltm=measure_ltm,
+            hook_command=hook_route and hook_command,
+            config_file=None if hook_route else config_file,
         )
     return _ltm_mcp_status(config.surfacing, timeout)
 
@@ -10543,6 +10788,9 @@ _HOOK_DAEMON_TIMEOUT_ENV = "MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS"
 # inputs. Doctor pops it before anything renders the result, so it never
 # reaches ``doctor --json``; ``mms health`` never sets it.
 _HOOK_ADVICE_KEY = "_hook_advice"
+# The explicit ``--config`` of doctor's standalone build, for its daemon advice
+# (#1504). Popped before anything renders the status.
+_STANDALONE_CONFIG_KEY = "_standalone_config"
 # Likewise for the hook view and the build of the hook's configuration doctor
 # routed with, which the ``env_overrides`` row reports (#1506).
 _HOOK_BUILD_KEY = "_hook_build"
@@ -10610,14 +10858,55 @@ def _hook_advice(view: _HookCommandView, built: Any, *, hook_route: bool) -> _Ho
     )
 
 
+def _exact_seconds(value: float) -> str:
+    """``value`` as ``:g`` prints it when that reads back as ``value``, else
+    its exact ``repr``: ``:g`` keeps 6 significant digits, which can print a
+    deadline as one below or above another it is compared with (#1577)."""
+    short = f"{value:g}"
+    return short if float(short) == value else repr(value)
+
+
+def _flag_seconds(value: float) -> str | None:
+    """A deadline flag word that the hook keeps at ``value`` or above, or
+    ``None`` when there is none.
+
+    The hook re-spells a deadline flag with :func:`format_seconds` (15
+    significant digits) before its build reads it, and refresh writes it back
+    the same way, so only a word in those digits survives both. The nearest
+    one is used unless it reads back below ``value``, which brings the warning
+    back once applied (#1577); then the next one up. Near the largest double
+    both can read back as infinity, which the build refuses."""
+    nearest = format_seconds(value)
+    if _keeps(nearest, value):
+        return nearest
+    # A context of its own: the caller's could trap or round differently.
+    up = Context(prec=15, rounding=ROUND_CEILING).plus(Decimal.from_float(value))
+    word = format_seconds(float(up))
+    return word if _keeps(word, value) else None
+
+
+def _keeps(word: str, value: float) -> bool:
+    """Whether the hook, reading *word* and spelling it back, keeps ``value`` or more."""
+    kept = float(word)
+    return math.isfinite(kept) and kept >= value and format_seconds(kept) == word
+
+
 def _hook_deadline_advice(advice: Any, name: str, flag: str, seconds: float) -> str | None:
     """Edit-the-handler advice when the command's *flag* sets the deadline in effect."""
     if not (isinstance(advice, _HookAdvice) and advice.hook_route):
         return None
     if name not in advice.command_deadlines:
         return None
+    word = _flag_seconds(seconds)
+    if word is None:
+        return (
+            f"lower surfacing.timeout_seconds, then run doctor again for a {flag} value: "
+            f"{flag} in the STM hook command at {advice.location} (Claude Code user "
+            f"settings) cannot carry {_exact_seconds(seconds)}s, and its timeout options "
+            f"override an exported {name}"
+        )
     return (
-        f"set {flag} to {seconds:g} in the STM hook command at {advice.location} "
+        f"set {flag} to {word} in the STM hook command at {advice.location} "
         f"(Claude Code user settings); its timeout options override an exported {name}"
     )
 
@@ -10838,6 +11127,7 @@ def _surfacing_bootstrap_status(
     hook_view: dict[str, Any] | None = None
     hook_advice: _HookAdvice | None = None
     hook_build: _HookBuild | None = None
+    standalone_config: Path | None = None
     try:
         from pydantic import ValidationError
         from pydantic_settings import SettingsError
@@ -10897,8 +11187,16 @@ def _surfacing_bootstrap_status(
                 logger.debug("hook command advice inputs unavailable (%s)", type(exc).__name__)
         if ltm_status is None:
             config = stm_config_for_cli(config_path)
+            if config_path is not None:
+                standalone_config = Path(config_path).expanduser().resolve()
             db_status = inspect_feedback_db(config.surfacing.feedback_db_path)
-            ltm_status = _ltm_status(config, timeout, measure_ltm=measure_ltm, hook_route=False)
+            ltm_status = _ltm_status(
+                config,
+                timeout,
+                measure_ltm=measure_ltm,
+                hook_route=False,
+                config_file=standalone_config,
+            )
         surfacing = config.surfacing
         # Judge Core's profile as it was sent, then render only its projection
         # (#1082): the checks below read the raw snapshot, so a value the
@@ -10949,6 +11247,8 @@ def _surfacing_bootstrap_status(
         status[_HOOK_ADVICE_KEY] = hook_advice
     if hook_build is not None:
         status[_HOOK_BUILD_KEY] = hook_build
+    if prefer_hook_daemon and standalone_config is not None:
+        status[_STANDALONE_CONFIG_KEY] = standalone_config
     return status
 
 
@@ -12593,6 +12893,7 @@ def doctor(
             # Before anything renders the status: never part of ``--json``.
             hook_advice = surfacing_status.pop(_HOOK_ADVICE_KEY, None)
             hook_build = surfacing_status.pop(_HOOK_BUILD_KEY, None)
+            standalone_config = surfacing_status.pop(_STANDALONE_CONFIG_KEY, None)
             hook_command = _names_hook_command(surfacing_status)
             ltm = surfacing_status.get("ltm_server")
             view_note = _hook_view_note(surfacing_status.get("hook_view"), ltm)
@@ -12677,7 +12978,9 @@ def doctor(
                     f"{cause} — only LTM-dependent features (memory surfacing) are "
                     f"disabled; the proxy core is unaffected{view_suffix}",
                     (
-                        _daemon_command("status", hook_command=hook_command)
+                        _daemon_command(
+                            "status", hook_command=hook_command, config_file=standalone_config
+                        )
                         if isinstance(ltm, dict) and ltm.get("route") == "daemon"
                         else "export MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND=<memtomem-server>"
                         "  # see docs/surfacing.md"
@@ -12748,7 +13051,12 @@ def doctor(
                     "the hook's route, and surfacing.use_daemon is off",
                     "replace --no-daemon with --use-daemon in the STM hook command at "
                     f"{hook_advice.location} (Claude Code user settings), or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; mms daemon start",
+                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
+                    + (
+                        "mms daemon start"
+                        if standalone_config is None
+                        else _measure_rerun(standalone_config)
+                    ),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("route") != "daemon":
                 # The daemon route is the hook's when its ``hook.use_daemon``
@@ -12762,7 +13070,12 @@ def doctor(
                     "true, the default, or surfacing.use_daemon=true) and a running daemon",
                     "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
                     "use_daemon in MEMTOMEM_STM_HOOK) or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; mms daemon start",
+                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
+                    + (
+                        "mms daemon start"
+                        if standalone_config is None
+                        else _measure_rerun(standalone_config)
+                    ),
                 )
             elif (
                 measure_ltm and isinstance(ltm, dict) and ltm.get("discovery_key_unusable") is True
@@ -12776,7 +13089,9 @@ def doctor(
                     "WARN",
                     "--measure-ltm result unavailable: the daemon discovery key cannot be "
                     "used (see the ltm server row)",
-                    _daemon_command("status", hook_command=hook_command),
+                    _daemon_command(
+                        "status", hook_command=hook_command, config_file=standalone_config
+                    ),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("daemon_reachable") is False:
                 check(
@@ -12784,7 +13099,9 @@ def doctor(
                     "ltm measurement",
                     "WARN",
                     "--measure-ltm requires a running daemon for the probed configuration",
-                    _daemon_command("start", hook_command=hook_command),
+                    _daemon_command(
+                        "start", hook_command=hook_command, config_file=standalone_config
+                    ),
                 )
             elif isinstance(ltm, dict) and ltm.get("route") == "daemon":
                 measurement = ltm.get("measurement")
@@ -12954,7 +13271,9 @@ def doctor(
                             "the running daemon predates the surfacing outcome counters; "
                             "its failures are unreported and its timeout recommendation is "
                             "derived from durations that include failed searches",
-                            _daemon_command("restart", hook_command=hook_command),
+                            _daemon_command(
+                                "restart", hook_command=hook_command, config_file=standalone_config
+                            ),
                         )
                     elif failures:
                         # Neutral about the cause on purpose: this population
@@ -12971,7 +13290,9 @@ def doctor(
                             f"warm LTM search ({breakdown['timeout_samples']} timed out, "
                             f"{breakdown['error_samples']} faulted after issuing one, "
                             f"{breakdown['pre_rpc_faults']} never issued one)",
-                            _daemon_command("status", hook_command=hook_command),
+                            _daemon_command(
+                                "status", hook_command=hook_command, config_file=standalone_config
+                            ),
                         )
                     elif isinstance(surface_summary, dict) and surface_summary.get("samples"):
                         # No count on this side: ``samples`` is windowed, so
@@ -12999,8 +13320,9 @@ def doctor(
                             "hook_daemon_timeout",
                             "hook daemon timeout",
                             "WARN",
-                            f"configured {hook_current:g}s; outer hook deadline truncates the "
-                            f"inner surfacing budget (need >= {hook_recommended:g}s)",
+                            f"configured {_exact_seconds(hook_current)}s; outer hook deadline "
+                            "truncates the inner surfacing budget "
+                            f"(need >= {_exact_seconds(hook_recommended)}s)",
                             _hook_deadline_advice(
                                 hook_advice,
                                 _HOOK_DAEMON_TIMEOUT_ENV,
@@ -13008,14 +13330,15 @@ def doctor(
                                 hook_recommended,
                             )
                             or "export MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS="
-                            f"{hook_recommended:g}",
+                            f"{_exact_seconds(hook_recommended)}",
                         )
                     else:
                         check(
                             "hook_daemon_timeout",
                             "hook daemon timeout",
                             "PASS",
-                            f"configured {hook_current:g}s >= required {hook_recommended:g}s",
+                            f"configured {_exact_seconds(hook_current)}s >= required "
+                            f"{_exact_seconds(hook_recommended)}s",
                         )
 
     # Last check: bare env construction — what `mms hook` and the daemon see.

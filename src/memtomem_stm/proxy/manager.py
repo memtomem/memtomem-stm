@@ -209,6 +209,7 @@ from memtomem_stm.proxy.toolgraph_provider import (
     ToolgraphUnreachableError,
     validate_toolgraph_identifier,
 )
+from memtomem_stm.utils.anyio_shutdown import is_only_cancellation
 from memtomem_stm.utils.circuit_breaker import CircuitBreaker
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.local_key import LocalKeyError
@@ -573,14 +574,24 @@ class _UpstreamConnectionOwner:
                 await asyncio.shield(self.task)
             except asyncio.CancelledError:
                 # When nothing cancelled this caller, the owner itself ended
-                # cancelled, and once the session is published only the SDK
-                # task groups it entered do that: one cancels it when the
-                # connection fails. The connection is already unwound; report how the
-                # unwind went rather than cancelling the caller (#1132).
+                # cancelled: an SDK task group it entered cancels it when the
+                # connection fails (#1132), and a signalled shutdown cancels it
+                # directly (#1568). The connection is already unwound; report
+                # how the unwind went rather than cancelling the caller.
                 if current is not None and current.cancelling():
                     raise
-        if self.cleanup_error is not None:
-            raise self.cleanup_error
+        failure = self.cleanup_error
+        if failure is None:
+            return
+        if is_only_cancellation(failure):
+            # The owner's own cancellation, raised out of its unwind (a
+            # signalled shutdown cancels the owner tasks), is not the caller's:
+            # re-raised here it would pass every ``except Exception`` in the
+            # caller's teardown and cut it short (#1568). Report it as the
+            # failed close it is, as the setup path in ``_establish_connection``
+            # does.
+            raise ConnectionError("upstream connection unwind was cancelled") from failure
+        raise failure
 
 
 @dataclass
@@ -799,6 +810,9 @@ def _scrub_model_surrogates(model: BaseModel) -> None:
 
 def _scrub_result_surrogates(result: Any) -> None:
     """Escape lone surrogates in an upstream ``CallToolResult``, in place (#761, #1101).
+
+    Its output reaches the response cache: a change to it that alters a stored
+    row needs a ``cache._KEY_SCHEMA_VERSION`` bump (rule above that constant).
 
     Every string the result serializes is escaped, dict keys included: each
     content block of every kind with its ``_meta`` and ``annotations``,
@@ -6845,6 +6859,10 @@ class ProxyManager:
         record the 0/0 passthrough metric and return either the non-text list or
         the ``"[empty response]"`` sentinel (#558). The caller stays the single
         owner of metric writes and return shapes (R8).
+
+        What this returns feeds the response cache: a change to it that alters a
+        stored row, or whether a response is stored, for unchanged settings
+        needs a ``cache._KEY_SCHEMA_VERSION`` bump (rule above that constant).
         """
         max_upstream = cfg_snap.max_upstream_chars
         text_parts: list[str] = []
@@ -7995,6 +8013,11 @@ class ProxyManager:
     ) -> Callable[[], None] | None:
         """Stage 5: best-effort cache store of the PRE-surfacing ``comp.compressed``
         (so memories stay fresh and surfacing re-runs on a hit).
+
+        A change to what may be stored here — these gates and the INDEX/EXTRACT
+        outcomes behind ``postprocess_retry_required`` — or to what a stored row
+        holds, for unchanged settings, needs a ``cache._KEY_SCHEMA_VERSION``
+        bump (rule above that constant).
 
         Split in two (#1329): the decision runs here and counts an unstorable
         outcome at once, so the call's metrics write, which runs next, carries

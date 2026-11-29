@@ -52,17 +52,33 @@ def is_clean_cancel_scope_shutdown(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and is_anyio_cancel_scope_shutdown_error(exc)
 
 
+def is_only_cancellation(exc: BaseException) -> bool:
+    """True when *exc* is a ``CancelledError`` or a group of nothing else.
+
+    AnyIO's strict task groups deliver a cancellation unwind as a
+    ``BaseExceptionGroup`` (``CancelledError`` is a ``BaseException``, so the
+    group cannot be a plain ``ExceptionGroup``), and those nest, hence the
+    recursion. An empty group is not cancellation: ``all([])`` would otherwise
+    read it as one. A group that mixes in any other exception is not either.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(is_only_cancellation(inner) for inner in exc.exceptions)
+    return False
+
+
 # Grace added to an in-flight call's own captured deadline to get the drain
 # ceiling. The call is already bounded by the timeout it captured when it
 # started; this only covers the hop from that deadline firing to the
 # ``finally`` releasing the gate.
 CLOSE_DRAIN_GRACE_SECONDS = 2.0
 
-# Stand-in deadline for a timeout that is not one. Validation admits ``+inf``
-# outright (``gt=0.0``; the same hole #722 closed for the hook deadline), and
-# ``NaN`` — which that comparison does reject — still arrives by assignment,
-# since these models are mutable and assignment is not re-validated. Either
-# would restore exactly the unbounded shutdown this gate exists to prevent.
+# Stand-in deadline for a timeout that is not one. Validation refuses ``+inf``
+# and ``NaN`` (#1560), but both still arrive by assignment, since these models
+# are mutable and assignment is not re-validated. ``+inf`` would restore
+# exactly the unbounded shutdown this gate exists to prevent, and ``NaN``
+# collapses through the comparisons and can cut the drain to its grace period.
 # A *finite* timeout, however long, is a bound the operator chose: the drain
 # honors it rather than cutting a valid call short.
 UNBOUNDED_TIMEOUT_FALLBACK_SECONDS = 60.0
@@ -71,10 +87,10 @@ UNBOUNDED_TIMEOUT_FALLBACK_SECONDS = 60.0
 def normalize_timeout(timeout: float) -> float:
     """Replace a timeout that is not a bound with one that is.
 
-    ``llm_timeout_seconds`` is validated ``gt=0.0``, which admits ``+inf``
-    (``NaN`` fails that comparison, but these models are mutable and
-    assignment is not re-validated — the PR that added this gate mutates one
-    in its own tests). Neither is a deadline: ``+inf`` makes
+    ``llm_timeout_seconds`` is validated finite (#1560), but these models are
+    mutable and assignment is not re-validated — the PR that added this gate
+    mutates one in its own tests — so ``+inf`` and ``NaN`` can still reach
+    here. Neither is a deadline: ``+inf`` makes
     ``asyncio.wait_for`` unbounded, and ``NaN`` collapses through comparisons.
 
     Callers normalize ONCE and use the result for both their own

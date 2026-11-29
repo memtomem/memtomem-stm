@@ -66,7 +66,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_PROVIDER` | provider name | `ollama` | Embedding backend when the scorer is `embedding`. | Bundled |
 | `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_MODEL` | string | `nomic-embed-text` | Embedding model identifier. | Bundled |
 | `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_BASE_URL` | URL or `null` | — | Optional embedding-provider base URL. | Bundled |
-| `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_TIMEOUT` | positive float | `10.0` | Embedding request timeout in seconds. | Bundled |
+| `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_TIMEOUT` | positive finite float | `10.0` | Embedding request timeout in seconds. | Bundled |
 | `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__EMBEDDING_CACHE_SIZE` | non-negative integer | `256` | Embeddings held per scorer instance, keyed on provider, model and text; `0` disables the cache. | Bundled |
 | `MEMTOMEM_STM_PROXY__RELEVANCE_SCORER__PRIVACY_SCAN_ENABLED` | boolean | `true` | Score a pass with BM25 instead of sending it to the embedding endpoint when its text matches a credential pattern. | Bundled |
 | `MEMTOMEM_STM_PROXY__MAX_DESCRIPTION_CHARS` | integer `>= 32` | `4000` | Exact cap on the advertised tool-description length, `[proxied] ` prefix included. | Bundled |
@@ -74,7 +74,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__STRIP_SCHEMA_DESCRIPTIONS` | boolean | `false` | Remove nested schema descriptions from proxied tools. | Bundled |
 | `MEMTOMEM_STM_PROXY__ADVERTISE_CONTEXT_QUERY` | boolean | `false` | Add the proxy-only `_context_query` argument. | Bundled |
 | `MEMTOMEM_STM_PROXY__RECOVER_UPSTREAM_DESCRIPTION` | boolean | `false` | Let `stm_proxy_describe_tool` also return the text a `description_override` replaced. | Bundled |
-| `MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS` | positive float | `30.0` | Internal proxy state-lock deadline. | Bundled |
+| `MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS` | positive finite float | `30.0` | Internal proxy state-lock deadline. | Bundled |
 | `MEMTOMEM_STM_PROXY__CONSUMER_MODEL` | string | empty | Consumer model used for conservative budget calculation. | Bundled |
 | `MEMTOMEM_STM_PROXY__CONTEXT_BUDGET_RATIO` | float `0..1` | `0.05` | Fraction of a known model context allotted to one response. | Bundled |
 | `MEMTOMEM_STM_PROXY__CHARS_PER_TOKEN` | positive float | `3.5` | Token-to-character conversion ratio. | Bundled |
@@ -97,7 +97,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__BASE_URL` | URL | empty | Optional extractor endpoint override. | Library |
 | `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__SYSTEM_PROMPT` | string | `Summarize the following content concisely, preserving all key information. Keep the summary under {max_chars} characters.` | Shared field default written for the *compression* path. Extraction fills `{max_facts}` with `str.format`, so this default raises on the extraction path — set an extraction prompt whenever you materialize this block. A custom prompt is a format template: write literal braces (a JSON example) as `{{` and `}}`. | Library |
 | `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__MAX_TOKENS` | positive integer | `500` | Completion budget once the block exists; the absent-block extractor uses `1000`. | Library |
-| `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__LLM_TIMEOUT_SECONDS` | positive float | `60.0` | Extractor request timeout. | Library |
+| `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__LLM_TIMEOUT_SECONDS` | positive finite float | `60.0` | Extractor request timeout. | Library |
 | `MEMTOMEM_STM_PROXY__EXTRACTION__LLM__PRIVACY_SCAN_ENABLED` | boolean | `true` | Scan extractor input for credentials before sending. | Library |
 | `MEMTOMEM_STM_PROXY__EXTRACTION__MAX_FACTS` | positive integer | `10` | Maximum facts extracted per response. | Library |
 | `MEMTOMEM_STM_PROXY__EXTRACTION__MIN_RESPONSE_CHARS` | non-negative integer | `500` | Minimum response size eligible for extraction. | Library |
@@ -141,7 +141,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__ON_PROTOCOL_ERROR` | `fail_start / open / closed` | `fail_start` | Policy for malformed provider data. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__ON_TOOL_NOT_FOUND` | `open / closed` | `open` | Policy for an unknown tool. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__RISK_PENALTY_SCALE` | non-negative float | `1.0` | Toolgraph risk-score penalty multiplier. | Bundled |
-| `MEMTOMEM_STM_PROXY__TOOLGRAPH__TIMEOUT_SECONDS` | positive float | `5.0` | Toolgraph consult timeout. | Bundled |
+| `MEMTOMEM_STM_PROXY__TOOLGRAPH__TIMEOUT_SECONDS` | positive finite float | `5.0` | Toolgraph consult timeout. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__CONSULT_CACHE_ENABLED` | boolean | `true` | Enable consult-result caching. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__CONSULT_CACHE_PATH` | path | `~/.memtomem/toolgraph_consult.db` | Consult-cache SQLite file. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOLGRAPH__CONSULT_CACHE_MAX_SCOPES` | positive integer | `64` | Maximum cached consult scopes. | Bundled |
@@ -158,7 +158,7 @@ Status meanings:
 | `MEMTOMEM_STM_SURFACING__MAX_RESULTS` | positive integer | `3` | Maximum injected retrieval results. | Bundled |
 | `MEMTOMEM_STM_SURFACING__MIN_QUERY_TOKENS` | positive integer | `3` | Minimum extracted query size; one fewer (at least 1) for a native-tool query made only of path tokens. | Bundled |
 | `MEMTOMEM_STM_SURFACING__COOLDOWN_SECONDS` | non-negative float | `5.0` | Per-query cooldown. | Bundled |
-| `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS` | positive float | `3.0` | LTM search deadline. | Bundled |
+| `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS` | positive finite float | `3.0` | LTM search deadline. `inf` is refused. | Bundled |
 | `MEMTOMEM_STM_SURFACING__INJECTION_MODE` | `prepend / append / section` | `append` | Memory-block placement. | Bundled |
 | `MEMTOMEM_STM_SURFACING__SECTION_HEADER` | string | `## Relevant Memories` | Header for section-mode injection. | Bundled |
 | `MEMTOMEM_STM_SURFACING__DEFAULT_NAMESPACE` | string or `null` | — | Default Core namespace. | Bundled |
@@ -229,6 +229,7 @@ Status meanings:
 | `MEMTOMEM_STM_DAEMON__MAX_CONCURRENT_LTM_OPS` | integer `1..16` | `4` | Admitted requests allowed to hold the LTM session at once; `1` serializes. | Startup |
 | `MEMTOMEM_STM_DATA_DIR` | path | `~/.memtomem` | Daemon handshakes, locks, and detached-log directory. | Startup |
 | `MEMTOMEM_STM_ADVERTISE_OBSERVABILITY_TOOLS` | boolean | `false` | Advertise the `stm_admin` tool (eight operator/admin actions) at import time. | Startup |
+| `MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL` | boolean | `false` | Publish `_meta: {"anthropic/alwaysLoad": true}` on `stm_surfacing_feedback` only; see [MCP Tools](mcp-tools.md#loading-the-feedback-tool-upfront). | Startup |
 <!-- stmconfig-env:end -->
 
 ### Caveat: `EXTRACTION__LLM__*` defaults are not the extractor's defaults

@@ -95,6 +95,19 @@ defers MCP tool schemas via its own `ToolSearch` mechanism so this flag
 has no practical effect there; it's primarily useful for eager-loading
 clients that lack a per-server `disabled_tools` filter of their own.
 
+```bash
+export MEMTOMEM_STM_ALWAYS_LOAD_FEEDBACK_TOOL=true   # opt in
+```
+
+Set it where STM's server process gets its environment — for an MCP client,
+the `env` block of STM's server entry. Off by default. When `true`, STM adds
+`_meta: {"anthropic/alwaysLoad": true}` to `stm_surfacing_feedback` only, which
+Claude Code reads as "load this tool upfront" instead of deferring it behind tool
+search; with tool search active, `"alwaysLoad": false` on the server entry still
+keeps it deferred. Read once at start — restart STM to
+apply a change. What it costs and where it applies:
+[MCP Tools](reference/mcp-tools.md#loading-the-feedback-tool-upfront).
+
 ### Proxy
 
 ```bash
@@ -525,6 +538,13 @@ The per-upstream timeout fields form a three-part contract:
 - **Overall call deadline** — `overall_deadline_seconds` caps the total
   wall-clock across all attempts of one call: each attempt's effective timeout
   is `min(call_timeout_seconds, remaining deadline)`.
+
+All three must be finite positive numbers, as must `lock_timeout_seconds`,
+`llm_timeout_seconds` ([LLM Compression](compression.md#llm-compression)),
+`toolgraph.timeout_seconds` and `relevance_scorer.embedding_timeout` (the
+embedding HTTP timeout). The proxy file loader rejects `Infinity` (which
+`json.loads` reads) in one of them after applying `MEMTOMEM_STM_PROXY__*`
+overrides; `mms config validate` checks the file as written (#1560).
 
 `circuit_max_failures` / `circuit_reset_seconds` configure the per-upstream
 circuit breaker (#608). The breaker counts **one failure per call** that

@@ -664,6 +664,51 @@ def test_cli_invalid_managed_timeout_fails_open(monkeypatch: pytest.MonkeyPatch)
     assert result.output.strip() == "{}"
 
 
+@pytest.mark.parametrize(
+    ("args", "builds"),
+    [
+        pytest.param(["hook", "--host", "claude"], False, id="bare"),
+        pytest.param(
+            ["hook", "--host", "claude", "--surfacing-timeout-seconds", "3"], True, id="pinned"
+        ),
+    ],
+)
+def test_cli_an_infinite_environment_surfacing_timeout_is_invalid_unless_pinned(
+    args: list[str],
+    builds: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#1522: ``inf`` fails the hook's config build, which passes the tool
+    output through. A valid pin in the command is applied over the
+    environment (#1543), so the same environment builds under it."""
+    from memtomem_stm.cli import hook_cmd
+
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS", "inf")
+    built: list[float] = []
+    real_load = hook_cmd._load_hook_config
+
+    def spy(context: str) -> Any:
+        load = real_load(context)
+        built.append(load.config.surfacing.timeout_seconds)
+        return load
+
+    monkeypatch.setattr(hook_cmd, "_load_hook_config", spy)
+    with caplog.at_level(logging.WARNING):
+        result = CliRunner().invoke(cli, args, input=json.dumps(_READ_PAYLOAD))
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {}
+    hints = [r for r in caplog.records if "invalid MEMTOMEM_STM_* configuration" in r.getMessage()]
+    if builds:
+        assert built and built[0] == 3.0
+        assert hints == []
+    else:
+        assert built == []
+        assert len(hints) == 1
+        assert "MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS" in hints[0].getMessage()
+
+
 def test_cli_install_missing_host_value_is_usage_error():
     # Symmetric guard: the operator `install` command's --host is NOT optional —
     # a bare `--host` there is still a usage error (exit 2). Pins that the runtime
@@ -2388,7 +2433,7 @@ def test_surfacing_timeout_keeps_the_refusal_notice(
         await asyncio.sleep(30)
 
     monkeypatch.setattr("memtomem_stm.cli.hook_cmd._run_hook", stalled)
-    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._hook_budget_seconds", lambda _overrides: 0.2)
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._hook_budget_seconds", lambda _s: 0.2)
     stdin = json.dumps(_bash_payload({"stdout": _BIG_STDOUT}))
 
     with caplog.at_level(logging.WARNING, logger="memtomem_stm.cli.hook_cmd"):
@@ -2399,6 +2444,43 @@ def test_surfacing_timeout_keeps_the_refusal_notice(
     messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert messages[0] == HOST_NOT_EXPLICIT_NOTICE
     assert any("hook processing failed" in m for m in messages[1:])
+
+
+@pytest.mark.parametrize("stalls", [False, True], ids=["control", "expires"])
+def test_surfacing_timeout_drops_the_compression_and_the_metrics_row(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stalls: bool
+):
+    monkeypatch.setenv("MEMTOMEM_STM_HOOK__COMPRESSION__ENABLED", "1")
+    monkeypatch.setenv("MEMTOMEM_STM_HOOK__COMPRESSION__MAX_CHARS", "2000")
+    compressed = _compressor_calls(monkeypatch)
+    rows: list[bool] = []
+
+    async def surfacing(*_args, **_kwargs):
+        if stalls:
+            await asyncio.sleep(30)
+        return {}
+
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._run_hook", surfacing)
+    monkeypatch.setattr(
+        "memtomem_stm.cli.hook_cmd._record_hook_metrics", lambda *_a, **_k: rows.append(True)
+    )
+    if stalls:
+        monkeypatch.setattr("memtomem_stm.cli.hook_cmd._hook_budget_seconds", lambda _s: 0.2)
+    stdin = json.dumps(_bash_payload({"stdout": _BIG_STDOUT}))
+
+    with caplog.at_level(logging.WARNING, logger="memtomem_stm.cli.hook_cmd"):
+        result = CliRunner().invoke(cli, ["hook", "--host", "claude"], input=stdin)
+
+    assert len(compressed) == 1
+    failures = [r for r in caplog.records if "hook processing failed" in r.getMessage()]
+    if stalls:
+        assert json.loads(result.stdout) == {}
+        assert rows == []
+        assert [type(r.exc_info[1]) for r in failures if r.exc_info] == [TimeoutError]
+    else:
+        assert "updatedToolOutput" in json.loads(result.stdout)["hookSpecificOutput"]
+        assert rows == [True]
+        assert failures == []
 
 
 def test_surfacing_timeout_without_a_refusal_still_passes_through(
@@ -2412,7 +2494,7 @@ def test_surfacing_timeout_without_a_refusal_still_passes_through(
         await asyncio.sleep(30)
 
     monkeypatch.setattr("memtomem_stm.cli.hook_cmd._run_hook", stalled)
-    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._hook_budget_seconds", lambda _overrides: 0.2)
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._hook_budget_seconds", lambda _s: 0.2)
     stdin = json.dumps(_bash_payload({"stdout": "short"}))
 
     with caplog.at_level(logging.WARNING, logger="memtomem_stm.cli.hook_cmd"):
