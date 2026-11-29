@@ -107,7 +107,7 @@ changes inline only. See the deprecation policy in
   `mms doctor`, `mms status`/`list`/`health`, `mms stats`) keep their
   existing handling of an invalid value; that was not re-measured here.
 - The proxy's deadline fields must be finite, as `surfacing.timeout_seconds`
-  now is (issue #1560): per upstream `connect_timeout_seconds`,
+  now is (#1601, issue #1560): per upstream `connect_timeout_seconds`,
   `call_timeout_seconds` and `overall_deadline_seconds`, and
   `lock_timeout_seconds`, `llm_timeout_seconds`, `toolgraph.timeout_seconds`
   and `relevance_scorer.embedding_timeout`.
