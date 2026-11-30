@@ -2126,7 +2126,6 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
     The bundle is checked only when ``toolgraph.enabled`` is true and
     ``toolgraph.source`` is ``bundle``.
 
-
     The config is read the way the server starts: ``MEMTOMEM_STM_*`` values in
     this command's environment apply over the file, and the output names the
     gateway fields they set.
