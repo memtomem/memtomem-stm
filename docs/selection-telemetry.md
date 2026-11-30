@@ -238,6 +238,14 @@ query signal and recorded in `candidate_features`:
   mode only `risk_score` is populated and every other fact is `null`.
 - `top_n` (default 20) bounds `ranked_candidates`; the full advertised set
   is already in `candidate_tools`.
+- `ranker` (default `bm25`, the only implementation today) names the ranking
+  implementation (#469). It is read per call, so switching back to an earlier
+  implementation is a config-file edit, unless
+  `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER` is set, which overrides the
+  file. Each implementation stamps its own `ranker_version` values, never
+  another's, so cohorts stay separable by that field. Every implementation
+  ranks the advertised set; in the `review` and `explore` profiles that set
+  can still hold tools the graph rejected (demoted or ignored, not withheld).
 
 ## Reject reasons (#465, #892, #908)
 

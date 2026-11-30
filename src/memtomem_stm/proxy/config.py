@@ -2041,6 +2041,13 @@ class ToolRelevanceConfig(BaseModel):
     top_n: int = Field(default=20, gt=0)
     """Ranked candidates recorded per selection event (full advertised
     set is already in ``candidate_tools``; this bounds the scored list)."""
+    ranker: Literal["bm25"] = "bm25"
+    """Ranking implementation (#469), a name registered in
+    ``tool_relevance.RANKERS``. Read per call like the rest of this block, so
+    returning to an earlier implementation is a config edit, unless
+    ``MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`` is set (the environment
+    overrides the file). Each implementation stamps its own
+    ``ranker_version`` cohorts."""
 
 
 class ExposureConfig(BaseModel):

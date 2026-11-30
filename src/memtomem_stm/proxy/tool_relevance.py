@@ -58,6 +58,23 @@ so adding them changes no ordering and no cohort stamp. Sanitization
 (``tool_eligibility.sanitize_graph_facts_row``) is what keeps the graph's
 identifiers and policy-evidence paths out of the record.
 
+Implementations are chosen by name (#469): ``tool_relevance.ranker`` in the
+proxy config selects an entry of :data:`RANKERS`, read per call, so switching
+back to a previous implementation is a config edit (unless the matching
+environment variable is set, which overrides the file). Each implementation
+owns its ``ranker_version`` cohort stamps and declares them in
+:data:`RANKER_COHORTS`; stamps are never shared, so replay can still split
+cohorts by that field alone. The registry is closed — the config value is a
+``Literal`` of its names — and implementations are in-repo code, so the
+record contracts (key set, membership in the candidate set, no query text)
+are pinned per implementation by ``tests/test_tool_relevance.py`` rather than
+re-checked at runtime. Every implementation ranks the hard filter's output,
+the *advertised* set. That is not yet the "eligible only" set a learned
+ranker needs: in the ``review`` profile a graph reject (not granted, policy
+violation, drift) is demoted rather than withheld, and ``explore`` ignores
+graph rejects. A learned implementation needs a stricter eligibility check in
+front of it first; BM25 keeps today's profile behavior.
+
 Privacy: the derived query is used in memory for scoring only — callers
 persist its length/source via ``build_candidate_features``, never the
 text, matching the selection log's structural-redaction contract.
@@ -66,8 +83,8 @@ text, matching the selection log's structural-redaction contract.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Protocol
 
 from memtomem_stm.proxy.relevance import BM25Scorer
 
@@ -84,8 +101,9 @@ RANKER_VERSION_BM25 = "v1-bm25-tool-relevance"
 # a nonzero risk penalty — the scoring function then differs from plain v1
 # (final_score = relevance * (1 - penalty)), and replay must not pool the
 # two. With an all-zero penalty map the math degenerates to v1 exactly, so
-# such calls keep the v1 stamp. v2 is the NATIVE-only cohort: every nonzero
-# penalty came from the #465 ``review``-profile demotion.
+# such calls keep the v1 stamp — unless a candidate carries graph provenance,
+# which is checked first and stamps v3. v2 is the NATIVE-only cohort: every
+# nonzero penalty came from the #465 ``review``-profile demotion.
 RANKER_VERSION_BM25_RISK = "v2-bm25-risk-penalty"
 
 # Stamped instead of RANKER_VERSION_BM25_RISK when at least one candidate's
@@ -275,6 +293,88 @@ class ToolRelevanceRanker:
             }
             for rank, i in enumerate(order[: self._top_n], start=1)
         ]
+
+    def cohort_version(
+        self,
+        risk_penalties: Mapping[str, float],
+        risk_penalty_sources: Mapping[str, str],
+    ) -> str:
+        """The ``ranker_version`` stamp for a call ranked with these maps.
+
+        Read from the full maps, not the ranked (top-n) output: a penalty on a
+        candidate cut by ``top_n`` still changed the scoring function. A
+        graph-derived component (#493) splits a finer cohort than a
+        native-review-only penalty, since it reaches every profile, so graph
+        provenance is checked first.
+        """
+        if any(
+            s in (PENALTY_SOURCE_GRAPH, PENALTY_SOURCE_BOTH) for s in risk_penalty_sources.values()
+        ):
+            return RANKER_VERSION_BM25_GRAPH_RISK
+        if any(p > 0.0 for p in risk_penalties.values()):
+            return RANKER_VERSION_BM25_RISK
+        return RANKER_VERSION_BM25
+
+
+class ToolRanker(Protocol):
+    """What the proxy and the replay harness need from a ranking implementation.
+
+    Implementations are registered in :data:`RANKERS` and constructed with
+    ``top_n``. They receive the advertised candidates and the per-candidate
+    maps the caller owns, and must treat all of them as read-only: the maps
+    outlive the call. ``rank`` returns ``min(top_n, len(candidates))``
+    records (an empty list is recorded as an unranked call) with exactly the
+    :class:`ToolRelevanceRanker` key set, one per distinct candidate, in rank
+    order, carrying no query text. ``cohort_version`` returns one of the
+    stamps the implementation declares in :data:`RANKER_COHORTS`.
+
+    Nothing checks these rules at runtime. Implementations are in-repo code
+    in a closed registry (the config value is a ``Literal`` of its names),
+    not plugins, and in-process code could get past any runtime wrapper. The
+    rules are a contract test run against every :data:`RANKERS` entry
+    (``tests/test_tool_relevance.py``), so registering an implementation
+    puts it under that test.
+    """
+
+    def rank(
+        self,
+        query: str,
+        candidates: list[ProxyToolInfo],
+        risk_penalties: Mapping[str, float] | None = None,
+        risk_penalty_sources: Mapping[str, str] | None = None,
+        graph_facts: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def cohort_version(
+        self,
+        risk_penalties: Mapping[str, float],
+        risk_penalty_sources: Mapping[str, str],
+    ) -> str: ...
+
+
+RANKER_BM25 = "bm25"
+
+# Name → implementation. The names must equal the values the
+# ``ToolRelevanceConfig.ranker`` Literal admits (pinned by a test).
+RANKERS: dict[str, Callable[..., ToolRanker]] = {RANKER_BM25: ToolRelevanceRanker}
+
+# Name → the ``ranker_version`` stamps that implementation may emit. Sets are
+# disjoint across implementations and never contain the selection log's
+# unranked ``v0-passthrough`` default (pinned by a test).
+RANKER_COHORTS: dict[str, frozenset[str]] = {
+    RANKER_BM25: frozenset(
+        (RANKER_VERSION_BM25, RANKER_VERSION_BM25_RISK, RANKER_VERSION_BM25_GRAPH_RISK)
+    ),
+}
+
+
+def make_ranker(name: str, *, top_n: int) -> ToolRanker:
+    """Construct the implementation registered as *name*."""
+    try:
+        factory = RANKERS[name]
+    except KeyError:
+        raise ValueError(f"unknown tool-relevance ranker: {name!r}") from None
+    return factory(top_n=top_n)
 
 
 def build_candidate_features(
