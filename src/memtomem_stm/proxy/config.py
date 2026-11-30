@@ -563,27 +563,22 @@ def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, An
 _PATH_ERRORS = (OSError, RuntimeError, ValueError)
 
 
-def _examine_config_path(path: Path) -> tuple[Path, bool, Exception | None]:
-    """``(expanded, present, error)`` for a config *path*, asked of the OS as written.
+def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
+    """``(present, error)`` for an expanded config path, asked of the OS as written.
 
     ``present`` is whether ``os.stat`` reached a file; "no such entry"
     (``FileNotFoundError`` / ``NotADirectoryError``, which a dangling symlink and
     a file ancestor raise) is absence, not an error. Anything else that stops
-    the path being expanded or examined is the ``error``, for the caller to
-    report as unreadable. Nothing here normalizes the path (#1638). When
-    expansion itself fails, ``expanded`` is *path* unchanged, for display only.
+    the path being examined is the ``error``, for the caller to report as
+    unreadable. Nothing here normalizes the path (#1638).
     """
-    try:
-        expanded = path.expanduser()
-    except _PATH_ERRORS as exc:
-        return path, False, exc
     try:
         os.stat(expanded)
     except (FileNotFoundError, NotADirectoryError):
-        return expanded, False, None
+        return False, None
     except _PATH_ERRORS as exc:
-        return expanded, False, exc
-    return expanded, True, None
+        return False, exc
+    return True, None
 
 
 def _display_path(path: Path, *, resolve: bool = True) -> Path:
@@ -2788,10 +2783,20 @@ class ProxyConfig(BaseModel):
         cannot be expanded or examined (anything but "no such entry") is
         ``unreadable``, the same as one that cannot be read.
         """
-        expanded, present, examine_error = _examine_config_path(path)
-        # Resolved only once the OS reached the file: for a path it could not
-        # reach, ``resolve()`` may name a sibling the spelling never reached.
-        resolved = _display_path(expanded, resolve=present)
+        examine_error: Exception | None
+        try:
+            expanded = path.expanduser()
+        except _PATH_ERRORS as exc:
+            # Named as configured: ``absolute()`` of an unexpanded ``~user/...``
+            # would invent a path under the working directory.
+            expanded, present, examine_error = path, False, exc
+            resolved = path
+        else:
+            present, examine_error = _examine_config_path(expanded)
+            # Resolved only once the OS reached the file: for a path it could
+            # not reach, ``resolve()`` may name a sibling the spelling never
+            # reached.
+            resolved = _display_path(expanded, resolve=present)
         # Every log line below names the file through ``shown``: a path can carry a
         # newline or a bidi control, which would forge or reorder the line (#1166).
         shown = _disp(str(resolved))

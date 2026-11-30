@@ -102,18 +102,44 @@ def test_a_path_whose_home_cannot_be_expanded_is_unreadable(tmp_path, monkeypatc
     assert (result.error, result.error_kind) == (type(exc).__name__, "unreadable")
 
 
-def test_an_unknown_user_is_unreadable_and_never_reads_a_literal_directory(tmp_path, monkeypatch):
-    # A real ``~user`` that does not exist: expanduser raises RuntimeError.
-    # A directory literally named ``~<user>`` under the cwd must not be read.
+def _unexpandable_beside_a_literal_directory(tmp_path, monkeypatch) -> Path:
+    """``~nosuchuser-1638/c.json``, with a valid file at that literal path under the cwd."""
     user = "nosuchuser-1638"
     monkeypatch.chdir(tmp_path)
     _write(tmp_path / f"~{user}" / "c.json")
-    spelled = Path(f"~{user}/c.json")
+    return Path(f"~{user}/c.json")
+
+
+def test_an_unexpandable_path_never_reads_a_literal_directory(tmp_path, monkeypatch, caplog):
+    """Expansion failing is forced, so this holds on every platform: Windows'
+    ``expanduser`` never raises for an unknown ``~user``."""
+    spelled = _unexpandable_beside_a_literal_directory(tmp_path, monkeypatch)
+
+    def refuse(self):
+        raise RuntimeError("Can't determine home directory")
+
+    monkeypatch.setattr(Path, "expanduser", refuse)
+
+    with caplog.at_level(logging.WARNING):
+        result = ProxyConfig.load_from_file_with_status(spelled, missing_ok=False)
+
+    assert (result.config, result.error, result.error_kind) == (None, "RuntimeError", "unreadable")
+    # Named as configured, not invented under the working directory.
+    (warning,) = [r.getMessage() for r in caplog.records]
+    assert f"config {spelled}:" in warning
+
+    loader = ProxyConfigLoader(spelled)
+    assert loader.get().max_description_chars != _VALID["max_description_chars"]
+
+
+@posix_only
+def test_an_unknown_user_is_unreadable_and_never_reads_a_literal_directory(tmp_path, monkeypatch):
+    # A real ``~user`` that does not exist: POSIX expanduser raises RuntimeError.
+    spelled = _unexpandable_beside_a_literal_directory(tmp_path, monkeypatch)
 
     result = ProxyConfig.load_from_file_with_status(spelled, missing_ok=False)
 
-    assert result.config is None
-    assert result.error_kind == "unreadable"
+    assert (result.config, result.error_kind) == (None, "unreadable")
 
     loader = ProxyConfigLoader(spelled)
     assert loader.get().max_description_chars != _VALID["max_description_chars"]
@@ -142,8 +168,8 @@ def test_a_self_looped_memtomem_dir_is_unreadable(tmp_path, monkeypatch, missing
         Path("~/.memtomem/stm_proxy.json"), missing_ok=missing_ok
     )
 
-    assert (result.config, result.error_kind) == (None, "unreadable")
-    assert result.error in {"OSError", "RuntimeError"}
+    # os.stat runs before anything resolves, so a loop is ELOOP on every version.
+    assert (result.config, result.error, result.error_kind) == (None, "OSError", "unreadable")
 
 
 @posix_only
@@ -433,7 +459,7 @@ async def test_lifespan_starts_and_reports_a_looped_config_path(tmp_path, monkey
             ctx=SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
         )
 
-    assert app.proxy_config_error in {"OSError", "RuntimeError"}
+    assert app.proxy_config_error == "OSError"
     assert health.splitlines()[0] == (
         "WARNING: proxy config file could not be loaded — "
         f"running env/default config: {app.proxy_config_error}"
