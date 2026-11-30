@@ -10,12 +10,17 @@ print its human line to stderr and exit with an empty stdout.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from memtomem_stm.cli.proxy import cli
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SCHEMA_INVALID = json.dumps({"default_max_result_chars": -1})
 """Parses and has the right shape, so ``_load`` accepts it; fails typed validation."""
@@ -261,6 +266,53 @@ def test_gateway_explain_json_malformed_bundle_is_invalid(tmp_path):
 
     document = _failure_document(result, "gateway-explain", "bundle_invalid")
     assert document["bundle_path"] == str(tmp_path / "bundle.json")
+
+
+def _run_gateway_in_subprocess(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``mms gateway`` in a child, so a read that blocks is killed, not leaked.
+
+    A blocked ``CliRunner`` call would keep Click's process-wide stdio swapped
+    for the rest of the session; a timed-out child takes nothing with it.
+    """
+    return subprocess.run(
+        [sys.executable, "-P", "-m", "memtomem_stm", "gateway", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        # This checkout's code, whatever PYTHONPATH the suite was started with.
+        env={**os.environ, "PYTHONPATH": str(_REPO_ROOT / "src")},
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_gateway_explain_json_fifo_bundle_is_unreadable(tmp_path):
+    # #1622: the loader opened a FIFO with no writer and blocked.
+    path = _bundle_config(tmp_path)
+    os.mkfifo(tmp_path / "bundle.json")
+
+    result = _run_gateway_in_subprocess(
+        "explain", "graph-srv::read", "--json", "--config", str(path)
+    )
+
+    assert result.returncode == 1, result.stderr
+    document = json.loads(result.stdout)
+    assert document["action"] == "gateway-explain"
+    assert document["error"] == "bundle_unreadable"
+    assert document["bundle_path"] == str(tmp_path / "bundle.json")
+    assert document["message"].startswith("cannot read policy bundle ")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_gateway_status_json_fifo_bundle_is_invalid(tmp_path):
+    path = _bundle_config(tmp_path)
+    os.mkfifo(tmp_path / "bundle.json")
+
+    result = _run_gateway_in_subprocess("status", "--json", "--config", str(path))
+
+    assert result.returncode == 0, result.stderr
+    document = json.loads(result.stdout)
+    assert document["valid"] is False
+    assert document["error"].startswith("cannot read policy bundle ")
 
 
 def test_gateway_explain_json_unknown_tool_key(tmp_path):

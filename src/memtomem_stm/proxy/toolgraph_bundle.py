@@ -7,6 +7,7 @@ STM's enforcement plane.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -476,9 +477,41 @@ def parse_policy_bundle(
     )
 
 
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _not_a_regular_file() -> OSError:
+    return OSError(errno.EINVAL, "not a regular file")
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Read *path* only if it is a regular file.
+
+    A FIFO with no writer blocks a plain ``open()`` (#1622), and a device such
+    as ``/dev/zero`` never ends. The type is checked before the open, so a
+    special file already in place is never opened, and again on the opened
+    descriptor, so one swapped in after the first check is refused too; the
+    non-blocking open is what lets that second check run on a FIFO. A device
+    swapped in between the two checks is still opened, and its ``open()`` can
+    block if its driver ignores ``O_NONBLOCK``. Nothing between ``os.open`` and
+    ``os.close`` owns the descriptor: ``os.fdopen`` raises on a directory's fd
+    without closing it.
+    """
+    if not stat_module.S_ISREG(os.stat(path).st_mode):
+        raise _not_a_regular_file()
+    fd = os.open(path, _OPEN_FLAGS)
+    try:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_a_regular_file()
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
 def load_policy_bundle(path: Path, *, expected_agent: str, expected_profile: str) -> PolicySnapshot:
     try:
-        payload = path.expanduser().read_bytes()
+        payload = _read_regular_file(path.expanduser())
     except OSError as exc:
         raise PolicyBundleError(f"cannot read policy bundle {path.expanduser()}: {exc}") from exc
     return parse_policy_bundle(
