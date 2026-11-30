@@ -2312,6 +2312,13 @@ _GATEWAY_MODE_FIELDS = frozenset(
 )
 """The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them."""
 
+_GATEWAY_PREVIEW_FIELDS = _GATEWAY_MODE_FIELDS | {"toolgraph.agent_id"}
+"""The fields the ``gateway mode`` preview shows or ``--apply`` writes.
+
+The preview prints ``agent`` from the file, which ``--apply`` leaves alone, and
+omits ``toolgraph.query_profile``, which ``--apply`` writes.
+"""
+
 
 def _gateway_written_config(
     path: Path, config_path: str
@@ -2430,9 +2437,19 @@ def gateway_mode(
     and atomically align both Toolgraph query and STM exposure profiles. After
     the write, the config is read the way the server starts, with this
     command's ``MEMTOMEM_STM_*`` values, and the output says when they override
-    what was written.
+    what was written. The preview names the fields it shows or ``--apply``
+    would write that those values set.
     """
-    config_path = resolve_cli_config_path(config_path).path
+    overlay = None
+    if not do_apply:
+        from memtomem_stm.proxy.config import collect_proxy_env_overrides
+
+        # The preview names overridden fields from the environment alone, so
+        # it never reads the config back: it holds no write lock, and the file
+        # may change or not exist yet. One collection serves the path too, so a
+        # rejected payload is warned about once.
+        overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     if do_apply and dry_run:
         raise click.UsageError("--apply and --dry-run are mutually exclusive")
     path = Path(config_path)
@@ -2448,9 +2465,23 @@ def gateway_mode(
         "agent": toolgraph.get("agent_id", "stm-proxy"),
         "bundle_path": str(target_bundle),
     }
-    if not do_apply:
+    if overlay is not None:
         click.echo(_json_dumps(preview, indent=2, ensure_ascii=False))
         click.echo("Preview only. Re-run with --apply to write the config.")
+        overridden = [
+            name
+            for name in _gateway_env_fields(overlay.fragment)
+            if name in _GATEWAY_PREVIEW_FIELDS
+        ]
+        if overridden:
+            click.echo(
+                f"{_warn('Warning:')} the environment sets {', '.join(overridden)}, which "
+                "this command shows or writes; the environment takes precedence over the "
+                "config file for them, and this preview does not validate the result. Run "
+                "`mms gateway status` with the same --config to inspect the current "
+                "configuration.",
+                err=True,
+            )
         return
     exposure = data.setdefault("exposure", {})
     writable_toolgraph = data.setdefault("toolgraph", {})
