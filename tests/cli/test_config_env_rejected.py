@@ -4,7 +4,7 @@
 object, or nested too deeply, and with it any ``config_path`` it named, so the
 CLI's path resolution falls back to the default file. A writer that went ahead
 wrote a file the operator did not choose and exited 0. Every carrier of
-``with_config_write_lock`` now refuses such an invocation before the lock,
+``with_config_write_lock`` now refuses such an invocation once the lock is held,
 ``tune`` refuses before it opens a store, and ``stats`` reports the state.
 """
 
@@ -194,7 +194,24 @@ def _seed_host_entry(home: Path) -> Path:
     return host
 
 
+class _FakeClaude:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
 def test_prune_refuses_a_prune_that_would_write(files, home, monkeypatch):
+    import memtomem_stm.cli.proxy as proxy_module
+
+    # A project-scope source is removed through `claude mcp remove`; record the
+    # call instead of running the real CLI.
+    removals: list[list[str]] = []
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        removals.append(list(cmd))
+        return _FakeClaude()
+
+    monkeypatch.setattr(proxy_module, "_run_claude_mcp", fake_run)
     host = _seed_host_entry(home)
     backup_log = files["default"].parent / "pruned_upstreams.json"
     paths = (files["default"], host, backup_log)
@@ -205,13 +222,14 @@ def test_prune_refuses_a_prune_that_would_write(files, home, monkeypatch):
 
     _assert_refused_json(refused, "prune")
     assert _snapshot(*paths) == before
+    assert removals == []
 
     # Positive control: the same invocation prunes once the variable is unset.
     monkeypatch.delenv(BARE)
     pruned = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json"])
     assert pruned.exit_code == 0, pruned.output
     assert [row["name"] for row in json.loads(pruned.stdout)["pruned"]] == ["sv"]
-    assert "sv" not in json.loads(host.read_text())["mcpServers"]
+    assert [cmd[:4] for cmd in removals] == [["claude", "mcp", "remove", "sv"]]
     assert backup_log.exists()
 
 
@@ -326,6 +344,35 @@ def test_init_resume_exemption_normalizes_the_path_like_init(files, home, monkey
     )
 
     assert (result.exit_code, json.loads(result.stdout)["ok"]) == (0, True), result.output
+
+
+def test_init_resume_on_an_absent_named_file_is_refused(home, monkeypatch):
+    # With no file to resume, init would create it: that write is refused.
+    target = home / "absent" / "stm_proxy.json"
+    args = ["init", "--resume", "--demo", "--client", "skip", "--no-validate", "--lang", "en"]
+    args += ["--config", str(target), "--json"]
+    monkeypatch.setenv(BARE, "[]")
+
+    result = CliRunner().invoke(cli, args)
+
+    _assert_refused_json(result, "init")
+    assert not target.exists()
+
+    monkeypatch.delenv(BARE)
+    created = CliRunner().invoke(cli, args)
+    assert created.exit_code == 0, created.output
+    assert target.exists()
+
+
+def test_init_resume_on_an_unexpandable_path_reaches_the_guard(home, monkeypatch):
+    # ``expanduser`` raises for an unknown user; the exemption must not turn
+    # that into a traceback ahead of the refusal.
+    monkeypatch.setenv(BARE, "[]")
+    args = ["init", "--resume", "--client", "skip", "--json"]
+
+    result = CliRunner().invoke(cli, [*args, "--config", "~no_such_user_1596/stm_proxy.json"])
+
+    _assert_refused_json(result, "init")
 
 
 def test_init_resume_without_config_is_refused(files, monkeypatch):

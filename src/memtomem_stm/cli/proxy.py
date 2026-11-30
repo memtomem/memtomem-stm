@@ -7201,7 +7201,9 @@ def _init_resumes_named_config(kwargs: dict[str, Any]) -> bool:
     try:
         # The same normalization init applies before its own exists() check.
         return Path(config_path).expanduser().resolve().exists()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
+        # ``~unknown_user`` raises RuntimeError, an embedded NUL ValueError:
+        # not a file to resume, so the guard decides.
         return False
 
 
