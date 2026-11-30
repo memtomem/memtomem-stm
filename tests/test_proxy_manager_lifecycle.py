@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -2019,6 +2020,389 @@ class TestOwnerCancelledDuringUnwind:
         assert owner.close_requested.is_set()
         assert mgr._connections == {}
         assert transport.exited
+
+
+def _raising(make_error):
+    """An exit callback that raises a fresh ``make_error()``, recording it."""
+    raised: list[BaseException] = []
+
+    async def unwind() -> None:
+        error = make_error()
+        raised.append(error)
+        raise error
+
+    unwind.raised = raised  # type: ignore[attr-defined]
+    return unwind
+
+
+def _injected_resources(callback) -> _RetiredConnectionResources:
+    """Owner-less resources whose stack unwinds through *callback*."""
+    stack = contextlib.AsyncExitStack()
+    stack.push_async_callback(callback)
+    return _RetiredConnectionResources(
+        owner=None, stack=stack, config=UpstreamServerConfig(prefix="docs")
+    )
+
+
+def _traceback_depth(exc: BaseException) -> int:
+    depth = 0
+    tb = exc.__traceback__
+    while tb is not None:
+        depth += 1
+        tb = tb.tb_next
+    return depth
+
+
+class TestInjectedStackUnwindFailure:
+    """A legacy/injected connection's stack unwind is classified the way the
+    owner's cleanup error is: a non-``Exception`` failure is a failed close for
+    the caller, never a raw cancellation or group that passes every ``except
+    Exception`` in the caller's teardown (#1618)."""
+
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            asyncio.CancelledError,
+            lambda: BaseExceptionGroup("g", [asyncio.CancelledError()]),
+            lambda: BaseExceptionGroup(
+                "outer", [BaseExceptionGroup("inner", [asyncio.CancelledError()])]
+            ),
+        ],
+        ids=["bare", "group", "nested"],
+    )
+    async def test_a_cancelled_unwind_is_a_connection_error(self, make_error):
+        callback = _raising(make_error)
+        resources = _injected_resources(callback)
+
+        with pytest.raises(ConnectionError) as raised:
+            await ProxyManager._close_connection_resources(resources)
+
+        assert str(raised.value) == "upstream connection unwind was cancelled"
+        (error,) = callback.raised
+        if isinstance(error, BaseExceptionGroup):
+            assert raised.value.__cause__ is error
+        else:
+            # The unwind task ended cancelled; a cancelled task does not keep
+            # the original object for every read, so only the type is pinned.
+            assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            lambda: BaseExceptionGroup("g", [asyncio.CancelledError(), ValueError("boom")]),
+            lambda: BaseExceptionGroup(
+                "outer",
+                [BaseExceptionGroup("inner", [asyncio.CancelledError()]), ValueError("boom")],
+            ),
+            GeneratorExit,
+        ],
+        ids=["mixed-group", "nested-mixed-group", "generator-exit"],
+    )
+    async def test_any_other_non_exception_unwind_is_a_connection_error(self, make_error):
+        callback = _raising(make_error)
+        resources = _injected_resources(callback)
+
+        with pytest.raises(ConnectionError) as raised:
+            await ProxyManager._close_connection_resources(resources)
+
+        assert str(raised.value) == "upstream connection unwind failed"
+        assert raised.value.__cause__ is callback.raised[0]
+
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            lambda: RuntimeError("close failed"),
+            lambda: ExceptionGroup("g", [ValueError("boom")]),
+            lambda: BaseExceptionGroup("g", [asyncio.CancelledError(), KeyboardInterrupt()]),
+            lambda: BaseExceptionGroup(
+                "outer", [ValueError("boom"), BaseExceptionGroup("inner", [SystemExit(1)])]
+            ),
+        ],
+        ids=[
+            "exception",
+            "exception-group",
+            "group-with-keyboard-interrupt",
+            "nested-group-with-system-exit",
+        ],
+    )
+    async def test_any_other_unwind_failure_is_raised_as_is(self, make_error):
+        # A bare ``KeyboardInterrupt``/``SystemExit`` raised in a task escapes
+        # through the event loop itself; its pass-through is pinned on the
+        # classifier below.
+        callback = _raising(make_error)
+        resources = _injected_resources(callback)
+
+        with pytest.raises(BaseException) as raised:
+            await ProxyManager._close_connection_resources(resources)
+
+        assert raised.value is callback.raised[0]
+
+    @pytest.mark.parametrize(
+        "error",
+        [KeyboardInterrupt(), SystemExit(1), RuntimeError("close failed")],
+        ids=["keyboard-interrupt", "system-exit", "exception"],
+    )
+    def test_a_process_exit_or_exception_is_not_wrapped(self, error):
+        from memtomem_stm.proxy import manager as manager_mod
+
+        assert manager_mod._unwind_failure_wrapper(error) is None
+
+    async def test_a_repeated_close_raises_the_same_failure_without_growing(self):
+        callback = _raising(lambda: RuntimeError("close failed"))
+        resources = _injected_resources(callback)
+
+        raised: list[BaseException] = []
+        for _ in range(4):
+            with pytest.raises(RuntimeError) as info:
+                await ProxyManager._close_connection_resources(resources)
+            raised.append(info.value)
+
+        assert all(exc is callback.raised[0] for exc in raised)
+        assert len(callback.raised) == 1
+        depths = []
+        for _ in range(3):
+            with pytest.raises(RuntimeError) as info:
+                await ProxyManager._close_connection_resources(resources)
+            depths.append(_traceback_depth(info.value))
+        assert depths == [depths[0]] * 3
+
+    def test_a_retry_reads_a_task_finished_in_a_closed_loop(self):
+        callback = _raising(lambda: RuntimeError("close failed"))
+        resources = _injected_resources(callback)
+
+        async def close() -> BaseException:
+            with pytest.raises(RuntimeError) as info:
+                await ProxyManager._close_connection_resources(resources)
+            return info.value
+
+        first = asyncio.run(close())
+        # The unwind task belongs to the loop ``asyncio.run`` has now closed.
+        second = asyncio.run(close())
+
+        assert first is second is callback.raised[0]
+
+    def test_a_close_from_another_loop_refuses_a_pending_unwind_instead_of_hanging(self):
+        gate = asyncio.Event()
+
+        async def slow_close() -> None:
+            await gate.wait()
+
+        resources = _injected_resources(slow_close)
+
+        async def start_unwind() -> None:
+            caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+            await asyncio.sleep(0.05)
+            caller.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await caller
+
+        first_loop = asyncio.new_event_loop()
+        try:
+            first_loop.run_until_complete(start_unwind())
+            unwind = resources.stack_close
+            assert unwind is not None and not unwind.done()
+
+            async def close_elsewhere() -> None:
+                await asyncio.wait_for(ProxyManager._close_connection_resources(resources), 5)
+
+            # The unwind is pending on the stopped first loop.
+            with pytest.raises(RuntimeError, match="another event loop"):
+                asyncio.run(close_elsewhere())
+        finally:
+            try:
+                pending = resources.stack_close
+                if pending is not None:
+                    gate.set()
+                    first_loop.run_until_complete(asyncio.wait({pending}))
+            finally:
+                first_loop.close()
+
+    async def test_a_cancelled_caller_gets_its_cancellation_and_the_unwind_finishes(self):
+        gate = asyncio.Event()
+        calls = 0
+
+        async def slow_close() -> None:
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+
+        resources = _injected_resources(slow_close)
+        caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+        await asyncio.sleep(0.05)
+        assert resources.stack_close is not None
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert caller.cancelled()
+
+        assert not resources.stack_close.done()
+        gate.set()
+        await asyncio.wait_for(ProxyManager._close_connection_resources(resources), 5)
+        assert calls == 1
+
+    @pytest.mark.parametrize("cancel_while_running", [True, False], ids=["mid-unwind", "at-end"])
+    async def test_a_cancelled_caller_leaves_no_raw_failure_for_asyncio_to_log(
+        self, cancel_while_running
+    ):
+        """A caller cancelled before it reads a failed unwind may never retry;
+        asyncio must not then log the raw failure (which can carry the
+        upstream's credentials) past the callers' redaction."""
+        loop = asyncio.get_running_loop()
+        reported: list[dict] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        try:
+            gate = asyncio.Event()
+
+            async def failing_close() -> None:
+                await gate.wait()
+                raise RuntimeError("close failed for https://user:secret-token@host/")
+
+            resources = _injected_resources(failing_close)
+            caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+            await asyncio.sleep(0.05)
+            unwind = resources.stack_close
+            assert unwind is not None
+            if cancel_while_running:
+                caller.cancel()
+                gate.set()
+            else:
+                # The unwind fails, then the caller is cancelled before it
+                # resumes to read the outcome.
+                unwind.add_done_callback(lambda _t: caller.cancel())
+                gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            await asyncio.wait({unwind})
+            assert not unwind.cancelled()
+
+            # The finished caller no longer holds the unwind; drop the rest.
+            del unwind, resources
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert reported == []
+
+    async def test_a_caller_with_a_stale_cancel_count_gets_the_failed_close(self):
+        """A caller that caught an earlier cancellation without ``uncancel()``
+        still has ``cancelling() > 0``; the unwind's own cancellation is still
+        the failed close, not the caller's."""
+        resources = _injected_resources(_raising(asyncio.CancelledError))
+
+        async def caller() -> BaseException:
+            current = asyncio.current_task()
+            assert current is not None
+            current.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            assert current.cancelling() == 1
+            with pytest.raises(ConnectionError) as raised:
+                await ProxyManager._close_connection_resources(resources)
+            return raised.value
+
+        error = await asyncio.create_task(caller())
+
+        assert str(error) == "upstream connection unwind was cancelled"
+
+    async def test_a_caller_cancelled_and_uncancelled_as_the_unwind_ends_gets_its_cancellation(
+        self,
+    ):
+        """The unwind ends cancelled at the moment the parked caller is
+        cancelled and uncancelled again (``cancelling() == 0``): what reaches
+        the caller is its own cancellation, not a failed close."""
+        gate = asyncio.Event()
+
+        async def cancelled_close() -> None:
+            await gate.wait()
+            raise asyncio.CancelledError("the unwind's own")
+
+        resources = _injected_resources(cancelled_close)
+        assert resources.stack is not None
+        unwind = asyncio.create_task(resources.stack.aclose())
+        resources.stack_close = unwind
+
+        async def caller_body() -> str:
+            try:
+                await ProxyManager._close_connection_resources(resources)
+            except asyncio.CancelledError as exc:
+                return str(exc)
+            return "returned"
+
+        caller = asyncio.create_task(caller_body())
+
+        def cancel_and_uncancel(_task: asyncio.Task[None]) -> None:
+            caller.cancel("the caller's")
+            caller.uncancel()
+
+        # Registered before the caller starts waiting, so it runs first.
+        unwind.add_done_callback(cancel_and_uncancel)
+        await asyncio.sleep(0.05)
+        assert not caller.done()
+
+        gate.set()
+
+        assert await caller == "the caller's"
+        assert unwind.cancelled()
+
+    async def test_stop_runs_to_the_end_after_a_failed_injected_unwind(self):
+        cfg = UpstreamServerConfig(prefix="docs")
+        mgr = _make_manager(servers={"docs": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        callback = _raising(
+            lambda: BaseExceptionGroup("g", [asyncio.CancelledError(), OSError("pipe broke")])
+        )
+        stack = contextlib.AsyncExitStack()
+        stack.push_async_callback(callback)
+        mgr._connections["docs"] = UpstreamConnection(
+            name="docs", config=cfg, session=AsyncMock(), tools=[], stack=stack
+        )
+
+        await mgr.stop()
+
+        assert len(callback.raised) == 1
+        assert mgr._connections == {}
+
+    async def test_a_failed_retired_unwind_is_kept_and_retried_by_stop(self):
+        cfg = UpstreamServerConfig(prefix="docs")
+        mgr = _make_manager(servers={"docs": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        callback = _raising(
+            lambda: BaseExceptionGroup("g", [asyncio.CancelledError(), OSError("pipe broke")])
+        )
+        resources = _injected_resources(callback)
+        conn = UpstreamConnection(name="docs", config=cfg, session=AsyncMock(), tools=[])
+        mgr._connections["docs"] = conn
+        conn.retired_resources[0] = resources
+        conn.active_calls[0] = 1
+        conn.reconnect_generation = 1
+
+        mgr._release_connection_session(conn, 0)
+        retire_task = conn.retiring_tasks[0]
+        await asyncio.wait({retire_task})
+
+        # The retirement contained the failure and kept the resources.
+        assert retire_task.exception() is None
+        assert conn.retired_resources == {0: resources}
+        assert conn.retiring_tasks == {}
+        unwind = resources.stack_close
+        assert unwind is not None and unwind.done()
+
+        closed: list[object] = []
+        real_close = ProxyManager._close_connection_resources
+
+        async def spy(target) -> None:
+            closed.append(target)
+            await real_close(target)
+
+        with patch.object(mgr, "_close_connection_resources", side_effect=spy):
+            await mgr.stop()
+
+        assert resources in closed
+        assert resources.stack_close is unwind
+        assert len(callback.raised) == 1
+        assert mgr._connections == {}
 
 
 # ── tool name overflow (#261 → exposure-time enforcement via #465) ──────

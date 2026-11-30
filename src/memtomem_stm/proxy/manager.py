@@ -583,18 +583,43 @@ class _UpstreamConnectionOwner:
         failure = self.cleanup_error
         if failure is None:
             return
-        if isinstance(failure, Exception) or _carries_process_exit(failure):
+        wrapper = _unwind_failure_wrapper(failure)
+        if wrapper is None:
             raise failure
-        # Any other ``BaseException`` — the owner's own cancellation, raised out
-        # of its unwind when a signalled shutdown cancels the owner tasks
-        # (#1568), or a group mixing that cancellation with a real error
-        # (#1572) — is not the caller's: re-raised here it would pass every
-        # ``except Exception`` in the caller's teardown and cut it short.
-        # Report it as the failed close it is, as the cancelled-``ready``
-        # branch of ``_establish_connection`` does with a cleanup error.
-        if is_only_cancellation(failure):
-            raise ConnectionError("upstream connection unwind was cancelled") from failure
-        raise ConnectionError("upstream connection unwind failed") from failure
+        raise wrapper from failure
+
+
+def _unwind_failure_wrapper(failure: BaseException) -> ConnectionError | None:
+    """The failed close to raise for an unwind *failure*, or None to raise it as is.
+
+    An ``Exception`` is already what the caller's teardown catches, and a
+    ``KeyboardInterrupt`` or ``SystemExit`` (``_carries_process_exit``) must
+    reach the process. Any other ``BaseException`` — the unwind's own
+    cancellation, raised out of it when a signalled shutdown cancels the task
+    running it (#1568), or a group mixing that cancellation with a real error
+    (#1572) — is not the caller's: re-raised as is it would pass every
+    ``except Exception`` in the caller's teardown and cut it short. It is
+    reported as the failed close it is, as the cancelled-``ready`` branch of
+    ``_establish_connection`` does with a cleanup error. The owner's unwind and
+    an injected connection's stack unwind are read by this same rule (#1618).
+    """
+    if isinstance(failure, Exception) or _carries_process_exit(failure):
+        return None
+    if is_only_cancellation(failure):
+        return ConnectionError("upstream connection unwind was cancelled")
+    return ConnectionError("upstream connection unwind failed")
+
+
+def _retrieve_unwind_failure(task: asyncio.Task[None]) -> None:
+    """Mark a finished stack unwind's failure as retrieved.
+
+    A caller cancelled before it reads the outcome may never come back for it.
+    asyncio would then log the raw failure ("Task exception was never
+    retrieved") past the redaction every caller applies to it; the failure is
+    still read and raised, by the same rule, on every close of the resources.
+    """
+    if not task.cancelled():
+        task.exception()
 
 
 def _carries_process_exit(exc: BaseException) -> bool:
@@ -2710,6 +2735,7 @@ class ProxyManager:
         shielded owner task; the legacy/injected stack gets the same treatment
         here, because ``AsyncExitStack.aclose()`` pops a callback before
         awaiting it and a retry would otherwise unwind an emptied stack (#963).
+        Both paths report a failed unwind by ``_unwind_failure_wrapper``.
         """
         if resources.owner is not None:
             await resources.owner.close()
@@ -2722,10 +2748,38 @@ class ProxyManager:
             # cancels those, and this task exists to survive exactly that
             # cancellation and finish the unwind.
             task = asyncio.create_task(resources.stack.aclose())
+            task.add_done_callback(_retrieve_unwind_failure)
             resources.stack_close = task
-        # A failure stays failed: awaiting a done task re-raises its exception,
-        # so every retry sees the same outcome instead of a fresh empty unwind.
-        await asyncio.shield(task)
+        if not task.done():
+            if task.get_loop() is not asyncio.get_running_loop():
+                # ``wait`` would park on a task whose loop may never run again;
+                # refuse, as awaiting a future of another loop does.
+                raise RuntimeError("upstream connection unwind is running on another event loop")
+            # Waiting is kept apart from reading the outcome: ``wait`` does not
+            # cancel the unwind, and a cancellation of this caller is raised
+            # here and only here. A ``CancelledError`` out of ``shield`` could
+            # be either the caller's or the unwind's own, and the caller's
+            # ``cancelling()`` count cannot tell them apart.
+            await asyncio.wait({task})
+        # A failure stays failed: the task keeps its outcome, so every retry
+        # sees the same one instead of a fresh empty unwind.
+        if task.cancelled():
+            # The unwind itself ended cancelled (a signalled shutdown can cancel
+            # the task running it), not this caller: a failed close, as for an
+            # owner.
+            try:
+                task.result()
+            except asyncio.CancelledError as cancelled:
+                raise ConnectionError("upstream connection unwind was cancelled") from cancelled
+        failure = task.exception()
+        if failure is None:
+            return
+        wrapper = _unwind_failure_wrapper(failure)
+        if wrapper is not None:
+            raise wrapper from failure
+        # ``result()`` re-raises with the traceback the task stored, so a
+        # repeated close does not grow it the way ``raise failure`` would.
+        task.result()
 
     @staticmethod
     def _ingest_tool_listing(name: str, tools: Iterable[Any]) -> tuple[list[Any], int]:

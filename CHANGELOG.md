@@ -145,6 +145,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Closing an upstream connection that was handed to the proxy manager with its
+  own `stack` (library callers and tests; the connections STM opens itself are
+  owner-managed and were already covered by #1568 and #1572) now reports an
+  unwind that fails with anything other than an `Exception` — it ended
+  cancelled, a group mixing cancellation with a real error, `GeneratorExit` — as
+  a failed close (`ConnectionError`) (issue #1618). It used to re-raise that
+  failure as is, which passed the `except Exception` guards in `stop()`, the
+  double-start guard, reconnect and retirement and cut them short. An ordinary
+  exception and a `KeyboardInterrupt` or `SystemExit`, alone or in a group, are
+  still raised as is. A close whose caller is cancelled no longer leaves the
+  unwind's failure for asyncio to log unredacted ("exception in shielded future"
+  or "Task exception was never retrieved"); a later close of the same
+  connection still raises it. A close while that unwind is still running on
+  another event loop raises `RuntimeError`, as before.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and
