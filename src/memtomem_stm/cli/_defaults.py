@@ -44,13 +44,12 @@ def resolve_cli_config_path(
     The returned path is the raw string: every use site already expands with
     ``Path(...).expanduser().resolve()``, matching how the env value arrives
     (see ``stm_config_for_cli``). A present-but-EMPTY env value falls back to
-    the default: pydantic coerces ``""`` to ``Path(".")``, which the server's
-    file load degrades on (a directory is never a readable config), while a
-    CLI command needs a concrete file target — resolving it to the working
-    directory made every file-loading command crash on a directory and let
-    ``register`` serialize one. A non-string value (a JSON payload's number,
-    say) also falls through: the server rejects that environment at startup,
-    and the CLI keeps its pre-#848 target rather than inventing one.
+    the default, as if it were unset. Settings reads it the same way
+    (``drop_empty_env_config_path``, #1624), so the server loads the same file;
+    the overlay this reads has already dropped it. A non-string value (a JSON
+    payload's number, say) also falls through: the server rejects that
+    environment at startup, and the CLI keeps its pre-#848 target rather than
+    inventing one.
 
     *overlay* is a ``collect_proxy_env_overrides()`` result the caller also
     reads, so the environment is resolved, and a rejected payload warned

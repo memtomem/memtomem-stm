@@ -38,11 +38,8 @@ class TestResolveCliConfigPath:
     def test_present_but_empty_env_falls_back_to_the_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Pydantic coerces "" to Path("."), which the server's file load
-        # degrades on — a directory is never a readable config. Resolving the
-        # CLI to the working directory made every file-loading command crash
-        # on a directory (and let register serialize one), so an empty value
-        # keeps the pre-#848 target.
+        # An empty value reads as unset, here and in settings (#1624), so the
+        # CLI and the server name the same default file.
         monkeypatch.setenv(_CONFIG_PATH_ENV, "")
         resolved = resolve_cli_config_path(None)
         assert resolved.path == str(DEFAULT_PROXY_CONFIG)

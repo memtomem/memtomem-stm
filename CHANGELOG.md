@@ -152,6 +152,18 @@ changes inline only. See the deprecation policy in
   `cannot read policy bundle <path>: [Errno 22] not a regular file`. A device
   such as `/dev/null` used to be read and then rejected as malformed JSON; it is
   now refused without being opened.
+- An empty `MEMTOMEM_STM_PROXY__CONFIG_PATH` now reads as unset in the server
+  too, as it already did in `mms` (issue #1624). Settings used to turn it into
+  the working directory, so the server never loaded the file that `mms add`,
+  `mms gateway mode --apply` and the other commands write. The same holds for
+  `"config_path": ""` in a `MEMTOMEM_STM_PROXY` payload. A `--config ""` flag
+  and a `config_path` stored in the config file are unchanged.
+  **Behavior change**: a server started with the empty value used to try the
+  working directory, log `IsADirectoryError` and start without a config file.
+  It now looks for `~/.memtomem/stm_proxy.json` instead. When that file is
+  missing or does not load, startup continues as it did before without a file.
+  A settings validation failure still stops startup before the main file load
+  (upstream-server completion may already have read the file by then).
 - Commands that write `stm_proxy.json` no longer write while the bare
   `MEMTOMEM_STM_PROXY` variable is rejected (not valid JSON, a JSON value other
   than an object or `null`, or nested too deeply), and `mms stats` reports
@@ -641,9 +653,24 @@ changes inline only. See the deprecation policy in
   text, and a truncation warning in the log; the guard now fires only when
   a block with text loses some or all of it. **Behavior change**: such a
   reply is now delivered without that notice and no longer logs the
-  warning; a reply that really is cut is unchanged. Replies the response
+  warning; a reply that really is cut is unchanged, except that the next
+  entry adds a newline to its joined text, before cleaning, when an empty
+  block sits at the cap. Replies the response
   cache stored with that notice are purged on its first successful open
   after the upgrade (cache key schema v9, issue #1540).
+- An empty text block now shapes the same whether or not the text blocks
+  before it exactly filled `max_upstream_chars` (#1630, issue #1541). Below the
+  cap an empty block was kept and the `"\n"` join gave it a separator; with
+  the cap exactly full it was skipped, so `["abc", ""]` shaped to `abc\n`
+  under a cap of 10 and to `abc` under a cap of 3. It is now kept in both
+  cases; no notice or warning is added, and a block with text after the cap
+  is still cut as before. **Behavior change**: only for a reply whose text
+  blocks reach the cap exactly and continue with an empty block, the joined
+  text, before cleaning, gains one newline per such block, and the sizes
+  recorded and shown from it (`original_chars`, on an upstream error also
+  `compressed_chars`, and the auto-index footer) count them, as they
+  already did below the cap. Rows an unreleased build wrote at cache key
+  schema v9 before this change are not purged.
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`
