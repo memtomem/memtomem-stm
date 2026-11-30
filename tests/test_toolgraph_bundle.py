@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
@@ -1076,6 +1078,178 @@ def test_invalid_startup_fails_strict_but_review_degrades(tmp_path):
     status = review.get_toolgraph_status()
     assert status["degraded"] is True
     assert status["withholding_all"] is None
+
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _bounded(call):
+    """Run *call* in a daemon thread; a call that blocks fails instead of hanging."""
+    outcome: list[BaseException | object] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular bundle path"
+    assert len(outcome) == 1
+    return outcome[0]
+
+
+def _load(path: Path):
+    return toolgraph_bundle_mod.load_policy_bundle(
+        path, expected_agent="stm-proxy", expected_profile="strict"
+    )
+
+
+def _assert_not_a_regular_file(outcome: object, path: Path) -> None:
+    # The refusal is a read failure (an OSError chained under the loader's own
+    # error), not a malformed document: an empty read of a FIFO with no writer
+    # would also fail JSON parsing, so the cause is what tells the two apart.
+    assert isinstance(outcome, PolicyBundleError), outcome
+    assert str(outcome).startswith(f"cannot read policy bundle {path}: ")
+    assert isinstance(outcome.__cause__, OSError)
+    assert outcome.__cause__.errno == errno.EINVAL
+
+
+@_needs_fifo
+def test_a_fifo_at_the_bundle_path_is_refused_instead_of_blocking(tmp_path):
+    # #1622: read_bytes() on a FIFO with no writer blocks in open().
+    path = tmp_path / "policy-bundle.json"
+    os.mkfifo(path)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+
+
+@_needs_fifo
+def test_a_fifo_bundle_fails_strict_startup_and_degrades_review(tmp_path):
+    # What `gateway mode strict` predicts: strict refuses to start.
+    strict, strict_path, _ = _manager(tmp_path / "strict")
+    strict_path.parent.mkdir(parents=True)
+    os.mkfifo(strict_path)
+    outcome = _bounded(lambda: strict._refresh_toolgraph_bundle(force=True, startup=True))
+    assert isinstance(outcome, ToolgraphStartupError), outcome
+    assert "Invalid Toolgraph policy bundle" in str(outcome)
+
+    review, review_path, _ = _manager(tmp_path / "review", profile=ExposureProfile.REVIEW)
+    review_path.parent.mkdir(parents=True)
+    os.mkfifo(review_path)
+    assert _bounded(lambda: review._refresh_toolgraph_bundle(force=True, startup=True)) is None
+    status = review.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX character device")
+def test_a_device_at_the_bundle_path_is_refused_without_being_opened(monkeypatch):
+    # The type is checked before the open, so a device already in place is
+    # never opened at all (its open() could block or have side effects).
+    device = Path(os.devnull)
+    real_open = os.open
+    opened: list[str] = []
+
+    def _spy(file, *args, **kwargs):
+        if os.fspath(file) == os.fspath(device):
+            opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy)
+    _assert_not_a_regular_file(_bounded(lambda: _load(device)), device)
+    assert opened == []
+
+
+def _swap_on_open(monkeypatch, path: Path, replace) -> list[int]:
+    """Replace *path* by ``replace(path)`` just before its first ``os.open``.
+
+    Models a swap that lands after the loader's type check and before its open:
+    only the check of the opened descriptor can refuse it. Returns the fds the
+    real ``os.open`` handed out for *path*, so a test can tell the hook ran.
+    """
+    real_open = os.open
+    fds: list[int] = []
+
+    def _hook(file, *args, **kwargs):
+        if os.fspath(file) != os.fspath(path):
+            return real_open(file, *args, **kwargs)
+        if not fds:
+            path.unlink()
+            replace(path)
+        fd = real_open(file, *args, **kwargs)
+        fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", _hook)
+    return fds
+
+
+@_needs_fifo
+def test_a_fifo_swapped_in_after_the_type_check_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    fds = _swap_on_open(monkeypatch, path, os.mkfifo)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+    assert len(fds) == 1, "the swap did not run"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="opening a directory is POSIX-only")
+def test_a_directory_swapped_in_after_the_type_check_closes_its_descriptor(tmp_path, monkeypatch):
+    # The fd check refuses the directory; the refusal must still close the fd
+    # it opened, or every rejected retry leaks one.
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    fds = _swap_on_open(monkeypatch, path, os.mkdir)
+    # Counted at the call rather than probed afterwards with fstat(): once the
+    # fd is closed its number can be reused, and a probe would then see an
+    # open fd that is not the loader's.
+    real_close = os.close
+    closes: list[int] = []
+
+    def _close_spy(fd: int) -> None:
+        if fds and fd == fds[0]:
+            closes.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", _close_spy)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+    assert len(fds) == 1, "the swap did not run"
+    assert closes == fds, "the directory's descriptor was not closed exactly once"
+
+
+def test_a_failing_fdopen_still_closes_the_descriptor(tmp_path, monkeypatch):
+    # os.fdopen() can raise before it owns the fd (measured: IsADirectoryError
+    # on a directory's fd, with the fd left open), so the loader closes the fd
+    # itself rather than leaving that to the file object.
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    real_open, real_close = os.open, os.close
+    opened: list[int] = []
+    closes: list[int] = []
+
+    def _open_spy(file, *args, **kwargs):
+        fd = real_open(file, *args, **kwargs)
+        if os.fspath(file) == os.fspath(path):
+            opened.append(fd)
+        return fd
+
+    def _close_spy(fd: int) -> None:
+        if fd in opened:
+            closes.append(fd)
+        real_close(fd)
+
+    def _failing_fdopen(*args, **kwargs):
+        raise OSError(errno.EIO, "injected fdopen failure")
+
+    monkeypatch.setattr(os, "open", _open_spy)
+    monkeypatch.setattr(os, "close", _close_spy)
+    monkeypatch.setattr(os, "fdopen", _failing_fdopen)
+    with pytest.raises(PolicyBundleError, match="injected fdopen failure"):
+        _load(path)
+    assert len(opened) == 1
+    assert closes == opened
 
 
 def test_unexpected_refresh_error_fails_strict_but_review_degrades(tmp_path, monkeypatch):

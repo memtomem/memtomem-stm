@@ -13,6 +13,15 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `mms try` runs a local issue thread through direct MCP and through STM, verifies
+  its decision and evidence, and reports text sizes including follow-ups.
+- A single-server guided import previews the destination and prefix, asks for
+  confirmation in a terminal, then prints
+  client-specific registration, a first lookup, verification and rollback.
+- `mms stats --week` shows per-tool activity for the last seven UTC dates and
+  native hook observations. With read telemetry enabled, successful selective
+  follow-ups now increment a local daily per-tool count.
+
 - The Toolgraph policy gateway guide adds a section on giving each agent role
   its own tool set: one bundle, config file and STM registration per role. It
   says that the registration, not the caller, carries the role, and which STM
@@ -131,6 +140,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A Toolgraph policy bundle path that names a FIFO, a device or another
+  non-regular file is now refused instead of read (issue #1622). With a FIFO
+  that had no writer, strict startup, `mms gateway status` and
+  `mms gateway explain` blocked and did not return, while `gateway mode strict`
+  warned that strict mode would refuse to start.
+  **Behavior change**: such a path is now rejected like an unreadable bundle.
+  Strict refuses to start (and withholds every tool on a live reload), review
+  degrades, `gateway status` reports it invalid, and `gateway explain` fails
+  with `bundle_unreadable`. The message reads
+  `cannot read policy bundle <path>: [Errno 22] not a regular file`. A device
+  such as `/dev/null` used to be read and then rejected as malformed JSON; it is
+  now refused without being opened.
 - An empty `MEMTOMEM_STM_PROXY__CONFIG_PATH` now reads as unset in the server
   too, as it already did in `mms` (issue #1624). Settings used to turn it into
   the working directory, so the server never loaded the file that `mms add`,
@@ -620,9 +641,24 @@ changes inline only. See the deprecation policy in
   text, and a truncation warning in the log; the guard now fires only when
   a block with text loses some or all of it. **Behavior change**: such a
   reply is now delivered without that notice and no longer logs the
-  warning; a reply that really is cut is unchanged. Replies the response
+  warning; a reply that really is cut is unchanged, except that the next
+  entry adds a newline to its joined text, before cleaning, when an empty
+  block sits at the cap. Replies the response
   cache stored with that notice are purged on its first successful open
   after the upgrade (cache key schema v9, issue #1540).
+- An empty text block now shapes the same whether or not the text blocks
+  before it exactly filled `max_upstream_chars` (#1630, issue #1541). Below the
+  cap an empty block was kept and the `"\n"` join gave it a separator; with
+  the cap exactly full it was skipped, so `["abc", ""]` shaped to `abc\n`
+  under a cap of 10 and to `abc` under a cap of 3. It is now kept in both
+  cases; no notice or warning is added, and a block with text after the cap
+  is still cut as before. **Behavior change**: only for a reply whose text
+  blocks reach the cap exactly and continue with an empty block, the joined
+  text, before cleaning, gains one newline per such block, and the sizes
+  recorded and shown from it (`original_chars`, on an upstream error also
+  `compressed_chars`, and the auto-index footer) count them, as they
+  already did below the cap. Rows an unreleased build wrote at cache key
+  schema v9 before this change are not purged.
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`
