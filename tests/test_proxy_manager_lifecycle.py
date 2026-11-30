@@ -2205,8 +2205,11 @@ class TestInjectedStackUnwindFailure:
             async def close_elsewhere() -> None:
                 await asyncio.wait_for(ProxyManager._close_connection_resources(resources), 5)
 
-            # The unwind is pending on the stopped first loop.
-            with pytest.raises(RuntimeError, match="another event loop"):
+            # The unwind is pending on the stopped first loop. Refusing at once
+            # is the contract; ``shield()`` refused with asyncio's own message.
+            with pytest.raises(
+                RuntimeError, match="another event loop|attached to a different loop"
+            ):
                 asyncio.run(close_elsewhere())
         finally:
             try:
