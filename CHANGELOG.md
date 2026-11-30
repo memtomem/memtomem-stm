@@ -145,6 +145,19 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A background task that fails now logs its failure without a traceback
+  (issue #1644). The `Background <stage> task failed for <server>/<tool>`
+  warning used to attach one, and a traceback can include the messages of an
+  exception and of an exception group's members; a transport error's message
+  can quote a credentialed upstream URL. A background reconnect that ends in a
+  group holding a `KeyboardInterrupt` or `SystemExit` beside such an error is no
+  longer also raised from its done-callback into asyncio's exception handler,
+  which logged the group with its traceback.
+  **Behavior change**: that warning no longer carries a traceback (#498 added
+  one), and its message now shows the failure as the awaited paths' messages
+  do: the text of an error STM wrote itself (a policy denial, a lock timeout)
+  when there is one, otherwise the same fixed summary as before (the type,
+  and an HTTP status where there is one), capped at 500 characters.
 - Upstream connection setup no longer turns a `KeyboardInterrupt` or
   `SystemExit` raised while a cancelled setup is unwound into a connection
   error; it propagates, as it already does when a connection is closed

@@ -20,7 +20,9 @@ Categories, so a new site has a place to go:
   extractor unavailable;
 * LLM compression / extraction, auto-index / fact indexing, embedding scorer.
 
-Tracebacks (``exc_info``) are out of scope here (#1086): only the message.
+Tracebacks (``exc_info``) are out of scope here (#1086): only the message —
+except for the detached background-task callbacks, whose whole rendered record,
+traceback included, is checked (#1644).
 """
 
 from __future__ import annotations
@@ -397,6 +399,138 @@ async def test_background_task_failure_line(tmp_path, caplog):
     text = _messages(caplog)
     assert "Background auto_index task failed for srv/tool" in text
     _assert_clean(text, "HTTP 401 (HTTPStatusError)")
+    # A detached task has no caller to hand the exception to, so this line is
+    # its only report — and a traceback would repeat the message (#1644).
+    _assert_clean(_rendered(caplog), "HTTP 401 (HTTPStatusError)")
+
+
+async def test_background_task_failure_keeps_stm_text(tmp_path, caplog):
+    """The line shows a failure as the awaited paths do: STM's own text, capped.
+
+    ``exception_summary`` alone would reduce it to ``RuntimeError`` (#1644).
+    """
+    from memtomem_stm.proxy.manager import MAX_ERROR_MESSAGE_CHARS, _mark_safe_upstream_error
+
+    mgr = _manager(tmp_path)
+    pinned = "Upstream 'srv' deadline reached " + "x" * MAX_ERROR_MESSAGE_CHARS
+    error = RuntimeError(_URL)
+    _mark_safe_upstream_error(error, pinned)
+
+    async def _fail() -> None:
+        raise error
+
+    task = asyncio.ensure_future(_fail())
+    await asyncio.gather(task, return_exceptions=True)
+    with caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"):
+        mgr._on_background_task_done("auto_index", "srv", "tool", task)
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert message == (
+        f"Background auto_index task failed for srv/tool: {pinned[:MAX_ERROR_MESSAGE_CHARS]}"
+    )
+    _assert_clean(_rendered(caplog), "deadline reached")
+
+
+def _rendered(caplog: pytest.LogCaptureFixture) -> str:
+    """Every record as a handler prints it: message plus any traceback."""
+    formatter = logging.Formatter()
+    return "\n".join(formatter.format(r) for r in caplog.records)
+
+
+def _exit_group() -> BaseExceptionGroup:
+    """A process exit beside a transport error that quotes the canaries.
+
+    The shape ``_UpstreamConnectionOwner.close()`` lets through: a group that
+    carries a ``KeyboardInterrupt`` passes every ``except Exception`` (#1617).
+    """
+    return BaseExceptionGroup("unwind", [KeyboardInterrupt(), _http_error()])
+
+
+async def test_detached_reconnect_exit_group_is_redacted(tmp_path, caplog):
+    """A recovery task ending in a process-exit group is reported once, redacted.
+
+    Both done-callbacks see the task: the background one logs it, the recovery
+    one must not raise it into the loop's exception handler, whose default
+    logs the whole group with its traceback (#1644).
+    """
+    from unittest.mock import AsyncMock
+
+    from memtomem_stm.proxy.config import UpstreamServerConfig
+    from memtomem_stm.proxy.manager import UpstreamConnection
+
+    cfg = UpstreamServerConfig(prefix="s")
+    mgr = _manager(tmp_path, upstream_servers={"s": cfg})
+    conn = UpstreamConnection(name="s", config=cfg, session=AsyncMock(), tools=[])
+    mgr._connections["s"] = conn
+    failed_generation = conn.reconnect_generation
+    conn.unavailable_generation = failed_generation
+    group = _exit_group()
+
+    loop = asyncio.get_running_loop()
+    handled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: handled.append(context))
+    try:
+        with (
+            patch.object(mgr, "_reconnect_server", AsyncMock(side_effect=group)),
+            caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"),
+        ):
+            task = mgr._schedule_reconnect_for_next_call("s", cfg, "terminal failure")
+            assert task is not None
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert handled == [], [c.get("message") for c in handled]
+    # An awaiting caller still receives the failure itself.
+    assert outcome is group
+    reports = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Background ")]
+    assert reports == ["Background upstream_reconnect task failed for s/*: KeyboardInterrupt"]
+    _assert_clean(_rendered(caplog), "KeyboardInterrupt")
+    assert conn.recovery_task is None
+    assert conn.recovery_generation is None
+    assert conn.unavailable_generation == failed_generation
+
+
+async def test_recovery_callback_does_not_redeliver_a_bare_exit(tmp_path):
+    """A bare exit left the loop from the task's own step; the callback is quiet.
+
+    Raising it again from the callback would deliver it a second time when the
+    loop resumes for shutdown, and its context chain carries the transport
+    error. The stored exception stays on the task for awaiting callers (#1644).
+    """
+    from unittest.mock import AsyncMock
+
+    from memtomem_stm.proxy.config import UpstreamServerConfig
+    from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
+
+    cfg = UpstreamServerConfig(prefix="s")
+    conn = UpstreamConnection(name="s", config=cfg, session=AsyncMock(), tools=[])
+    try:
+        try:
+            raise _http_error()
+        except httpx.HTTPStatusError:
+            raise KeyboardInterrupt  # noqa: B904 - the implicit context is the point
+    except KeyboardInterrupt as caught:
+        exit_exc = caught
+    assert isinstance(exit_exc.__context__, httpx.HTTPStatusError)
+
+    future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    future.set_exception(exit_exc)
+    conn.recovery_task = future  # type: ignore[assignment]
+    conn.recovery_generation = 0
+    conn.unavailable_generation = 0
+
+    try:
+        ProxyManager._on_recovery_task_done(conn, 0, future)  # type: ignore[arg-type]
+    except KeyboardInterrupt:
+        # Fail as an assertion: an escaping KeyboardInterrupt would stop pytest.
+        pytest.fail("the recovery callback re-raised the stored exit")
+
+    assert conn.recovery_task is None
+    assert conn.recovery_generation is None
+    assert conn.unavailable_generation == 0
+    assert future.exception() is exit_exc
 
 
 async def test_extractor_unavailable_line(tmp_path, caplog):

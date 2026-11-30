@@ -2923,12 +2923,18 @@ class ProxyManager:
         conn.recovery_generation = None
         if task.cancelled():
             return
-        try:
-            recovered = task.result()
-        except Exception:
-            # Expected reconnect failures are contained and return False. Keep
-            # the unavailable marker on an unexpected escape too.
+        # Expected reconnect failures are contained and return False. Keep the
+        # unavailable marker on an unexpected escape too, and raise nothing of
+        # any class: what escapes a done-callback goes to the loop's exception
+        # handler, which logs it with its traceback — a group that holds a
+        # process exit beside a transport error would print that error's text
+        # (#1644). ``_on_background_task_done``, registered on every task
+        # ``_spawn_required_background`` starts, already reports the failure; a
+        # bare process exit already left the loop from the task's own step.
+        # Awaiting callers still receive the exception from the task.
+        if task.exception() is not None:
             return
+        recovered = task.result()
         if (
             recovered
             and conn.unavailable_generation == generation
@@ -3361,6 +3367,11 @@ class ProxyManager:
         unstructured "Task exception was never retrieved" warning at
         garbage-collection time. Cancellation during ``stop()`` is expected and
         is not logged.
+
+        The failure is logged as ``_safe_error_text`` gives it, with no
+        traceback: a traceback can include ``Type: <message>`` for the exception
+        and for the members of an exception group, and that message can quote a
+        credentialed upstream URL (#1082, #1644).
         """
         self._background_tasks.discard(task)
         if stage == "tools_refresh" and self._tools_refresh_tasks.get(server) is task:
@@ -3385,8 +3396,7 @@ class ProxyManager:
                 stage,
                 server,
                 tool,
-                exception_summary(exc),
-                exc_info=exc,
+                _safe_error_text(exc),
             )
 
     async def stop(self) -> None:
