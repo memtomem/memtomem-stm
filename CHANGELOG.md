@@ -141,7 +141,8 @@ changes inline only. See the deprecation policy in
   working directory, log `IsADirectoryError` and start without a config file.
   It now looks for `~/.memtomem/stm_proxy.json` instead. When that file is
   missing or does not load, startup continues as it did before without a file.
-  A settings validation failure still stops startup before the file is read.
+  A settings validation failure still stops startup before the main file load
+  (upstream-server completion may already have read the file by then).
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle

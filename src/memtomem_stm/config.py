@@ -24,6 +24,7 @@ from pydantic_settings import (
 
 from memtomem_stm.cli.host_runtime import HOOK_FLAG_NAMES, active_hook_flags, hook_flags_scope
 from memtomem_stm.proxy.config import (
+    _PROXY_ENV_BARE,
     ProxyConfig,
     UpstreamServerCompletionSource,
     drop_empty_env_config_path,
@@ -891,12 +892,33 @@ class _EmptyEnvConfigPathAsUnset(PydanticBaseSettingsSource):
             return data
         cleaned = drop_empty_env_config_path(proxy)
         if cleaned is proxy:
-            return data  # nothing dropped, an explicit ``{}`` payload included
-        if not cleaned:
+            return data
+        if not cleaned and not self._other_proxy_vars():
             # The empty path was all the environment said about ``proxy``: no
             # block at all, as with the variable unset (``model_fields_set``).
             return {key: value for key, value in data.items() if key != "proxy"}
+        # Something else stated the block — a bare ``MEMTOMEM_STM_PROXY``
+        # payload, ``{}`` included, or another field — so it stays stated.
         return {**data, "proxy": cleaned}
+
+    def _other_proxy_vars(self) -> bool:
+        """Whether a variable other than a ``CONFIG_PATH`` spelling addresses ``proxy``.
+
+        Read from the wrapped source's own variables, which settings has already
+        lower-cased, so every spelling it honors is seen. A source that does not
+        expose them answers ``True``: keeping a stated block is the safe side.
+        """
+        env_vars = getattr(self._env_settings, "env_vars", None)
+        if not isinstance(env_vars, Mapping):
+            return True
+        block = _PROXY_ENV_BARE.lower()
+        path_var = f"{block}__config_path"
+        return any(
+            isinstance(name, str)
+            and name != path_var
+            and (name == block or name.startswith(f"{block}__"))
+            for name in env_vars
+        )
 
 
 class _HookFlagsOverEnv(PydanticBaseSettingsSource):

@@ -69,19 +69,35 @@ class TestSettingsBuild:
 
         assert STMConfig().proxy.config_path == DEFAULT
 
-    @pytest.mark.parametrize("env", EMPTY_SPELLINGS)
-    def test_an_empty_env_value_sets_nothing(self, home, monkeypatch, env):
+    @pytest.mark.parametrize("name", [FLAT, FLAT.lower()])
+    def test_an_empty_flat_value_sets_nothing(self, home, monkeypatch, name):
         """As if unset, to the letter: ``proxy`` is not even a stated field."""
         unset_fields = STMConfig().model_fields_set
-        _set(monkeypatch, env)
+        monkeypatch.setenv(name, "")
 
         assert STMConfig().model_fields_set == unset_fields
 
-    def test_an_explicit_empty_proxy_payload_is_kept(self, home, monkeypatch):
-        """``MEMTOMEM_STM_PROXY='{}'`` states the block; only a dropped path unstates it."""
-        monkeypatch.setenv(BARE, "{}")
+    @pytest.mark.parametrize(
+        "env",
+        [
+            pytest.param({BARE: "{}"}, id="empty-payload"),
+            pytest.param({BARE: "{}", FLAT: ""}, id="empty-payload-and-empty-flat"),
+            pytest.param({FLAT: "", FLAT.lower(): ""}, id="two-flat-spellings"),
+            pytest.param({BARE: '{"config_path": ""}'}, id="payload-with-empty-path"),
+            pytest.param(
+                {FLAT: "", "MEMTOMEM_STM_PROXY__CACHE__ENABLED": "false"}, id="another-field"
+            ),
+        ],
+    )
+    def test_a_block_something_else_states_stays_stated(self, home, monkeypatch, env):
+        """Only the empty flat path unstates ``proxy``. A bare payload — ``{}``
+        included — or another field states the block, and dropping the path must
+        not take that away. Two spellings of the path itself state nothing."""
+        _set(monkeypatch, env)
+        stated = "proxy" in STMConfig().model_fields_set
 
-        assert "proxy" in STMConfig().model_fields_set
+        assert stated is (env.keys() != {FLAT, FLAT.lower()})
+        assert STMConfig().proxy.config_path == DEFAULT
 
     def test_a_non_empty_env_value_still_wins(self, home, monkeypatch, tmp_path):
         """Positive control: only the empty value is dropped."""
