@@ -1131,22 +1131,32 @@ def test_a_null_surfacing_block_is_named_and_removing_it_gives_a_route(
     _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
 
 
+@pytest.mark.parametrize("hidden", ["bogus", "false"], ids=["invalid", "disabled"])
 def test_removing_a_null_block_says_it_applies_what_it_hid(
-    home, proxy_file, monkeypatch, tmp_path, no_direct_probe
+    home, proxy_file, monkeypatch, tmp_path, no_direct_probe, hidden
 ):
+    enabled = "MEMTOMEM_STM_SURFACING__ENABLED"
     monkeypatch.setenv(HOOK_GATE, "0")
     monkeypatch.setenv(STANDALONE_GATE, "true")
-    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__ENABLED", "bogus")
+    monkeypatch.setenv(enabled, hidden)
     monkeypatch.setenv(SURFACING_BLOCK, "null")
     _install(monkeypatch, LiveDaemons())
 
     row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
     assert _HIDDEN_SURFACING in row["next_action"], row
 
-    # The hidden sibling is invalid: the rerun reports the failure, not a route.
+    # The rerun names what the hidden sibling still needs, not a start command.
     monkeypatch.delenv(SURFACING_BLOCK)
     replayed = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
-    assert replayed["detail"].startswith("--measure-ltm result unavailable"), replayed
+    if hidden == "bogus":
+        assert replayed["detail"].startswith("--measure-ltm result unavailable"), replayed
+        return
+    assert (replayed["detail"], replayed["next_action"]) == (
+        "--measure-ltm did not run: surfacing is disabled",
+        "enable surfacing (surfacing.enabled, default true), then rerun",
+    ), replayed
+    monkeypatch.setenv(enabled, "true")
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
 
 
 def test_a_flat_false_and_a_payload_are_both_named(home, proxy_file, monkeypatch, tmp_path):
@@ -1297,8 +1307,9 @@ def test_the_no_daemon_branch_names_a_null_surfacing_block(
 
 
 def _hook_policy(flag: str, daemon_timeout: str) -> str:
-    """An installed command's words: every written form carries a daemon flag
-    (``host_runtime._policy_words``), so one without is not doctor's to read."""
+    """An installed command's explicit-policy words (``host_runtime._policy_words``):
+    a daemon flag, both deadlines and the persistence flag. The flagless form
+    ``--inherit-runtime-env`` writes carries no deadline to break the build."""
     policy = [flag, "--surfacing-timeout-seconds", "3"]
     policy += ["--daemon-timeout-seconds", daemon_timeout, "--no-persist-query-text"]
     return shlex.join(hook_command_words(hook_launcher(), "claude", policy))

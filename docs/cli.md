@@ -737,7 +737,9 @@ advice prints no path: it says, in words, to run the daemon command through
 The `--measure-ltm` warning that no daemon route exists names no daemon
 command, with or without `--config`: the hook's daemon and the standalone one
 are started differently, so after the settings it suggests, it asks you to
-rerun doctor, whose next run names the start command for the route you chose.
+rerun doctor. The next run names what the route you chose still needs: its
+start command, or a setting a removed `null` block was hiding (a
+`surfacing.enabled` of false, say).
 Without `--config` that is `mms doctor --measure-ltm`; with it,
 `mms doctor --measure-ltm --config <file>` (on Windows, or where it cannot
 display the path safely, it says to rerun with the same `--config`). Keep
