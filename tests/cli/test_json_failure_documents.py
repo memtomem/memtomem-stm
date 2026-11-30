@@ -297,9 +297,12 @@ def test_gateway_explain_json_fifo_bundle_is_unreadable(tmp_path):
     assert result.returncode == 1, result.stderr
     document = json.loads(result.stdout)
     assert document["action"] == "gateway-explain"
+    assert document["ok"] is False
     assert document["error"] == "bundle_unreadable"
     assert document["bundle_path"] == str(tmp_path / "bundle.json")
+    # The reason, not only the prefix: any other read failure shares the prefix.
     assert document["message"].startswith("cannot read policy bundle ")
+    assert document["message"].endswith(": [Errno 22] not a regular file")
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
@@ -313,6 +316,7 @@ def test_gateway_status_json_fifo_bundle_is_invalid(tmp_path):
     document = json.loads(result.stdout)
     assert document["valid"] is False
     assert document["error"].startswith("cannot read policy bundle ")
+    assert document["error"].endswith(": [Errno 22] not a regular file")
 
 
 def test_gateway_explain_json_unknown_tool_key(tmp_path):
