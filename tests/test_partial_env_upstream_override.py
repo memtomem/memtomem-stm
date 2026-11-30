@@ -26,6 +26,7 @@ from memtomem_stm.config import STMConfig, stm_config_for_cli
 from memtomem_stm.proxy.config import (
     ProxyConfig,
     collect_proxy_env_overrides,
+    draft_upstream_servers,
     env_var_hint_for_validation_error,
 )
 from memtomem_stm.server import _apply_proxy_file_config
@@ -659,3 +660,39 @@ class TestLogStmConfigFailure:
         assert record.getMessage() == (
             "invalid MEMTOMEM_STM_* configuration while resolving hook runtime policy"
         )
+
+
+class TestDraftUpstreamServers:
+    """``draft_upstream_servers`` stands in for a config not yet written (#1604)."""
+
+    ENV = "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__COMMAND"
+
+    def test_a_draft_completes_an_override_for_its_own_absent_path(self, tmp_path, monkeypatch):
+        absent = tmp_path / "absent.json"
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with draft_upstream_servers(absent, {"fake": FILE_SERVER}):
+            server = stm_config_for_cli(absent).proxy.upstream_servers["fake"]
+
+        assert server.command == "env-server"
+        assert server.prefix == "fk"
+
+    def test_a_draft_does_not_replace_another_paths_file(self, tmp_path, monkeypatch):
+        other = write_config(tmp_path, {"fake": {**FILE_SERVER, "prefix": "fromfile"}})
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with draft_upstream_servers(tmp_path / "absent.json", {"fake": FILE_SERVER}):
+            server = stm_config_for_cli(other).proxy.upstream_servers["fake"]
+
+        assert server.prefix == "fromfile"
+
+    def test_the_draft_is_gone_after_the_block(self, tmp_path, monkeypatch):
+        absent = tmp_path / "absent.json"
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with pytest.raises(RuntimeError):
+            with draft_upstream_servers(absent, {"fake": FILE_SERVER}):
+                raise RuntimeError("leaves the block by an exception")
+
+        with pytest.raises(ValidationError, match="prefix"):
+            stm_config_for_cli(absent)
