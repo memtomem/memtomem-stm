@@ -67,9 +67,17 @@ summarizes the proposed mode and bundle settings, with the agent from the file,
 and warns on stderr when `MEMTOMEM_STM_*` values in its environment set a field
 `mode` shows or writes (the two profile fields or `toolgraph.enabled`, `source`,
 `bundle_path`, `agent_id`), since those values take precedence over the file.
-It does not validate those values, the configuration or the bundle. `status --json`
-validates and identifies the exact artifact; `explain` shows one qualified
-tool decision without calling the upstream.
+It does not validate those values, the configuration or the bundle.
+`status --json` reports the policy source and switches. Only with
+`toolgraph.enabled` true and `toolgraph.source` `bundle` does it also check the
+bundle, even with the proxy disabled: `valid` is false, with an `error`, when
+the two profile fields differ (this error takes precedence over a path error,
+and the bundle's contents are not read), when the bundle path cannot be
+resolved or read, or when the bundle does not load for the configured agent and
+profile. A valid bundle is identified by `bundle_digest`, `graph_instance_id`
+and `graph_generation`, which appear only with `valid: true`; outside enabled
+bundle mode the report has no `valid` key. `explain` shows one qualified tool
+decision without calling the upstream.
 
 After `--apply`, `mode` reads the configuration the way the server starts and
 warns when `MEMTOMEM_STM_*` values override a field it wrote (the two profile
@@ -85,7 +93,9 @@ snapshot only if it has one. With the
 proxy disabled, these warnings say the startup consequence applies once it is
 enabled. A bundle path whose `~user` cannot be resolved is not named as a
 publish target. Outside `strict` the path is only expanded for display, not
-checked. It does not validate the bundle's contents; `status` does.
+checked. It does not validate the bundle's contents; `status` does when
+Toolgraph is enabled in bundle mode, the two profile fields match and the
+bundle path can be resolved and read.
 If the configuration cannot
 be read that way, `mode` says that overrides and the bundle were not checked.
 The write stands and the exit code is 0 in all of these cases. The answer is
