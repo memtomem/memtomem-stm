@@ -21,6 +21,11 @@ changes inline only. See the deprecation policy in
 - `mms stats --week` shows per-tool activity for the last seven UTC dates and
   native hook observations. With read telemetry enabled, successful selective
   follow-ups now increment a local daily per-tool count.
+- `mms init --help` and `mms register --help` now describe where `init` looks
+  for servers and mark `--mcp` as the older flag; `docs/cli.md` matches, and
+  its scripting examples use `--client`. (#1554)
+  **Behavior change**: the `--help` text changed; the command options,
+  defaults and behavior did not.
 
 - The Toolgraph policy gateway guide adds a section on giving each agent role
   its own tool set: one bundle, config file and STM registration per role. It
