@@ -76,9 +76,7 @@ and the bundle's contents are not read), when the bundle path cannot be
 resolved or read, or when the bundle does not load for the configured agent and
 profile. A valid bundle is identified by `bundle_digest`, `graph_instance_id`
 and `graph_generation`, which appear only with `valid: true`; outside enabled
-bundle mode the report has no `valid` key. A configuration that cannot be read
-the way the server starts gets the failure document instead of a report (see
-[the `--json` contract](../cli.md)). `explain` shows one qualified tool decision without calling
+bundle mode the report has no `valid` key. `explain` shows one qualified tool decision without calling
 the upstream.
 
 After `--apply`, `mode` reads the configuration the way the server starts and

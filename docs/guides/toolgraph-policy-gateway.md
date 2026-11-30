@@ -164,9 +164,8 @@ the client's environment. The session checks verify behavior, not which file was
 bundles with the same decisions pass them alike. To confirm the artifact,
 compare the bundle digest `stm_admin(action="proxy_health")` reports in the
 session (with the observability tools enabled, as in step 3) against the
-digest `mms gateway status --config <file>` prints. Run it with the
-registration's environment, and compare only when it reports a valid bundle
-(`valid: true` with `--json`); otherwise it prints no digest.
+digest `mms gateway status --config <file>` prints, which it does only for a
+valid bundle (`valid: true` with `--json`).
 
 After the restart, a strict registration advertises only the proxied tools its
 role's bundle makes eligible, a call to a name it does not advertise fails as
