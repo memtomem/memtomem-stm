@@ -131,6 +131,27 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor --measure-ltm` now names, when it finds no daemon route, every
+  variable in its environment that sets each `use_daemon` setting it offers
+  (`hook.use_daemon`, `surfacing.use_daemon`), and a `null` block that hides
+  them (issue #1565).
+  Following the old advice could change nothing: a `MEMTOMEM_STM_SURFACING=null`
+  hides the flat variable it asked to export, and a flat `false` outranks an
+  edited `MEMTOMEM_STM_HOOK` payload.
+  **Behavior change**: in the `ltm measurement` row's next action, each
+  `use_daemon` alternative reads `set <block>.use_daemon to true in <names>`,
+  on every platform. That replaces `export
+  MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
+  true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
+  It adds `remove <names> from the environment (its null hides every …__*
+  variable; removing it applies them), then` when a `null` block hides them,
+  and names the block's payload (`every spelling of the use_daemon key in
+  <name>`) only when the spelling of the block variable that settings keeps
+  holds the key. Without `--config` it ends in
+  ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
+  `docs/cli.md` says so. When doctor's build of the registered hook command fails,
+  the row names that build and the `env_overrides` row instead of offering
+  `hook.use_daemon`.
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
