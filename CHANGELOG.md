@@ -578,7 +578,7 @@ changes inline only. See the deprecation policy in
   cache stored with that notice are purged on its first successful open
   after the upgrade (cache key schema v9, issue #1540).
 - An empty text block now shapes the same whether or not the text blocks
-  before it exactly filled `max_upstream_chars` (issue #1541). Below the
+  before it exactly filled `max_upstream_chars` (#1630, issue #1541). Below the
   cap an empty block was kept and the `"\n"` join gave it a separator; with
   the cap exactly full it was skipped, so `["abc", ""]` shaped to `abc\n`
   under a cap of 10 and to `abc` under a cap of 3. It is now kept in both

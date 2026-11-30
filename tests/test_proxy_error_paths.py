@@ -808,6 +808,17 @@ class TestMaxUpstreamChars:
         assert shaped.original_text == "abc\n\nx\n" + self._NOTICE.format(cap=4)
         assert len(self._guard_warnings(caplog)) == 1
 
+    @pytest.mark.parametrize("texts", [["abcd", ""], ["abc", "b", ""]])
+    def test_shape_empty_block_after_a_cut_is_dropped(self, caplog, texts):
+        """Once a block has been cut, a later empty block adds no separator:
+        the notice follows the cut text directly."""
+        with caplog.at_level("WARNING", logger="memtomem_stm.proxy.manager"):
+            shaped = self._shape([_text_content(t) for t in texts], 3)
+
+        assert shaped.original_text == "abc\n" + self._NOTICE.format(cap=3)
+        assert shaped.text_part_lengths == (3, len(self._NOTICE.format(cap=3)))
+        assert len(self._guard_warnings(caplog)) == 1
+
     @pytest.mark.parametrize("cap", [3, 10])
     async def test_exact_cap_and_below_deliver_the_same_text_without_cleaning(self, cap):
         """The issue's last column: compression none, cleaning disabled. The
