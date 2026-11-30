@@ -157,7 +157,9 @@ changes inline only. See the deprecation policy in
   group, are still raised as is. When a close's caller is cancelled before it
   reads a failed unwind, asyncio no longer reports the raw failure as "Task
   exception was never retrieved" or, on Python 3.14, "exception in shielded
-  future"; a later close of the same connection still raises it. An unwind
+  future"; a later close of the same connection still reports that failure,
+  classified as above. This covers an unwind task the caller supplied in
+  `stack_close` as well as one the manager started. An unwind
   that `asyncio.run()` itself cancels at shutdown and that then fails is still
   reported by the runner, as before. A close while that unwind is still running
   on another event loop raises `RuntimeError`, as before.

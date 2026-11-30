@@ -2243,13 +2243,18 @@ class TestInjectedStackUnwindFailure:
         await asyncio.wait_for(ProxyManager._close_connection_resources(resources), 5)
         assert calls == 1
 
-    @pytest.mark.parametrize("cancel_while_running", [True, False], ids=["mid-unwind", "at-end"])
+    @pytest.mark.parametrize(
+        ("cancel_while_running", "prepopulated"),
+        [(True, False), (False, False), (True, True), (False, True)],
+        ids=["mid-unwind", "at-end", "supplied-task-mid-unwind", "supplied-task-at-end"],
+    )
     async def test_a_cancelled_caller_leaves_no_raw_failure_for_asyncio_to_log(
-        self, cancel_while_running
+        self, cancel_while_running, prepopulated
     ):
         """A caller cancelled before it reads a failed unwind may never retry;
         asyncio must not then log the raw failure (which can carry the
-        upstream's credentials) past the callers' redaction."""
+        upstream's credentials) past the callers' redaction. That holds for an
+        unwind task the caller supplied in ``stack_close`` too."""
         loop = asyncio.get_running_loop()
         reported: list[dict] = []
         previous = loop.get_exception_handler()
@@ -2262,6 +2267,9 @@ class TestInjectedStackUnwindFailure:
                 raise RuntimeError("close failed for https://user:secret-token@host/")
 
             resources = _injected_resources(failing_close)
+            if prepopulated:
+                assert resources.stack is not None
+                resources.stack_close = asyncio.create_task(resources.stack.aclose())
             caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
             await asyncio.sleep(0.05)
             unwind = resources.stack_close

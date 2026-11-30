@@ -2748,13 +2748,15 @@ class ProxyManager:
             # cancels those, and this task exists to survive exactly that
             # cancellation and finish the unwind.
             task = asyncio.create_task(resources.stack.aclose())
-            task.add_done_callback(_retrieve_unwind_failure)
             resources.stack_close = task
         if not task.done():
             if task.get_loop() is not asyncio.get_running_loop():
                 # ``wait`` would park on a task whose loop may never run again;
                 # refuse, as awaiting a future of another loop does.
                 raise RuntimeError("upstream connection unwind is running on another event loop")
+            # On every task waited on here, not only one created above: a
+            # library caller may supply ``stack_close`` itself.
+            task.add_done_callback(_retrieve_unwind_failure)
             # Waiting is kept apart from reading the outcome: ``wait`` does not
             # cancel the unwind, and a cancellation of this caller is raised
             # here and only here. A ``CancelledError`` out of ``shield`` could
