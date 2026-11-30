@@ -2066,8 +2066,24 @@ class TestGatewayModeUnderEnvironment:
         config, bundle = _gateway_file(tmp_path)
         bundle.unlink()
         self._store_review(config)
+        # A fallback the strict check refuses: if the command ran that check on
+        # it and printed the warnings, "no refusal" below would fail.
+        fallback_config = ProxyConfig.model_validate(
+            {
+                "enabled": True,
+                "exposure": {"profile": "strict"},
+                "toolgraph": {
+                    "enabled": True,
+                    "source": "bundle",
+                    "bundle_path": str(tmp_path / "fallback-missing.json"),
+                    "query_profile": "strict",
+                },
+            }
+        )
+        warnings = proxy_cli._gateway_mode_check(fallback_config).warnings
+        assert any(self.REFUSE in warning for warning in warnings)
         fallback = proxy_cli._RuntimeProxyRead(
-            ProxyConfig(), error, frozenset(), file_fallback=True, error_kind=kind
+            fallback_config, error, frozenset(), file_fallback=True, error_kind=kind
         )
         monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", lambda *_a, **_k: fallback)
 
