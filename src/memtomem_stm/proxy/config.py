@@ -8,7 +8,9 @@ import logging
 import os
 import re
 import types
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlparse
 from dataclasses import dataclass
 from enum import StrEnum
@@ -3014,6 +3016,32 @@ def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, 
     return True
 
 
+_DRAFT_UPSTREAM_SERVERS: ContextVar[tuple[Path, Mapping[str, Any]] | None] = ContextVar(
+    "draft_upstream_servers", default=None
+)
+
+
+@contextmanager
+def draft_upstream_servers(path: Path, servers: Mapping[str, Any]) -> Iterator[None]:
+    """Have the completion source read *servers* as the ``upstream_servers`` of
+    the not-yet-written config at *path*, inside this block only.
+
+    For a command that must resolve a config before it writes the file (#1604):
+    ``UpstreamServerCompletionSource`` reads the file, and before the write there
+    is none, so a per-field env override of a server the new file declares
+    would fail a check the post-write construction passes. Only a completion
+    whose resolved path equals *path* sees the draft; every other path reads its
+    own file. Meant for one synchronous construction — work started inside the
+    block with a copy of the current context (an asyncio task, say) can keep the
+    draft after the block exits.
+    """
+    token = _DRAFT_UPSTREAM_SERVERS.set((path, servers))
+    try:
+        yield
+    finally:
+        _DRAFT_UPSTREAM_SERVERS.reset(token)
+
+
 def _file_upstream_servers(path: Path) -> dict[str, Any]:
     """``upstream_servers`` as the file literally spells it, or ``{}``.
 
@@ -3107,8 +3135,10 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
         }
         if not env_entries:
             return {}
-        file_servers = _file_upstream_servers(
-            _resolve_config_path_for_completion(proxy_init, proxy_env)
+        path = _resolve_config_path_for_completion(proxy_init, proxy_env)
+        draft = _DRAFT_UPSTREAM_SERVERS.get()
+        file_servers = (
+            draft[1] if draft is not None and draft[0] == path else _file_upstream_servers(path)
         )
         completion = {}
         for name, env_entry in env_entries.items():
