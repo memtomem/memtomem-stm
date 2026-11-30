@@ -160,7 +160,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**: a library caller closing such a connection now receives
   `ConnectionError` for those unwind failures instead of the `CancelledError`,
   `BaseExceptionGroup` or `GeneratorExit` that used to escape its
-  `except Exception` handlers.
+  `except Exception` handlers. As on the owner path, a caller whose
+  `cancelling()` count is still set from an earlier cancellation it caught
+  without `uncancel()` gets an unwind's own cancellation as `CancelledError`.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and

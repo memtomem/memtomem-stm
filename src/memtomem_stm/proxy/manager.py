@@ -2750,7 +2750,15 @@ class ProxyManager:
             if not task.cancelled() or (current is not None and current.cancelling()):
                 raise
             raise ConnectionError("upstream connection unwind was cancelled") from cancelled
-        except BaseException as failure:
+        except BaseException:
+            # Classify the failure the finished unwind stored, never an
+            # exception thrown into this caller while it waited (the
+            # ``GeneratorExit`` of ``coroutine.close()``): ``shield`` does not
+            # say which of the two it raised, and a ``GeneratorExit`` from the
+            # unwind reaches here as a fresh object.
+            failure = task.exception() if task.done() and not task.cancelled() else None
+            if failure is None:
+                raise
             wrapper = _unwind_failure_wrapper(failure)
             if wrapper is None:
                 raise
