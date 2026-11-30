@@ -1251,6 +1251,26 @@ def test_every_spelling_of_the_flat_name_is_named(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the Windows environment folds case")
+def test_flat_spellings_and_the_payload_are_one_list(home, proxy_file, monkeypatch, tmp_path):
+    # One list with one final "and", not "<a> and <b> and every spelling …" (#1640).
+    lower = HOOK_GATE.lower()
+    monkeypatch.setenv(HOOK_GATE, "false")
+    monkeypatch.setenv(lower, "false")
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": false}')
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"].startswith(
+        f"set hook.use_daemon to true in {HOOK_GATE}, {lower} and {_HOOK_PAYLOAD} or "
+    ), row
+    monkeypatch.setenv(HOOK_GATE, "true")
+    monkeypatch.setenv(lower, "true")
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": true}')
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows environment folds case")
 @pytest.mark.parametrize("null_last", [True, False], ids=["null-last", "null-first"])
 def test_spellings_of_the_block_name_are_read_together(
     home, proxy_file, monkeypatch, tmp_path, no_direct_probe, null_last
@@ -1268,11 +1288,13 @@ def test_spellings_of_the_block_name_are_read_together(
 
     if null_last:
         # Settings keeps the later null; every spelling must go, or the other
-        # one takes over.
+        # one takes over. Only the kept value is null, so the plural text does
+        # not say each of them is (#1640).
         assert row["next_action"] == (
             f"{_SET_HOOK} or remove {first} and {second} from the environment "
-            "(its null hides every MEMTOMEM_STM_SURFACING__* variable; removing it "
-            f"applies them), then {_SET_SURFACING}; {_rerun(proxy_file)}"
+            "(together they resolve to null, which hides every "
+            "MEMTOMEM_STM_SURFACING__* variable; removing them all applies those "
+            f"variables), then {_SET_SURFACING}; {_rerun(proxy_file)}"
         ), row
         monkeypatch.delenv(first)
         monkeypatch.delenv(second)

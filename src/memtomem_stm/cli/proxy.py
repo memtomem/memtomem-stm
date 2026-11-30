@@ -10803,18 +10803,22 @@ def _use_daemon_advice(block: str, environ: Mapping[str, str] | None = None) -> 
             hidden = block not in data
             value = data.get(block)
             sets = isinstance(value, dict) and "use_daemon" in value
-    targets = _joined(flats or [f"{bare.upper()}__USE_DAEMON"])
+    targets = flats or [f"{bare.upper()}__USE_DAEMON"]
     if sets:
         # Settings keeps the last spelling's value, and matches the payload's
         # keys case-insensitively (a later ``USE_DAEMON`` outranks
         # ``use_daemon``).
-        targets += f" and every spelling of the use_daemon key in {bares[-1]}"
-    advice = f"set {block}.use_daemon to true in {targets}"
+        targets = [*targets, f"every spelling of the use_daemon key in {bares[-1]}"]
+    advice = f"set {block}.use_daemon to true in {_joined(targets)}"
     if hidden:
-        advice = (
-            f"remove {_joined(bares)} from the environment (its null hides every "
-            f"{bare.upper()}__* variable; removing it applies them), then {advice}"
+        # With several spellings only the kept value is known to be null.
+        why = (
+            f"its null hides every {bare.upper()}__* variable; removing it applies them"
+            if len(bares) == 1
+            else f"together they resolve to null, which hides every {bare.upper()}__* "
+            "variable; removing them all applies those variables"
         )
+        advice = f"remove {_joined(bares)} from the environment ({why}), then {advice}"
     return advice
 
 
