@@ -145,24 +145,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- Closing an upstream connection that was handed to the proxy manager with its
-  own `stack` (library callers and tests; the connections STM opens itself are
-  owner-managed and were already covered by #1568 and #1572) now reports an
-  unwind that fails with anything other than an `Exception` — it ended
-  cancelled, a group mixing cancellation with a real error, `GeneratorExit` — as
-  a failed close (`ConnectionError`) (#1646, issue #1618). It used to re-raise
-  that failure as is, which passed the `except Exception` guards in `stop()`,
-  the double-start guard, reconnect and retirement and cut them short. An
-  ordinary exception and a `KeyboardInterrupt` or `SystemExit`, alone or in a
-  group, are still raised as is. When a close's caller is cancelled before it
-  reads a failed unwind, asyncio no longer reports the raw failure as "Task
-  exception was never retrieved" or, on Python 3.14, "exception in shielded
-  future"; a later close of the same connection still reports that failure,
-  classified as above. This covers an unwind task the caller supplied in
-  `stack_close` as well as one the manager started. An unwind
-  that `asyncio.run()` itself cancels at shutdown and that then fails is still
-  reported by the runner, as before. A close while that unwind is still running
-  on another event loop raises `RuntimeError`, as before.
+- Closing an upstream connection that has a `stack` and no owner (one handed to
+  the proxy manager by a library caller or a test; the connections STM opens
+  itself are owner-managed and were already covered by #1568 and #1572) now
+  reads its unwind's failure by the owner's rule (#1646, issue #1618). An
+  unwind that ended cancelled, a group mixing cancellation with a real error,
+  or a `GeneratorExit` is reported as a failed close (`ConnectionError`); an
+  ordinary exception, and a `KeyboardInterrupt` or `SystemExit` alone or in a
+  group, are still raised as is. A caller that is itself being cancelled still
+  gets its `CancelledError`, judged by its `cancelling()` count exactly as for
+  an owner. Before, the unwind's failure was re-raised as is, which passed the
+  `except Exception` guards in `stop()`, the double-start guard, reconnect and
+  retirement and cut them short.
   **Behavior change**: a library caller closing such a connection now receives
   `ConnectionError` for those unwind failures instead of the `CancelledError`,
   `BaseExceptionGroup` or `GeneratorExit` that used to escape its

@@ -610,18 +610,6 @@ def _unwind_failure_wrapper(failure: BaseException) -> ConnectionError | None:
     return ConnectionError("upstream connection unwind failed")
 
 
-def _retrieve_unwind_failure(task: asyncio.Task[None]) -> None:
-    """Mark a finished stack unwind's failure as retrieved.
-
-    A caller cancelled before it reads the outcome may never come back for it.
-    asyncio would then log the raw failure ("Task exception was never
-    retrieved") past the redaction every caller applies to it; the failure is
-    still read and raised, by the same rule, on every close of the resources.
-    """
-    if not task.cancelled():
-        task.exception()
-
-
 def _carries_process_exit(exc: BaseException) -> bool:
     """True when *exc* is, or groups, a ``KeyboardInterrupt`` or ``SystemExit``.
 
@@ -2749,39 +2737,24 @@ class ProxyManager:
             # cancellation and finish the unwind.
             task = asyncio.create_task(resources.stack.aclose())
             resources.stack_close = task
-        if not task.done():
-            if task.get_loop() is not asyncio.get_running_loop():
-                # ``wait`` would park on a task whose loop may never run again;
-                # refuse, as awaiting a future of another loop does.
-                raise RuntimeError("upstream connection unwind is running on another event loop")
-            # On every task waited on here, not only one created above: a
-            # library caller may supply ``stack_close`` itself.
-            task.add_done_callback(_retrieve_unwind_failure)
-            # Waiting is kept apart from reading the outcome: ``wait`` does not
-            # cancel the unwind, and a cancellation of this caller is raised
-            # here and only here. A ``CancelledError`` out of ``shield`` could
-            # be either the caller's or the unwind's own, and the caller's
-            # ``cancelling()`` count cannot tell them apart.
-            await asyncio.wait({task})
-        # A failure stays failed: the task keeps its outcome, so every retry
-        # sees the same one instead of a fresh empty unwind.
-        if task.cancelled():
-            # The unwind itself ended cancelled (a signalled shutdown can cancel
-            # the task running it), not this caller: a failed close, as for an
-            # owner.
-            try:
-                task.result()
-            except asyncio.CancelledError as cancelled:
-                raise ConnectionError("upstream connection unwind was cancelled") from cancelled
-        failure = task.exception()
-        if failure is None:
-            return
-        wrapper = _unwind_failure_wrapper(failure)
-        if wrapper is not None:
+        current = asyncio.current_task()
+        # A failure stays failed: awaiting a done task re-raises its exception,
+        # so every retry sees the same outcome instead of a fresh empty unwind.
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as cancelled:
+            # Read as ``_UpstreamConnectionOwner.close`` reads its owner task: a
+            # caller being cancelled gets its cancellation; otherwise an unwind
+            # that itself ended cancelled (a signalled shutdown can cancel the
+            # task running it) is a failed close (#1618).
+            if not task.cancelled() or (current is not None and current.cancelling()):
+                raise
+            raise ConnectionError("upstream connection unwind was cancelled") from cancelled
+        except BaseException as failure:
+            wrapper = _unwind_failure_wrapper(failure)
+            if wrapper is None:
+                raise
             raise wrapper from failure
-        # ``result()`` re-raises with the traceback the task stored, so a
-        # repeated close does not grow it the way ``raise failure`` would.
-        task.result()
 
     @staticmethod
     def _ingest_tool_listing(name: str, tools: Iterable[Any]) -> tuple[list[Any], int]:
