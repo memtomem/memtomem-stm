@@ -143,7 +143,7 @@ changes inline only. See the deprecation policy in
 - Upstream connection setup no longer turns a `KeyboardInterrupt` or
   `SystemExit` raised while a cancelled setup is unwound into a connection
   error; it propagates, as it already does when a connection is closed
-  (issue #1617).
+  (#1643, issue #1617).
   **Behavior change**: when an upstream's transport cancels the connection
   setup before it completes and unwinding it raises a `KeyboardInterrupt` or
   `SystemExit` (bare or inside an exception group), that error now propagates
