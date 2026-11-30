@@ -69,6 +69,20 @@ class TestSettingsBuild:
 
         assert STMConfig().proxy.config_path == DEFAULT
 
+    @pytest.mark.parametrize("env", EMPTY_SPELLINGS)
+    def test_an_empty_env_value_sets_nothing(self, home, monkeypatch, env):
+        """As if unset, to the letter: ``proxy`` is not even a stated field."""
+        unset_fields = STMConfig().model_fields_set
+        _set(monkeypatch, env)
+
+        assert STMConfig().model_fields_set == unset_fields
+
+    def test_an_explicit_empty_proxy_payload_is_kept(self, home, monkeypatch):
+        """``MEMTOMEM_STM_PROXY='{}'`` states the block; only a dropped path unstates it."""
+        monkeypatch.setenv(BARE, "{}")
+
+        assert "proxy" in STMConfig().model_fields_set
+
     def test_a_non_empty_env_value_still_wins(self, home, monkeypatch, tmp_path):
         """Positive control: only the empty value is dropped."""
         other = tmp_path / "other.json"

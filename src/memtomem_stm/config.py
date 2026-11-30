@@ -889,7 +889,14 @@ class _EmptyEnvConfigPathAsUnset(PydanticBaseSettingsSource):
         proxy = data.get("proxy")
         if not isinstance(proxy, dict):
             return data
-        return {**data, "proxy": drop_empty_env_config_path(proxy)}
+        cleaned = drop_empty_env_config_path(proxy)
+        if cleaned is proxy:
+            return data  # nothing dropped, an explicit ``{}`` payload included
+        if not cleaned:
+            # The empty path was all the environment said about ``proxy``: no
+            # block at all, as with the variable unset (``model_fields_set``).
+            return {key: value for key, value in data.items() if key != "proxy"}
+        return {**data, "proxy": cleaned}
 
 
 class _HookFlagsOverEnv(PydanticBaseSettingsSource):
