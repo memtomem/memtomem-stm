@@ -1414,52 +1414,103 @@ def _echo_kept_registration(mcp_path: Path) -> None:
         click.echo(f"    {_disp(refresh)}")
 
 
-def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
-    """Refuse a host-config write whose destination may be the proxy config (#1636).
+def _stat_unless_absent(path: Path) -> os.stat_result | None:
+    """``os.stat`` of ``path``; ``None`` only when the path does not exist.
 
-    Both paths are resolved as :func:`atomic_write_text` resolves its target
-    (``expanduser().resolve()``), so a symlink, a symlinked parent, a dangling
-    symlink or a ``~`` reaches the same file here as in the writer.
-
-    Deliberately conservative: it refuses whenever the two *may* be one
-    directory entry rather than modelling what ``os.replace`` would clobber.
-    A hard link is refused although the atomic replace would leave the
-    proxy config's own entry alone. When either file does not exist yet,
-    names that differ only in case in the same directory are refused on a
-    case-sensitive filesystem too — there is no file identity to compare,
-    and refusing is the side that loses nothing.
+    Unlike ``Path.exists`` (which answers ``False`` for every ``OSError``),
+    a permission error or a symlink loop propagates, so the caller can tell
+    "absent" from "could not look".
     """
-    # Fail closed: a path that cannot be resolved (a symlink loop raises
-    # RuntimeError before Python 3.13; an unexpandable ``~user``; a NUL byte)
-    # or an identity probe that errors (a missing parent directory, a
-    # permission error) is refused with the paths, never let through.
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _proxy_config_alias(dest: Path, proxy_config: Path) -> tuple[str, str | None]:
+    """Whether a host-config destination is the proxy config (#1636).
+
+    Returns ``("yes", None)``, ``("no", None)`` or ``("unknown", <exception
+    type name>)``. Both paths are resolved as :func:`atomic_write_text`
+    resolves its target (``expanduser().resolve()``), so a symlink, a
+    symlinked parent, a dangling symlink or a ``~`` reaches the same file
+    here as in the writer. Then, with every probe classified as present,
+    absent or failed:
+
+    * resolved paths equal as strings → yes (``Path`` equality is
+      case-insensitive on Windows and would equate distinct files);
+    * both files present → yes exactly when they are the same file
+      (``samestat``; a hard link counts, conservatively);
+    * one absent → it can only become the other's entry under a name equal
+      up to case in the same directory; with names that differ → no, else
+      compare the parent directories: both present → ``samestat``, exactly
+      one present → no, neither present → unknown;
+    * any probe that fails for a reason other than absence (a permission
+      error, a symlink loop, an unexpandable ``~user``, a NUL byte) → unknown.
+    """
     try:
         target = dest.expanduser().resolve()
         config = proxy_config.expanduser().resolve()
-        # String equality, not ``Path`` equality: a Windows path compares
-        # case-insensitively, which would equate two distinct files in a
-        # case-sensitive directory before ``samefile`` could tell them apart.
-        alias = str(target) == str(config)
-        if not alias:
-            if target.exists() and config.exists():
-                # Identity is known: two existing files that are not the
-                # same file are distinct, whatever their names.
-                alias = os.path.samefile(target, config)
-            elif target.name.casefold() == config.name.casefold():
-                alias = os.path.samefile(target.parent, config.parent)
+        if str(target) == str(config):
+            return ("yes", None)
+        target_st = _stat_unless_absent(target)
+        config_st = _stat_unless_absent(config)
+        if target_st is not None and config_st is not None:
+            return ("yes" if os.path.samestat(target_st, config_st) else "no", None)
+        if target.name.casefold() != config.name.casefold():
+            return ("no", None)
+        target_parent = _stat_unless_absent(target.parent)
+        config_parent = _stat_unless_absent(config.parent)
+        if target_parent is not None and config_parent is not None:
+            return ("yes" if os.path.samestat(target_parent, config_parent) else "no", None)
+        if target_parent is not None or config_parent is not None:
+            # An existing directory and an absent one are not one directory.
+            return ("no", None)
+        return ("unknown", "both parent directories are absent")
     except (OSError, RuntimeError, ValueError) as exc:
-        return (
-            f"cannot tell whether the host config {_disp(str(dest))} is the proxy config "
-            f"{_disp(str(proxy_config))} ({type(exc).__name__}); refusing to write a host "
-            "registration into it, nothing was written"
-        )
-    if not alias:
+        # RuntimeError: a symlink loop before Python 3.13.
+        return ("unknown", type(exc).__name__)
+
+
+def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
+    """The refusal for a host-config write into the proxy config, or ``None``.
+
+    Fails closed: an ``unknown`` answer from :func:`_proxy_config_alias` is a
+    refusal too. The text is raw (it also lands in ``--json`` output);
+    terminal callers apply ``_disp``.
+    """
+    verdict, reason = _proxy_config_alias(dest, proxy_config)
+    if verdict == "no":
         return None
+    if verdict == "unknown":
+        return (
+            f"cannot tell whether the host config {dest} is the proxy config "
+            f"{proxy_config} ({reason}); refusing to modify it, nothing was written"
+        )
     return (
-        f"the host config {_disp(str(dest))} is the proxy config "
-        f"{_disp(str(proxy_config))}; refusing to write a host registration into it, "
-        "nothing was written"
+        f"the host config {dest} is the proxy config {proxy_config}; "
+        "refusing to modify it, nothing was written"
     )
+
+
+def _proxy_config_alias_hint(host_config: Path, proxy_config: Path, retry: str) -> str | None:
+    """Manual step for a row refused by :func:`_proxy_config_alias_error`.
+
+    ``None`` when the row was not refused for that reason, so the caller
+    prints its usual hint. A confirmed alias and an undecidable one are
+    worded apart: only the first is stated as fact.
+    """
+    verdict, _ = _proxy_config_alias(host_config, proxy_config)
+    if verdict == "no":
+        return None
+    if verdict == "yes":
+        head = f"# {_disp(str(host_config))} is the proxy config {_disp(str(proxy_config))}"
+    else:
+        head = (
+            f"# STM cannot tell whether {_disp(str(host_config))} is the proxy config "
+            f"{_disp(str(proxy_config))}; check that the path can be read"
+        )
+    return f"{head}: {retry}"
 
 
 def _write_mcp_json_for_stm(
@@ -1483,7 +1534,7 @@ def _write_mcp_json_for_stm(
     if alias is not None:
         # One line, and the last on stderr: the ``--json`` setup wrapper
         # reports the last stderr line as its ``message``.
-        click.echo(f"{_err('Error:')} {alias}.", err=True)
+        click.echo(f"{_err('Error:')} {_disp(alias)}.", err=True)
         raise SystemExit(1)
     existing: dict[str, Any]
     if mcp_path.exists():
@@ -5771,16 +5822,12 @@ def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
     the same inputs as the refusal, never read back out of an error text.
     """
     spec = _SOURCE_BY_LABEL.get(source)
-    if (
-        spec is not None
-        and spec.managed
-        and spec.claude_scope is None
-        and _proxy_config_alias_error(_desktop_config_path(), proxy_config) is not None
-    ):
-        return (
-            f"# The Claude Desktop config is the proxy config {_disp(str(proxy_config))}: "
-            "give the two separate files, then prune."
+    if spec is not None and spec.managed and spec.claude_scope is None:
+        hint = _proxy_config_alias_hint(
+            _desktop_config_path(), proxy_config, "give the two separate files, then prune."
         )
+        if hint is not None:
+            return hint
     return _source_removal_hint(name, source)
 
 
@@ -9351,12 +9398,15 @@ def _eject_failure_hint(
     the refusal, not read back out of the error text.
     """
     host_config = _eject_host_config_path(kind, path)
-    if host_config is not None and _proxy_config_alias_error(host_config, proxy_config):
-        return (
-            f"# {_disp(str(host_config))} is the proxy config: re-run with --to naming "
-            f"the host's own config, or give the two separate files ('{_disp(name)}' "
-            "remains in STM)."
+    if host_config is not None:
+        hint = _proxy_config_alias_hint(
+            host_config,
+            proxy_config,
+            "re-run with --to naming the host's own config, or give the two separate "
+            f"files ('{_disp(name)}' remains in STM).",
         )
+        if hint is not None:
+            return hint
     return _eject_manual_hint(name, kind, path, payload)
 
 
@@ -10074,6 +10124,20 @@ def eject(
     for plan in actionable:
         assert plan.payload is not None
         try:
+            # Before the skip-write branch as well as the write (#1636): a
+            # matching entry already in the proxy config would otherwise skip
+            # the write, verify against that same file, and drop the upstream.
+            # The file checked is the one the verify reads, for every kind —
+            # Claude Code's global config included, whose write goes through
+            # `claude mcp add-json`. Also before the secret prompt: a row that
+            # is refused anyway must not ask for argv-exposure consent.
+            host_config = _eject_host_config_path(plan.kind, plan.path)
+            if host_config is not None:
+                alias = _proxy_config_alias_error(host_config, resolved)
+                if alias is not None:
+                    failed.append((plan, alias + " — the STM entry is kept"))
+                    continue
+
             if plan.needs_secret_confirm:
                 ok = click.confirm(
                     f"  '{_disp(plan.name)}': pass the secret value(s) above on `claude` argv "
@@ -10082,19 +10146,6 @@ def eject(
                 )
                 if not ok:
                     failed.append((plan, "secret gate declined"))
-                    continue
-
-            # Before the skip-write branch as well as the write (#1636): a
-            # matching entry already in the proxy config would otherwise skip
-            # the write, verify against that same file, and drop the upstream.
-            # The file checked is the one the verify reads, for every kind —
-            # Claude Code's global config included, whose write goes through
-            # `claude mcp add-json`.
-            host_config = _eject_host_config_path(plan.kind, plan.path)
-            if host_config is not None:
-                alias = _proxy_config_alias_error(host_config, resolved)
-                if alias is not None:
-                    failed.append((plan, alias + " — the STM entry is kept"))
                     continue
 
             wrote = False
