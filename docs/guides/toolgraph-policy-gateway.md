@@ -62,10 +62,14 @@ mms gateway explain policy-gateway::read_note
 mms gateway explain policy-gateway::publish_note
 ```
 
-`status --json` reports `valid`, the exact bundle digest, graph identity and
-generation, and eligible/rejected counts. Automation should inspect `valid`;
-status commands remain informational and can return a JSON diagnostic for an
-invalid artifact. `explain` reads the bundle only and never calls the upstream.
+When the configuration loads the way the server reads it and Toolgraph is
+enabled in bundle mode, `status --json` reports `valid`; with
+`valid: true` it also reports the exact bundle digest, graph identity and
+generation, and eligible/rejected counts. `valid` is absent when Toolgraph is
+disabled or its source is not `bundle`, which an environment override can cause
+even after `mode --apply`. Automation should require `valid: true` before
+reading those fields; status commands remain informational and can return a
+JSON diagnostic for an invalid artifact. `explain` reads the bundle only and never calls the upstream.
 
 Both read the configuration the way the server starts, so `MEMTOMEM_STM_*`
 values exported in your shell apply over the file; `env_overrides` names the
@@ -160,7 +164,9 @@ the client's environment. The session checks verify behavior, not which file was
 bundles with the same decisions pass them alike. To confirm the artifact,
 compare the bundle digest `stm_admin(action="proxy_health")` reports in the
 session (with the observability tools enabled, as in step 3) against the
-digest `mms gateway status --config <file>` prints.
+digest `mms gateway status --config <file>` prints. Run it with the
+registration's environment, and compare only when it reports a valid bundle
+(`valid: true` with `--json`); otherwise it prints no digest.
 
 After the restart, a strict registration advertises only the proxied tools its
 role's bundle makes eligible, a call to a name it does not advertise fails as
