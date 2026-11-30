@@ -13,11 +13,14 @@ import functools
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 import click
 
 from memtomem_stm.cli._display import _disp
+
+if TYPE_CHECKING:
+    from memtomem_stm.proxy.config import EnvOverlayResult
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -162,10 +165,34 @@ def hook_hosts_write_lock(*, enabled: bool) -> Iterator[None]:
         raise click.ClickException(_disp(str(exc))) from exc
 
 
+CONFIG_ENV_REJECTED = "config_env_rejected"
+
+
+def rejected_env_write_error(overlay: EnvOverlayResult | None = None) -> str | None:
+    """Why a proxy-config write must not run under this environment, or ``None``.
+
+    A rejected bare ``MEMTOMEM_STM_PROXY`` block is dropped whole, together
+    with any ``config_path`` it named, so the CLI's path resolution lands on
+    the default file — one the operator did not choose (#1596). The server
+    refuses to start under that environment, so a write is refused too, with
+    or without ``--config``: an explicit path pins the file, but what a
+    command does around the write (the stores ``tune`` reads, the host
+    registrations ``prune`` removes) still runs under the rejected block.
+    Names only, never the payload (``_rejected_env_error``'s contract).
+    """
+    from memtomem_stm.proxy.config import _rejected_env_error, collect_proxy_env_overrides
+
+    reason = _rejected_env_error(overlay if overlay is not None else collect_proxy_env_overrides())
+    if reason is None:
+        return None
+    return f"{reason}; the proxy block was rejected and nothing was written — fix or unset it"
+
+
 def with_config_write_lock(
     *,
     skip: Callable[[dict[str, Any]], bool] | None = None,
     json_envelope: bool = False,
+    keeps_proxy_config: Callable[[dict[str, Any]], bool] | None = None,
 ) -> Callable[[F], F]:
     """Run a Click command callback under the proxy-config write lock (#475 PR2).
 
@@ -197,6 +224,14 @@ def with_config_write_lock(
     precedence under contention is unchanged from main for every mutator:
     the lock wraps the whole command, so a held lock surfaces the timeout
     before any callback-level usage validation runs — in both renderings.
+
+    A writing invocation under a rejected bare ``MEMTOMEM_STM_PROXY`` block
+    is refused once the lock is held (``config_env_rejected``, same two
+    renderings; :func:`rejected_env_write_error`), so it too precedes the
+    callback's own checks. ``keeps_proxy_config`` returns ``True`` for a
+    locked invocation that writes elsewhere but never ``stm_proxy.json`` and
+    names its file with ``--config`` (``init --resume`` on an existing file,
+    ``eject --keep``): its target is the operator's, so it is not refused.
     """
 
     def decorate(f: F) -> F:
@@ -211,6 +246,17 @@ def with_config_write_lock(
                     lock_path=stm_config_lock_path(),
                     holder_hint=_CONFIG_LOCK_HOLDER_HINT,
                 ):
+                    # Under the lock, so a predicate that reads the file sees
+                    # the state no other mms writer can change before the
+                    # callback runs.
+                    if enabled and not (
+                        keeps_proxy_config is not None and keeps_proxy_config(kwargs)
+                    ):
+                        rejected = rejected_env_write_error()
+                        if rejected is not None:
+                            _fail(
+                                f, kwargs, json_envelope, CONFIG_ENV_REJECTED, rejected, cause=None
+                            )
                     return f(*args, **kwargs)
             except state.WriteLockTimeout as exc:
                 _fail(f, kwargs, json_envelope, "config_lock_timeout", str(exc), cause=exc)
@@ -242,7 +288,7 @@ def _fail(
     code: str,
     message: str,
     *,
-    cause: BaseException,
+    cause: BaseException | None,
     shown: str | None = None,
     **fields: Any,
 ) -> NoReturn:

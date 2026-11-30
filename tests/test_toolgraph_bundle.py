@@ -2170,19 +2170,12 @@ class TestGatewayModeUnderEnvironment:
         # The warning itself is pinned by TestGatewayModePreviewUnderEnvironment (#1614).
         assert after.stderr.startswith(f"{self.OVERRIDE}exposure.profile, which this command")
 
-    @pytest.mark.parametrize(
-        ("name", "value"),
-        [
-            (_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592"),
-            ("MEMTOMEM_STM_PROXY", "[]"),
-        ],
-    )
     def test_an_env_the_server_cannot_start_with_is_reported_not_checked(
-        self, tmp_path, monkeypatch, name, value
+        self, tmp_path, monkeypatch
     ):
         config, bundle = _gateway_file(tmp_path)
         bundle.unlink()
-        monkeypatch.setenv(name, value)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592")
 
         output = self._run(config, "review").output
 
@@ -2192,6 +2185,20 @@ class TestGatewayModeUnderEnvironment:
         assert self.REFUSE not in output
         assert self.PUBLISH not in output
         assert self._saved_profile(config) == "review"
+
+    def test_a_rejected_bare_block_refuses_the_apply(self, tmp_path, monkeypatch):
+        # A rejected bare block is refused before the write, even with --config
+        # (#1596); the command no longer writes and then reports it unchecked.
+        config, _ = _gateway_file(tmp_path)
+        before = config.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY", "[]")
+
+        argv = ["gateway", "mode", "review", "--config", str(config), "--apply"]
+        result = CliRunner().invoke(cli, argv)
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy block was rejected and nothing was written" in result.output
+        assert config.read_bytes() == before
 
     def test_a_failing_file_merge_is_reported_not_checked(self, tmp_path, monkeypatch):
         config, bundle = _gateway_file(tmp_path)
