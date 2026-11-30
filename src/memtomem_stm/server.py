@@ -205,7 +205,8 @@ def _apply_proxy_file_config(
 ) -> str | None:
     """Load the JSON config file and overlay env vars on top of it, in place.
 
-    Returns the load error when the file exists but failed to parse/validate
+    Returns the load error when the path could not be examined or the file
+    could not be read, parsed or validated
     (``None`` otherwise — including the deliberate missing-file no-swap), so
     the lifespan can pin it on ``STMContext.proxy_config_error`` instead of
     the failure living only in a stderr warning (#611).
@@ -1592,7 +1593,7 @@ async def stm_proxy_health(
     config_warning = []
     if app.proxy_config_error:
         config_warning.append(
-            "WARNING: proxy config file present but failed to parse — "
+            "WARNING: proxy config file could not be loaded — "
             f"running env/default config: {app.proxy_config_error}"
         )
 

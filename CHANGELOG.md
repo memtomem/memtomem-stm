@@ -145,6 +145,26 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A proxy config path that the OS cannot examine now loads as unreadable
+  instead of stopping the server (issue #1638). A symlink loop in the path
+  (`RuntimeError`, Python 3.12) or a directory without search permission
+  (`PermissionError`, Python 3.12 and 3.13) escaped the loader, so the server
+  did not start. The failure is now reported like a file that cannot be read:
+  the server starts on env/default config and `stm_proxy_health` names the
+  exception class. The loader now asks the OS about the path as written and
+  resolves it only to name it in log lines.
+  **Behavior change**: where these layouts did not escape — the loop on Python
+  3.13, both on 3.14 — they used to read as a missing file, and now read as
+  unreadable, so commands that use the shared loader report a config error
+  instead of using defaults. A path like `loop/../proxy.json`,
+  `file/../proxy.json` or `missing/../proxy.json` used to load the `proxy.json`
+  next to it, and now reads as unreadable or missing, which is what the OS
+  reports for it. A running server's config reload now follows the configured
+  path, so a symlink retargeted after startup is reloaded, where it used to keep
+  reading the file it resolved to at startup. The `stm_proxy_health` warning now
+  reads `proxy config file could not be loaded`. The checks `mms` commands make
+  on the path themselves (before the shared loader runs) are not changed: a
+  looped path can still stop such a command on Python 3.12.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and

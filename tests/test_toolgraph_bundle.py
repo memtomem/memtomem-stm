@@ -1890,24 +1890,26 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
 def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
     tmp_path, monkeypatch, action, argv
 ):
-    # The startup-shaped read probes the file with exists() before its own
-    # error handler; a failure there must still yield the one document.
+    # The startup-shaped read examines the path before reading it (#1638); a
+    # path that cannot be examined must still yield the one document.
+    import memtomem_stm.proxy.config as config_module
+
     config, _ = _gateway_file(tmp_path)
-    real_exists = Path.exists
+    real_examine = config_module._examine_config_path
     probes = {"count": 0}
 
-    def exists(self, *args, **kwargs):
-        if self == config.resolve():
+    def examine(path):
+        expanded, present, error = real_examine(path)
+        if present and expanded.resolve() == config.resolve():
             probes["count"] += 1
-            if probes["count"] > 1:
-                raise PermissionError(13, "secret-1583 denied")
-        return real_exists(self, *args, **kwargs)
+            return expanded, False, PermissionError(13, "secret-1583 denied")
+        return expanded, present, error
 
-    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(config_module, "_examine_config_path", examine)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert probes["count"] == 2
+    assert probes["count"] == 1
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action
