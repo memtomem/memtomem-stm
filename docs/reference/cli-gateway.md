@@ -14,6 +14,7 @@ server, which lets any entrypoint be registered with an MCP client.
 
 | Command | Purpose |
 |---|---|
+| `mms try` | Try selective compression on a bundled issue thread offline |
 | `mms init` | Guided first-time setup, optional probe, and client registration |
 | `mms register` | Register an existing STM configuration with a client |
 | `mms add` | Add one upstream; supports stdio, SSE, and Streamable HTTP |

@@ -4284,6 +4284,7 @@ class ProxyManager:
         route = (server, tool)
         view = owner.with_policy(
             **policy,
+            read_origin=route if self._progressive_reads_tracker is not None else None,
             scorer=self._relevance_scorer_for(cfg),
             live_provider=lambda: self._selective_routes.get(route),
             publish_lock=self._selective_publish_mu,
@@ -5424,10 +5425,20 @@ class ProxyManager:
         fmt: dict[str, Any] = (
             {"response_format": response_format} if response_format is not None else {}
         )
+
+        def observed(result: str) -> str:
+            if (
+                isinstance(result, DeliveryText)
+                and result.read_origin is not None
+                and self._progressive_reads_tracker is not None
+            ):
+                self._progressive_reads_tracker.record_selection(*result.read_origin)
+            return result
+
         for owner in list(self._selective_owners.values()):
             result = owner.select_if_present(key, sections, **fmt)
             if result is not None:
-                return result
+                return observed(result)
         # After stop() has begun (#1128) — including the window before it
         # clears the owners — a miss opens nothing.
         if not self._stopped:
@@ -5443,7 +5454,7 @@ class ProxyManager:
                     self._drop_selective_owner(recovered)
                     raise
                 if result is not None:
-                    return result
+                    return observed(result)
         if not self._selective_owners:
             return inactive()
         return f"Selection key '{key}' not found or expired."

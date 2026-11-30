@@ -13,6 +13,15 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `mms try` runs a local issue thread through direct MCP and through STM, verifies
+  its decision and evidence, and reports text sizes including follow-ups.
+- A single-server guided import previews the destination and prefix, asks for
+  confirmation in a terminal, then prints
+  client-specific registration, a first lookup, verification and rollback.
+- `mms stats --week` shows per-tool activity for the last seven UTC dates and
+  native hook observations. With read telemetry enabled, successful selective
+  follow-ups now increment a local daily per-tool count.
+
 - The Toolgraph policy gateway guide adds a section on giving each agent role
   its own tool set: one bundle, config file and STM registration per role. It
   says that the registration, not the caller, carries the role, and which STM

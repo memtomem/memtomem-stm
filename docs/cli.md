@@ -70,6 +70,7 @@ Commands:
   stats      Show proxy compression and surfacing stats from the...
   status     Show proxy gateway config summary (path, enabled flag,...
   surfacing  Toggle proactive memory surfacing for an upstream server.
+  try        Compare original and compressed responses on a local issue thread.
   tune       Preview and apply per-tool compression tuning recommendations.
   version    Show the installed memtomem-stm version.
 ```
@@ -812,8 +813,20 @@ Options:
                              rows only. Progressive delivery likewise
                              counts purged reads since its rollup was
                              installed; surfacing stays retained.
+  --week                     Report recorded activity for seven UTC dates including today.
   --json                     Output as JSON for scripting.
 ```
+
+`mms stats --week` counts the current UTC date and the preceding six.
+Each MCP tool row includes retained calls, trimmed calls from a valid daily rollup, recorded cache hits, the
+initial text character difference for successful responses with known
+accounting, upstream calls avoided by cache hits, and observed follow-ups
+(`read_more` and `select_chunks`). A structured delivery or an older row with
+unknown accounting contributes to call volume only. Text differences cover classifiable initial text, excluding follow-up text, cache hits, and trimmed buckets that mix errors or unknown measurements. Hook observations have their own section.
+Retention and disabled collection can shorten coverage. Selective reads need
+a selection key issued by a build recording its originating tool. A missing
+store or unknown measurement displays as `n/a`. The weekly view supports
+`--source`, `--tool`, `--config` and `--json`. Use `--all-time` separately.
 
 Shows proxy compression and surfacing statistics from the persistent databases (`proxy_metrics.db` and `stm_feedback.db`). `--source mcp` limits the compression rows to proxied upstream tools, `--source hook` to native built-in tools recorded by `mms hook`; omit it to include both. The `Config` line (`config_status` in `--json`) reads `ok`, `missing` or `invalid` for the file, and `env_rejected` when the bare `MEMTOMEM_STM_PROXY` variable is rejected (not valid JSON, a JSON value other than an object or `null`, or nested too deeply), whatever the file holds: the server does not start under that environment. The numbers are still read, from the stores the other states would use. The proxy databases come from the file merged with the rest of the environment when that validates; otherwise from the settings built from the environment, or the defaults when those settings cannot be built. The surfacing-feedback database comes from those settings, or is the default one when they cannot be built — which, under a rejected block without `--config`, is always.When `mms hook` records a row, it writes it to the `metrics.db_path` its own environment gives, in any form the settings read (for example `MEMTOMEM_STM_PROXY__METRICS__DB_PATH`), or to the default `~/.memtomem/proxy_metrics.db` when the field is unset there; it never takes that path from the proxy JSON this command loads, however that file is selected. A `MEMTOMEM_STM_PROXY*` variable that does not decode or validate makes the hook drop those variables and record no row at all, since the path it would fall back to may not be the configured one. This command takes the path from that JSON with its own environment applied on top (when the JSON is missing or invalid, from its environment-derived settings when they load, else the default). So when the two resolve to different files, as with a `metrics.db_path` set only in the JSON that names another file than the hook's, `--source hook` reads a database the hook is not writing to, and the hook's new rows are not in it. To use another file, set `MEMTOMEM_STM_PROXY__METRICS__DB_PATH` to the same absolute path in the host's environment, where the hook runs, and in the one that runs `mms stats`, which then takes it over the JSON's value; set for the hook only, `mms stats` still resolves its own path.
 

@@ -1823,6 +1823,7 @@ def _stdin_is_tty() -> bool:
 # ``selection_cmd``, whose ``proxy.manager`` dependency pulls in the whole MCP
 # SDK (~230 ms of the ~340 ms total). Value = ``(module, attribute)``.
 _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
+    "try": ("memtomem_stm.cli.try_cmd", "try_command"),
     # `mms project ...` — RFC §7.1, kept out of this file for the W1 surface.
     "project": ("memtomem_stm.cli.mms_project", "project_group"),
     # `mms import ...` — RFC §7.2.
@@ -3615,6 +3616,9 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "Progressive delivery likewise counts "
     "purged reads since its rollup was installed; surfacing stays retained.",
 )
+@click.option(
+    "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def stats(
     config_path: str | None,
@@ -3622,6 +3626,7 @@ def stats(
     tool_filter: str | None = None,
     source_filter: str | None = None,
     all_time: bool = False,
+    week: bool = False,
     as_json: bool = False,
 ) -> None:
     """Show proxy compression and surfacing stats from the persistent stores.
@@ -3664,6 +3669,9 @@ def stats(
     # not valid UTF-8 decodes with ``surrogateescape``.
     if tool_filter is not None and has_lone_surrogate(tool_filter):
         raise click.UsageError(f"--tool {tool_filter!r} is not valid UTF-8.")
+
+    if week and all_time:
+        raise click.UsageError("Choose either --week or --all-time.")
 
     # One collection for the path and the load: each one logs its own warning
     # for a rejected bare block, which is this command's diagnostic for it.
@@ -3719,6 +3727,12 @@ def stats(
         # fallback would read a different DB whenever an env var moves one.
         config_status = "invalid"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
+
+    if week:
+        from memtomem_stm.cli.weekly_stats import show_week
+
+        show_week(proxy_cfg, tool_filter, source_filter, config_status, as_json)
+        return
 
     read_compression = read_compression_all_time if all_time else read_compression_summary
     compression = read_compression(
@@ -6876,6 +6890,10 @@ def _add_from_clients(
         # contradict that note, so name what was searched as importable.
         found = "No importable MCP servers" if plugin_bypass or codex_extras else "No MCP servers"
         info(f"{found} found in Claude Desktop / Code / Cursor / .mcp.json.")
+        info(
+            "For a Codex-only stdio definition, preview it with `mms import --from codex`, "
+            "then select it with `mms project enable` and preview `mms project route`."
+        )
         info("Use `mms add <NAME> --prefix ... --command ...` to register one manually.")
         emit([], skipped, warnings_json)
         return
@@ -7054,6 +7072,15 @@ def _add_from_clients(
             {"name": cand.name, "prefix": prefix, "source": cand.source, "server": None}
         )
 
+    if len(imported) == 1 and not noninteractive:
+        name, entry = next(iter(imported.items()))
+        info(
+            f"Preview: add {_disp(name)} as {_disp(entry['prefix'])}__… in {_disp(str(resolved))}."
+        )
+        if _stdin_is_tty() and not click.confirm("Save this upstream to STM?", default=True):
+            info("Import cancelled.")
+            return
+
     if validate:
         info("")
         info(f"Validating {len(imported)} server(s) (timeout={validate_timeout}s)...")
@@ -7135,6 +7162,29 @@ def _add_from_clients(
         interactive=not noninteractive,
         quiet=as_json,
     )
+    if len(imported) == 1 and not as_json:
+        name, entry = next(iter(imported.items()))
+        config_args = ["--config", str(resolved)]
+        info("Register with the client you use, then restart that client:")
+        for client in ("claude", "codex"):
+            info("  " + _shell_join(["mms", "register", "--client", client, *config_args]))
+        info(
+            f"Ask the client: Use a read-only {_disp(entry['prefix'])}__ tool through STM "
+            "for one lookup. Ask me for any required input, then report the tool name and one fact."
+        )
+        info("Verify that the MCP call count for " + _disp(name) + " increases:")
+        info("  " + _shell_join(["mms", "stats", "--week", "--source", "mcp", *config_args]))
+        if pruned:
+            info(
+                "Preview restoring the pruned registration: "
+                + _shell_join(["mms", "eject", "--dry-run", *config_args, "--", name])
+            )
+            info(
+                "Undo after checking the preview: "
+                + _shell_join(["mms", "eject", *config_args, "--", name])
+            )
+        else:
+            info("Undo this import: " + _shell_join(["mms", "remove", *config_args, "--", name]))
     emit(
         imported_rows,
         skipped,
