@@ -2121,7 +2121,10 @@ def _gateway_bundle_path(
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
-    """Show the policy source the server would start with and validate its bundle.
+    """Show the server's policy source; check the bundle when Toolgraph uses one.
+
+    The bundle is checked only when ``toolgraph.enabled`` is true and
+    ``toolgraph.source`` is ``bundle``.
 
     The config is read the way the server starts: ``MEMTOMEM_STM_*`` values in
     this command's environment apply over the file, and the output names the
