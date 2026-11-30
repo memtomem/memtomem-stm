@@ -154,7 +154,7 @@ changes inline only. See the deprecation policy in
   exception class. The loader now asks the OS about the path as written and
   resolves it only to name it in log lines, and reads only a regular file: a
   FIFO or device at the config path is refused as unreadable instead of
-  blocking the read, as the policy bundle already was (#1622).
+  blocking that read, as the policy bundle already was (#1622).
   `mms config validate` reads the path the same way, so it no longer passes a
   spelling the server treats as missing or unreadable.
   **Behavior change**: where these layouts did not escape — the loop on Python
@@ -165,14 +165,17 @@ changes inline only. See the deprecation policy in
   next to it, and now reads as unreadable or missing, which is what the OS
   reports for it; `mms config validate` now reports such a path as `missing` or
   `invalid` (exit 1) instead of validating the sibling. A config path naming a
-  FIFO used to block the server's start or reload and `mms config validate`; it
-  now reads as unreadable, and a running server keeps its last good config. A
-  running server's config reload now follows the configured path, so a symlink
-  retargeted after startup is reloaded, where it used to keep reading the file it
-  resolved to at startup. The `stm_proxy_health` warning now
-  reads `proxy config file could not be loaded`. The checks `mms` commands make
-  on the path themselves (before the shared loader runs) are not changed: a
-  looped path can still stop such a command on Python 3.12.
+  FIFO used to block the config load at startup and on reload, and
+  `mms config validate`; those now read it as unreadable, and a running server
+  keeps its last good config. A running server's config reload now follows the
+  configured path, so a symlink retargeted after startup is reloaded, where it
+  used to keep reading the file it resolved to at startup. The
+  `stm_proxy_health` warning now reads `proxy config file could not be loaded`.
+  Not changed: when a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*`
+  variable is set, the settings parse reads the file once more on its own, and a
+  FIFO there still blocks startup; and the checks `mms` commands make on the
+  path themselves (before the shared loader runs), so a looped path can still
+  stop such a command on Python 3.12.
 - Upstream connection setup no longer turns a `KeyboardInterrupt` or
   `SystemExit` raised while a cancelled setup is unwound into a connection
   error; it propagates, as it already does when a connection is closed

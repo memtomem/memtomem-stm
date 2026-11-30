@@ -182,9 +182,10 @@ class STMContext:
     compression_feedback_tracker: CompressionFeedbackTracker | None
     progressive_reads_tracker: ProgressiveReadsTracker | None
     proxy_config_error: str | None = None
-    """Set when the proxy config file exists but failed to parse/validate at
-    startup (#611): the server is running env/default config — typically with
-    the proxy off — and only a buried stderr warning says why. Surfaced by
+    """Set when the proxy config path could not be examined, or the file could
+    not be read, parsed or validated, at startup (#611, #1638): the server is
+    running env/default config — typically with the proxy off — and only a
+    buried stderr warning says why. Surfaced by
     ``stm_proxy_health`` so the failure is visible from inside the client."""
     registered_proxy_tools: Mapping[str, ProxyToolInfo] = field(default_factory=dict)
     """The lifespan's own registry of proxied tools it registered, keyed by
