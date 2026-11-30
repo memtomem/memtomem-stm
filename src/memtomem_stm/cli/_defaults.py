@@ -6,8 +6,6 @@ resolution cannot drift when commands live in modules that import each other.
 default in ``proxy/config.py`` because the proxy layer must not import CLI code.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -28,7 +26,7 @@ class ResolvedConfigPath(NamedTuple):
 
 
 def resolve_cli_config_path(
-    config_path: str | None, *, overlay: EnvOverlayResult | None = None
+    config_path: str | None, *, overlay: "EnvOverlayResult | None" = None
 ) -> ResolvedConfigPath:
     """Resolve a command's ``--config`` value: explicit flag > env > default.
 
@@ -54,8 +52,9 @@ def resolve_cli_config_path(
     say) also falls through: the server rejects that environment at startup,
     and the CLI keeps its pre-#848 target rather than inventing one.
 
-    ``overlay`` lets a caller that also loads with the overlay collect it
-    once: every collection logs its own warning for a rejected block.
+    *overlay* is a ``collect_proxy_env_overrides()`` result the caller also
+    reads, so the environment is resolved, and a rejected payload warned
+    about, once per command.
     """
     if config_path is not None:
         return ResolvedConfigPath(config_path, "flag")

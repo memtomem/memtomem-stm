@@ -5628,6 +5628,131 @@ class TestInitMcpRegistration:
         assert payload["servers"] == ["demo"]
         assert payload["client"] == "skip"
 
+    # #1604: the registration's runtime policy resolves before the config is
+    # written, so a broken MEMTOMEM_STM_* value leaves no half-done setup.
+    _BAD_POLICY_ENV = "MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS"
+    _DEMO_JSON = ["init", "--demo", "--no-validate", "--client", "json", "--lang", "en"]
+
+    def test_init_with_bad_policy_env_writes_nothing(self, runner, config, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in result.output
+        assert self._BAD_POLICY_ENV in result.output
+        assert not config.exists()
+        assert not (tmp_path / ".mcp.json").exists()
+
+    def test_init_json_with_bad_policy_env_writes_nothing(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False
+        assert payload["error"] == "setup_failed"
+        # First, so the wrapper's 1000-character cut drops the diagnostic, not this.
+        assert payload["message"].startswith("the proxy config was not saved;")
+        assert self._BAD_POLICY_ENV in payload["message"]
+        assert not config.exists()
+        assert not (tmp_path / ".mcp.json").exists()
+
+    def test_init_checks_policy_before_validating(self, runner, config, tmp_path, monkeypatch):
+        """A failed probe prints "Saving config anyway"; with a bad policy the
+        config is not saved, so the check runs before any probe."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        probed: list[object] = []
+
+        async def fake_probe(servers, timeout):  # noqa: ANN001, ANN202
+            probed.append(servers)
+            return {}
+
+        monkeypatch.setattr(proxy_mod, "_probe_servers", fake_probe)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        argv = [arg for arg in self._DEMO_JSON if arg != "--no-validate"]
+
+        result = runner.invoke(cli, [*argv, "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in json.loads(result.stdout)["message"]
+        assert probed == []
+
+    def test_init_rerun_after_bad_policy_env_succeeds(self, runner, config, tmp_path, monkeypatch):
+        """The failed run left no config, so a plain rerun is not refused as
+        "config already exists"."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        first = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+        assert first.exit_code == 1, first.output
+        monkeypatch.delenv(self._BAD_POLICY_ENV)
+
+        second = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert second.exit_code == 0, second.output
+        assert config.exists()
+        assert (tmp_path / ".mcp.json").exists()
+
+    def test_init_pre_write_check_completes_env_override_from_the_draft(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """A per-field env override of a server the new config declares works
+        today (the post-write resolution completes it from the file). The
+        pre-write check must complete it from the draft, or it would refuse a
+        setup that succeeds: before the write there is no file to read."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__demo__COMPRESSION", "none")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(config.read_text(encoding="utf-8"))["upstream_servers"]["demo"]
+        mcp = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+        server_env = mcp["mcpServers"]["memtomem-stm"]["env"]
+        assert server_env["MEMTOMEM_STM_PROXY__CONFIG_PATH"] == str(config.resolve())
+
+    def test_init_resume_on_absent_config_checks_before_writing(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """``--resume`` with no config yet takes the fresh-write branch."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, "--resume", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in result.output
+        assert not config.exists()
+
+    @pytest.mark.parametrize("command", ["register", "resume"])
+    def test_existing_config_keeps_the_original_policy_message(
+        self, runner, config, tmp_path, monkeypatch, command
+    ):
+        """``register`` and ``init --resume`` on an existing config write no
+        proxy config, so they say nothing about saving it."""
+        monkeypatch.chdir(tmp_path)
+        config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        argv = (
+            ["register", "--client", "json"]
+            if command == "register"
+            else [*self._DEMO_JSON, "--resume"]
+        )
+
+        result = runner.invoke(cli, [*argv, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "prevented resolving the registration's runtime policy" in result.output
+        assert "was not saved" not in result.output
+        assert json.loads(config.read_text(encoding="utf-8"))["upstream_servers"] == {}
+
     def test_choice_1_calls_claude_mcp_add_with_expected_args(
         self, runner, config, no_discovery, fake_claude
     ):
