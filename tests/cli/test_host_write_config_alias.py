@@ -119,6 +119,27 @@ def test_helper_passes_existing_case_variants_that_are_distinct_files(home):
     assert _proxy_config_alias_error(upper, lower) is None
 
 
+def test_helper_refuses_when_the_identity_probe_fails(config, home, monkeypatch):
+    # Both files exist and the names differ, so only ``samefile`` can tell;
+    # when it errors, the check fails closed.
+    other = home / "proj" / ".mcp.json"
+    other.write_text("{}")
+
+    def broken(a, b):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(os.path, "samefile", broken)
+    message = _proxy_config_alias_error(other, config)
+    assert message is not None and "cannot tell whether" in message
+    assert "PermissionError" in message
+
+
+def test_helper_refuses_a_case_variant_under_a_missing_parent(home):
+    # Same name as the config, parent directory absent: nothing to stat.
+    message = _proxy_config_alias_error(home / "missing" / ".MCP.JSON", home / ".mcp.json")
+    assert message is not None and "cannot tell whether" in message
+
+
 def test_helper_passes_distinct_files(config, home):
     other = home / "proj" / ".mcp.json"
     assert _proxy_config_alias_error(other, config) is None
@@ -291,6 +312,22 @@ def _assert_prune_refused(config: Path, home: Path, before: bytes) -> None:
     assert result.exit_code == 1, result.output
     assert config.read_bytes() == before
     assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_import_without_prune_does_not_tell_the_user_to_edit_the_proxy_config(
+    config, home, monkeypatch
+):
+    # Import only (no --prune, no TTY): the "still registered" note must not
+    # send the user to edit the Desktop config when it is the proxy config.
+    doc = json.loads(config.read_text())
+    doc["mcpServers"] = {"dv": {"command": "echo", "args": ["dv"]}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    result = CliRunner().invoke(cli, ["add", "--from-clients", "--all", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert "dv" in _upstreams(config)  # the import itself ran
+    assert "give the two separate files" in result.output
+    assert "remove 'dv' under mcpServers" not in result.output
 
 
 def test_prune_text_mode_does_not_tell_the_user_to_edit_the_proxy_config(config, home, monkeypatch):

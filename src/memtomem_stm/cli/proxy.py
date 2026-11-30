@@ -1429,32 +1429,30 @@ def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
     case-sensitive filesystem too — there is no file identity to compare,
     and refusing is the side that loses nothing.
     """
+    # Fail closed: a path that cannot be resolved (a symlink loop raises
+    # RuntimeError before Python 3.13; an unexpandable ``~user``; a NUL byte)
+    # or an identity probe that errors (a missing parent directory, a
+    # permission error) is refused with the paths, never let through.
     try:
         target = dest.expanduser().resolve()
         config = proxy_config.expanduser().resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        # A symlink loop (RuntimeError before Python 3.13), an unexpandable
-        # ``~user`` or a NUL byte: the writer would fail on the same path, so
-        # refuse here with the paths instead of a traceback.
-        return (
-            f"cannot tell whether the host config {_disp(str(dest))} is the proxy config "
-            f"{_disp(str(proxy_config))} ({type(exc).__name__}); refusing to write a host "
-            "registration into it, nothing was written"
-        )
-    # String equality, not ``Path`` equality: a Windows path compares
-    # case-insensitively, which would equate two distinct files in a
-    # case-sensitive directory before ``samefile`` could tell them apart.
-    alias = str(target) == str(config)
-    if not alias:
-        try:
+        # String equality, not ``Path`` equality: a Windows path compares
+        # case-insensitively, which would equate two distinct files in a
+        # case-sensitive directory before ``samefile`` could tell them apart.
+        alias = str(target) == str(config)
+        if not alias:
             if target.exists() and config.exists():
                 # Identity is known: two existing files that are not the
                 # same file are distinct, whatever their names.
                 alias = os.path.samefile(target, config)
             elif target.name.casefold() == config.name.casefold():
                 alias = os.path.samefile(target.parent, config.parent)
-        except OSError:
-            alias = False
+    except (OSError, RuntimeError, ValueError) as exc:
+        return (
+            f"cannot tell whether the host config {_disp(str(dest))} is the proxy config "
+            f"{_disp(str(proxy_config))} ({type(exc).__name__}); refusing to write a host "
+            "registration into it, nothing was written"
+        )
     if not alias:
         return None
     return (
@@ -5763,13 +5761,14 @@ def _overlap_hint(cand: _DiscoveredCandidate) -> str:
     return f"  ({'; '.join(parts)})"
 
 
-def _prune_failure_hint(name: str, source: str, proxy_config: Path) -> str:
-    """Manual step for a failed prune row.
+def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
+    """:func:`_source_removal_hint`, unless the source file is the proxy config.
 
-    A row refused because the Claude Desktop config is the proxy config
-    (#1636) must not be told to edit that file by hand — that is the write
-    the refusal exists to prevent. The alias is asked again here, from the
-    same inputs as the refusal, rather than read back out of the error text.
+    Used wherever a removal hint is printed for a prunable source — a failed
+    prune row, or the import-only "still registered" note. When the Claude
+    Desktop config is the proxy config (#1636), "edit that file by hand" is
+    the write the prune refusal exists to prevent. The alias is asked from
+    the same inputs as the refusal, never read back out of an error text.
     """
     spec = _SOURCE_BY_LABEL.get(source)
     if (
@@ -5780,7 +5779,7 @@ def _prune_failure_hint(name: str, source: str, proxy_config: Path) -> str:
     ):
         return (
             f"# The Claude Desktop config is the proxy config {_disp(str(proxy_config))}: "
-            "give the two separate files, then re-run the prune."
+            "give the two separate files, then prune."
         )
     return _source_removal_hint(name, source)
 
@@ -5874,7 +5873,9 @@ def _print_conflict_rows(candidates: list[_DiscoveredCandidate]) -> None:
         click.echo(f"{_warn('Note:')} {row}")
 
 
-def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate]) -> None:
+def _print_source_removal_hints(
+    imported_candidates: list[_DiscoveredCandidate], *, config_path: Path
+) -> None:
     """Print the post-import dual-registration warning, deduped across sources.
 
     A single server can be discovered in more than one client (e.g. Claude
@@ -5887,7 +5888,7 @@ def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate])
     seen: set[str] = set()
     for cand in imported_candidates:
         for registration in cand.registrations:
-            line = _source_removal_hint(cand.name, registration.source)
+            line = _source_removal_hint_for(cand.name, registration.source, config_path)
             if line in seen:
                 continue
             seen.add(line)
@@ -6364,7 +6365,7 @@ def _handle_source_prune(
 
     if not should_prune:
         if not quiet:
-            _print_source_removal_hints(imported_candidates)
+            _print_source_removal_hints(imported_candidates, config_path=config_path)
             _print_conflict_rows(imported_candidates)
         return [], [], manual
 
@@ -6423,7 +6424,7 @@ def _report_prune_results(
         click.echo("", err=True)
         click.echo("To remove them manually:", err=True)
         for name, src, _ in failed:
-            click.echo(f"  {_prune_failure_hint(name, src, config_path)}", err=True)
+            click.echo(f"  {_source_removal_hint_for(name, src, config_path)}", err=True)
     return bool(failed)
 
 
@@ -8836,7 +8837,12 @@ def prune(
             "conflicts": conflicts or [],
             "pruned": [{"name": n, "source": s} for n, s in pruned],
             "failed": [
-                {"name": n, "source": s, "error": e, "hint": _prune_failure_hint(n, s, resolved)}
+                {
+                    "name": n,
+                    "source": s,
+                    "error": e,
+                    "hint": _source_removal_hint_for(n, s, resolved),
+                }
                 for n, s, e in failed
             ],
             # Plugin servers STM never imported, so prune has nothing to
