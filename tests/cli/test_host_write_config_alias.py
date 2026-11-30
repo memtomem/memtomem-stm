@@ -232,8 +232,44 @@ def test_eject_text_mode_does_not_tell_the_user_to_paste_into_the_proxy_config(c
     result = CliRunner().invoke(cli, args)
     assert result.exit_code != 0, result.output
     assert "is the proxy config" in result.output
-    assert "re-run with --to naming the host's own config" in result.output
+    # ``--to`` is offered only with the recorded-origin caveat: it does not
+    # override a usable origin.
+    assert "correct the entry's recorded origin, or pass --to when it has none" in result.output
     assert "add under mcpServers" not in result.output
+
+
+def test_helper_passes_an_absent_case_variant_of_an_existing_config(home):
+    # Case-sensitive filesystem only: there, ``.mcp.json`` is absent while
+    # ``.MCP.JSON`` exists, so they are different entries.
+    config = home / ".MCP.JSON"
+    config.write_text("{}")
+    if (home / ".mcp.json").exists():
+        pytest.skip("case-insensitive filesystem: the two names are one file")
+    assert _proxy_config_alias_error(home / ".mcp.json", config) is None
+
+
+def test_eject_checks_the_literal_recorded_origin_path_too(home, monkeypatch):
+    # The recorded origin is ``~/host.json``. The writer would expand it to
+    # $HOME/host.json (absent, distinct), but the verify opens it as written,
+    # relative to the cwd — ``proj/~/host.json``, which is the proxy config
+    # and already holds the restore payload. Skip-write + verify would then
+    # drop the upstream.
+    literal_dir = home / "proj" / "~"
+    literal_dir.mkdir()
+    config = literal_dir / "host.json"
+    doc = _config_doc()
+    doc["upstream_servers"]["sv"]["origin"] = {
+        "source": {"kind": "mcp-json", "path": "~/host.json"}
+    }
+    doc["mcpServers"] = {"sv": {"type": "stdio", "command": "echo"}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    result = CliRunner().invoke(cli, ["eject", "sv", "--yes", "--json", "--config", str(config)])
+    assert result.exit_code != 0, result.output
+    [row] = json.loads(result.stdout)["failed"]
+    assert ALIAS in row["error"], result.output
+    assert "sv" in _upstreams(config)
+    assert config.read_bytes() == before
 
 
 def test_eject_to_a_distinct_file_still_restores(config, home):

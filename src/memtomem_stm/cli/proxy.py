@@ -1441,10 +1441,12 @@ def _proxy_config_alias(dest: Path, proxy_config: Path) -> tuple[str, str | None
       case-insensitive on Windows and would equate distinct files);
     * both files present → yes exactly when they are the same file
       (``samestat``; a hard link counts, conservatively);
-    * one absent → it can only become the other's entry under a name equal
-      up to case in the same directory; with names that differ → no, else
-      compare the parent directories: both present → ``samestat``, exactly
-      one present → no, neither present → unknown;
+    * exactly one present → no: a case variant of an existing file would
+      have stat-ed as that file on a case-insensitive filesystem;
+    * both absent → they can only become one entry under names equal up to
+      case in the same directory; names that differ → no, else compare the
+      parent directories: both present → ``samestat``, exactly one present
+      → no, neither present → unknown;
     * any probe that fails for a reason other than absence (a permission
       error, a symlink loop, an unexpandable ``~user``, a NUL byte) → unknown.
     """
@@ -1457,6 +1459,13 @@ def _proxy_config_alias(dest: Path, proxy_config: Path) -> tuple[str, str | None
         config_st = _stat_unless_absent(config)
         if target_st is not None and config_st is not None:
             return ("yes" if os.path.samestat(target_st, config_st) else "no", None)
+        if target_st is not None or config_st is not None:
+            # One name resolves to a file and the other to nothing, so they
+            # are different entries: on a case-insensitive filesystem a case
+            # variant of an existing file would have stat-ed as that file.
+            return ("no", None)
+        # Neither exists yet: only names equal up to case in one directory
+        # can become one entry.
         if target.name.casefold() != config.name.casefold():
             return ("no", None)
         target_parent = _stat_unless_absent(target.parent)
@@ -9397,17 +9406,47 @@ def _eject_failure_hint(
     the refusal prevented. The alias is asked again from the same inputs as
     the refusal, not read back out of the error text.
     """
-    host_config = _eject_host_config_path(kind, path)
-    if host_config is not None:
+    for host_config in _eject_alias_paths(kind, path):
         hint = _proxy_config_alias_hint(
             host_config,
             proxy_config,
-            "re-run with --to naming the host's own config, or give the two separate "
+            # ``--to`` does not override a usable recorded origin, so it is
+            # offered only for an entry without one.
+            "point the restore at the host's own config — correct the entry's "
+            "recorded origin, or pass --to when it has none — or give the two separate "
             f"files ('{_disp(name)}' remains in STM).",
         )
         if hint is not None:
             return hint
     return _eject_manual_hint(name, kind, path, payload)
+
+
+def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
+    """Every spelling of an eject target that must not be the proxy config.
+
+    The writer expands ``~`` (:func:`atomic_write_text`), while the verify
+    opens the recorded path as written, relative to the cwd
+    (:func:`_read_host_servers`). A recorded ``~/x`` is therefore checked both
+    ways: if either reaches the proxy config, the write or the verify would
+    land there.
+    """
+    host_config = _eject_host_config_path(kind, path)
+    if host_config is None:
+        return []
+    paths = [host_config]
+    if not host_config.is_absolute():
+        # ``cwd / "~/x"`` no longer starts with ``~``, so it is not expanded.
+        paths.append(Path.cwd() / host_config)
+    return paths
+
+
+def _eject_alias_error(kind: str, path: str | None, proxy_config: Path) -> str | None:
+    """The alias refusal for an eject target, checking each of its spellings."""
+    for host_config in _eject_alias_paths(kind, path):
+        error = _proxy_config_alias_error(host_config, proxy_config)
+        if error is not None:
+            return error
+    return None
 
 
 def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str, Any]) -> str:
@@ -10131,12 +10170,10 @@ def eject(
             # Claude Code's global config included, whose write goes through
             # `claude mcp add-json`. Also before the secret prompt: a row that
             # is refused anyway must not ask for argv-exposure consent.
-            host_config = _eject_host_config_path(plan.kind, plan.path)
-            if host_config is not None:
-                alias = _proxy_config_alias_error(host_config, resolved)
-                if alias is not None:
-                    failed.append((plan, alias + " — the STM entry is kept"))
-                    continue
+            alias = _eject_alias_error(plan.kind, plan.path, resolved)
+            if alias is not None:
+                failed.append((plan, alias + " — the STM entry is kept"))
+                continue
 
             if plan.needs_secret_confirm:
                 ok = click.confirm(
