@@ -1414,12 +1414,58 @@ def _echo_kept_registration(mcp_path: Path) -> None:
         click.echo(f"    {_disp(refresh)}")
 
 
+def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
+    """Refuse a host-config write whose destination may be the proxy config (#1636).
+
+    Both paths are resolved as :func:`atomic_write_text` resolves its target
+    (``expanduser().resolve()``), so a symlink, a symlinked parent, a dangling
+    symlink or a ``~`` reaches the same file here as in the writer.
+
+    Deliberately conservative: it refuses whenever the two *may* be one
+    directory entry rather than modelling what ``os.replace`` would clobber.
+    A hard link is refused although the atomic replace would leave the
+    proxy config's own entry alone, and names that differ only in case in
+    the same directory are refused on a case-sensitive filesystem too —
+    the check cannot stat an entry that does not exist yet, and refusing is
+    the side that loses nothing.
+    """
+    try:
+        target = dest.expanduser().resolve()
+        config = proxy_config.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # A symlink loop (RuntimeError before Python 3.13), an unexpandable
+        # ``~user`` or a NUL byte: the writer would fail on the same path, so
+        # refuse here with the paths instead of a traceback.
+        return (
+            f"cannot tell whether the host config {_disp(str(dest))} is the proxy config "
+            f"{_disp(str(proxy_config))} ({type(exc).__name__}); refusing to write a host "
+            "registration into it, nothing was written"
+        )
+    alias = target == config
+    if not alias:
+        try:
+            if target.exists() and config.exists():
+                alias = os.path.samefile(target, config)
+            if not alias and target.name.casefold() == config.name.casefold():
+                alias = os.path.samefile(target.parent, config.parent)
+        except OSError:
+            alias = False
+    if not alias:
+        return None
+    return (
+        f"the host config {_disp(str(dest))} is the proxy config "
+        f"{_disp(str(proxy_config))}; refusing to write a host registration into it, "
+        "nothing was written"
+    )
+
+
 def _write_mcp_json_for_stm(
     target_dir: Path,
     server_cmd: str,
     server_args: list[str],
     env: dict[str, str] | None = None,
     *,
+    proxy_config: Path,
     replace_existing: bool = False,
 ) -> tuple[Path, bool]:
     """Write or merge ``<target_dir>/.mcp.json`` with the memtomem-stm entry.
@@ -1430,6 +1476,12 @@ def _write_mcp_json_for_stm(
     registration already in the file. On abort the file is left untouched.
     """
     mcp_path = target_dir / ".mcp.json"
+    alias = _proxy_config_alias_error(mcp_path, proxy_config)
+    if alias is not None:
+        # One line, and the last on stderr: the ``--json`` setup wrapper
+        # reports the last stderr line as its ``message``.
+        click.echo(f"{_err('Error:')} {alias}.", err=True)
+        raise SystemExit(1)
     existing: dict[str, Any]
     if mcp_path.exists():
         try:
@@ -1731,6 +1783,7 @@ def _run_mcp_integration(
             server_cmd,
             server_args,
             server_env,
+            proxy_config=config_path,
             replace_existing=replace_registration,
         )
         if written:
@@ -1791,6 +1844,7 @@ def _run_mcp_integration(
         server_cmd,
         server_args,
         server_env,
+        proxy_config=config_path,
         replace_existing=replace_registration,
     )
     if written:
@@ -6060,6 +6114,7 @@ def _prune_imported_candidates(
     imported_candidates: list[_DiscoveredCandidate],
     *,
     pruned_at: str,
+    proxy_config: Path,
     allowed_sources: set[tuple[str, str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
     """Prune each imported candidate from every source that registered it.
@@ -6106,6 +6161,14 @@ def _prune_imported_candidates(
                 # copies of the rule drift apart.
                 failed.append((cand.name, src, refusal))
                 continue
+            if registration.spec.claude_scope is None:
+                # The direct-edit writer (`_desktop_json_remove_entry`) is the
+                # only one here that opens a file STM picks; refused before
+                # the backup append for the same reason as above (#1636).
+                alias = _proxy_config_alias_error(_desktop_config_path(), proxy_config)
+                if alias is not None:
+                    failed.append((cand.name, src, alias))
+                    continue
             ok, err = _append_pruned_backup(
                 cand.name, registration.source_ref, registration.raw, pruned_at
             )
@@ -6282,6 +6345,7 @@ def _handle_source_prune(
     pruned, failed = _prune_imported_candidates(
         imported_candidates,
         pruned_at=pruned_at,
+        proxy_config=config_path,
         allowed_sources={(row["name"], row["source"]) for row in writable},
     )
     servers = data.get("upstream_servers")
@@ -8888,6 +8952,7 @@ def prune(
         pruned, failed = _prune_imported_candidates(
             dual,
             pruned_at=pruned_at,
+            proxy_config=resolved,
             allowed_sources=allowed_sources,
         )
     else:
@@ -9587,16 +9652,30 @@ def _argv_spawn_error(name: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _eject_direct_target(plan: _EjectPlan) -> Path | None:
+    """The file eject edits itself for ``plan``; ``None`` for any other kind.
+
+    The writer below and the eject loop's alias check (#1636) both read this,
+    so the file checked is the file written.
+    """
+    if plan.kind == "mcp-json":
+        # ``plan.path`` is always set for mcp-json by plan resolution (the
+        # preflight rejected pathless targets); mypy can't see that invariant.
+        return Path(plan.path or "")
+    if plan.kind == "claude-desktop":
+        return _desktop_config_path()
+    return None
+
+
 def _eject_host_write(plan: _EjectPlan) -> tuple[bool, str | None]:
     """Dispatch the host write for one resolved plan (RFC §4.1 writer table)."""
     assert plan.payload is not None
     spec = _SOURCE_BY_KIND[plan.kind]
     if not spec.managed:
         # Plan resolution already refuses these, so this is the backstop rather
-        # than the gate — but the final branch below writes Claude Desktop's
-        # config for every kind it does not recognize, which is exactly the
-        # wrong-file write #955 exists to prevent. A second reader of a rule
-        # goes wrong one copy at a time, so both copies say it.
+        # than the gate (#955): a write to a config mms does not manage is a
+        # wrong-file write. A second reader of a rule goes wrong one copy at a
+        # time, so both copies say it.
         return (False, f"{spec.label} entries cannot be ejected — mms never writes that config")
     if plan.kind in ("claude-user", "claude-project"):
         scope = spec.claude_scope or "user"
@@ -9637,9 +9716,9 @@ def _eject_host_write(plan: _EjectPlan) -> tuple[bool, str | None]:
                     f"'{plan.name}' from the host and it was not added back",
                 )
         return _claude_mcp_add_json(plan.name, plan.payload, scope, cwd=cwd)
-    # ``plan.path`` is always set for mcp-json by plan resolution (the
-    # preflight rejected pathless targets); mypy can't see that invariant.
-    target = Path(plan.path or "") if plan.kind == "mcp-json" else _desktop_config_path()
+    target = _eject_direct_target(plan)
+    if target is None:
+        return (False, f"{spec.label} entries cannot be ejected — mms has no writer for it")
     # .mcp.json is a shared project file (0644 precedent in
     # _write_mcp_json_for_stm); the Desktop config carries secrets (0600).
     default_mode = 0o644 if plan.kind == "mcp-json" else 0o600
@@ -9961,6 +10040,16 @@ def eject(
                 )
                 if not ok:
                     failed.append((plan, "secret gate declined"))
+                    continue
+
+            # Before the skip-write branch as well as the write (#1636): a
+            # matching entry already in the proxy config would otherwise skip
+            # the write, verify against that same file, and drop the upstream.
+            direct_target = _eject_direct_target(plan)
+            if direct_target is not None:
+                alias = _proxy_config_alias_error(direct_target, resolved)
+                if alias is not None:
+                    failed.append((plan, alias + " — the STM entry is kept"))
                     continue
 
             wrote = False

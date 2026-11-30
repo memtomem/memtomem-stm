@@ -1,0 +1,270 @@
+"""A host write whose destination is the proxy config itself is refused (#1636).
+
+``eject`` restores, ``init``/``register`` JSON registrations and the Claude
+Desktop prune each write a host config file STM picks. When that file is the
+proxy config — named directly, through a symlink, or by a case variant — the
+write used to merge an ``mcpServers`` block into ``stm_proxy.json`` and exit 0.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+import memtomem_stm.cli.proxy as proxy_module
+from memtomem_stm.cli.proxy import cli
+from helpers import set_home
+
+ALIAS = "is the proxy config"
+
+needs_symlink = pytest.mark.skipif(
+    sys.platform == "win32", reason="creating a symlink needs a privilege on Windows"
+)
+
+
+def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
+    # Imported per call so the CLI tests below still collect (and fail) on a
+    # tree without the helper.
+    from memtomem_stm.cli.proxy import _proxy_config_alias_error as helper
+
+    return helper(dest, proxy_config)
+
+
+def _config_doc() -> dict:
+    return {
+        "enabled": True,
+        "upstream_servers": {"sv": {"prefix": "sv", "command": "echo", "args": []}},
+    }
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch) -> Path:
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.delenv("MEMTOMEM_STM_PROXY", raising=False)
+    monkeypatch.delenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", raising=False)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.chdir(proj)
+    return tmp_path
+
+
+@pytest.fixture
+def config(home) -> Path:
+    path = home / "stm_proxy.json"
+    path.write_text(json.dumps(_config_doc(), indent=2), encoding="utf-8")
+    return path
+
+
+def _upstreams(path: Path) -> dict:
+    return json.loads(path.read_text())["upstream_servers"]
+
+
+# ------------------------------------------------------------------ the helper
+
+
+def test_helper_same_path(config):
+    message = _proxy_config_alias_error(config, config)
+    assert message is not None and str(config) in message
+
+
+@needs_symlink
+def test_helper_symlink_and_symlinked_parent(config, home):
+    link = home / "link.json"
+    link.symlink_to(config)
+    assert _proxy_config_alias_error(link, config) is not None
+    linked_dir = home / "linked_dir"
+    linked_dir.symlink_to(home, target_is_directory=True)
+    assert _proxy_config_alias_error(linked_dir / config.name, config) is not None
+
+
+@needs_symlink
+def test_helper_dangling_symlink_to_an_absent_config(home):
+    absent = home / "not-yet.json"
+    link = home / "link.json"
+    link.symlink_to(absent)
+    assert _proxy_config_alias_error(link, absent) is not None
+
+
+def test_helper_expands_tilde_like_the_writer(config):
+    # ``atomic_write_text`` expands ``~``; the check must see the same file.
+    assert _proxy_config_alias_error(Path("~") / config.name, config) is not None
+
+
+def test_helper_refuses_a_hard_link(config, home):
+    hard = home / "hard.json"
+    os.link(config, hard)
+    assert _proxy_config_alias_error(hard, config) is not None
+
+
+def test_helper_refuses_a_case_variant_even_when_absent(home):
+    # Refused on every filesystem: on a case-insensitive one the two names are
+    # one entry, and the check cannot stat an entry that does not exist yet.
+    assert _proxy_config_alias_error(home / ".MCP.JSON", home / ".mcp.json") is not None
+
+
+def test_helper_passes_distinct_files(config, home):
+    other = home / "proj" / ".mcp.json"
+    assert _proxy_config_alias_error(other, config) is None
+    other.write_text("{}")
+    assert _proxy_config_alias_error(other, config) is None
+
+
+# ----------------------------------------------------------------------- eject
+
+
+def _eject(target: str, config: Path, *extra: str):
+    args = ["eject", "sv", "--yes", "--json", "--config", str(config), "--to", target, *extra]
+    return CliRunner().invoke(cli, args)
+
+
+def _assert_eject_refused(result, config: Path, before: bytes) -> None:
+    assert result.exit_code != 0, result.output
+    document = json.loads(result.stdout)
+    reasons = " ".join(str(row) for row in document.get("failed", []))
+    assert ALIAS in reasons, result.output
+    assert config.read_bytes() == before
+
+
+def test_eject_keep_into_the_config_itself_is_refused(config):
+    # The issue's measured form.
+    before = config.read_bytes()
+    result = _eject(f"mcp-json:{config}", config, "--keep")
+    _assert_eject_refused(result, config, before)
+
+
+@needs_symlink
+def test_eject_through_a_symlink_is_refused(config, home):
+    link = home / "proj" / ".mcp.json"
+    link.symlink_to(config)
+    before = config.read_bytes()
+    result = _eject(f"mcp-json:{link}", config)
+    _assert_eject_refused(result, config, before)
+    assert "sv" in _upstreams(config)
+
+
+def test_eject_without_keep_keeps_the_upstream_when_the_entry_is_already_there(config):
+    # A matching ``mcpServers`` entry already in the proxy config (e.g. left by
+    # an aliased restore before #1636) takes eject's skip-write path, which
+    # verifies against that same file. It must not remove the upstream.
+    # The entry is the exact restore payload, so verification would pass.
+    doc = json.loads(config.read_text())
+    doc["mcpServers"] = {"sv": {"type": "stdio", "command": "echo"}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    result = _eject(f"mcp-json:{config}", config)
+    _assert_eject_refused(result, config, before)
+    assert "sv" in _upstreams(config)
+
+
+def test_eject_to_a_distinct_file_still_restores(config, home):
+    # Positive control: the guard does not touch a real host file.
+    target = home / "proj" / ".mcp.json"
+    result = _eject(f"mcp-json:{target}", config, "--keep")
+    assert result.exit_code == 0, result.output
+    assert "sv" in json.loads(target.read_text())["mcpServers"]
+
+
+# ---------------------------------------------------------- init / register json
+
+
+@needs_symlink
+def test_init_resume_json_through_a_symlinked_mcp_json_is_refused(config, home):
+    (home / "proj" / ".mcp.json").symlink_to(config)
+    before = config.read_bytes()
+    args = ["init", "--resume", "--client", "json", "--config", str(config)]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert config.read_bytes() == before
+
+
+@needs_symlink
+def test_init_resume_json_reports_the_alias_as_the_json_message(config, home):
+    (home / "proj" / ".mcp.json").symlink_to(config)
+    before = config.read_bytes()
+    args = ["init", "--resume", "--client", "json", "--config", str(config), "--json"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert ALIAS in json.loads(result.stdout)["message"]
+    assert config.read_bytes() == before
+
+
+def test_register_json_into_a_distinct_mcp_json_still_writes(config, home):
+    # Positive control for the writer guard.
+    result = CliRunner().invoke(cli, ["register", "--client", "json", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert "memtomem-stm" in json.loads((home / "proj" / ".mcp.json").read_text())["mcpServers"]
+
+
+def test_init_resume_json_with_the_config_as_the_mcp_json_is_refused(home):
+    # No symlink: the proxy config is ``./.mcp.json`` itself (runs on Windows too).
+    config = home / "proj" / ".mcp.json"
+    config.write_text(json.dumps(_config_doc(), indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    args = ["init", "--resume", "--client", "json", "--config", str(config), "--json"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert ALIAS in json.loads(result.stdout)["message"]
+    assert config.read_bytes() == before
+
+
+def test_an_unresolvable_destination_is_refused_not_a_traceback(config, monkeypatch):
+    # A symlink loop raises RuntimeError from ``resolve`` before Python 3.13;
+    # forced here so the outcome does not depend on the interpreter.
+    real_resolve = Path.resolve
+
+    def resolve(self, strict=False):
+        if self.name == ".mcp.json":
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    args = ["init", "--resume", "--client", "json", "--config", str(config), "--json"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    message = json.loads(result.stdout)["message"]
+    assert "cannot tell whether" in message and "RuntimeError" in message
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+# ------------------------------------------------------------- desktop prune
+
+
+def _seed_desktop_row(config: Path) -> None:
+    # The Desktop config is the proxy config, which also lists ``sv`` under
+    # ``mcpServers`` — so discovery finds a Desktop row to prune.
+    doc = json.loads(config.read_text())
+    doc["mcpServers"] = {"sv": {"command": "echo", "args": []}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _assert_prune_refused(config: Path, home: Path, before: bytes) -> None:
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
+    document = json.loads(result.stdout)
+    assert document["pruned"] == [], result.output
+    assert any(ALIAS in json.dumps(row) for row in document["failed"]), result.output
+    assert config.read_bytes() == before
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_prune_from_a_desktop_config_that_is_the_proxy_config_is_refused(config, home, monkeypatch):
+    _seed_desktop_row(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    _assert_prune_refused(config, home, config.read_bytes())
+
+
+@needs_symlink
+def test_prune_from_a_desktop_config_symlinked_to_the_proxy_config_is_refused(
+    config, home, monkeypatch
+):
+    _seed_desktop_row(config)
+    desktop = home / "desktop" / "claude_desktop_config.json"
+    desktop.parent.mkdir()
+    desktop.symlink_to(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: desktop)
+    _assert_prune_refused(config, home, config.read_bytes())
