@@ -1082,10 +1082,22 @@ def _measure(monkeypatch, tmp_path, proxy_file) -> dict[str, Any]:
     return checks
 
 
-def _replay(monkeypatch, tmp_path, proxy_file, *, hook_route: bool) -> None:
+def _replay(
+    monkeypatch,
+    tmp_path,
+    proxy_file,
+    *,
+    hook_route: bool,
+    hook_command: dict[str, str] | None = None,
+) -> None:
     """Doctor rerun after the advice was applied: that same run waits on the
-    expected route's daemon, named by its start command and its fingerprint."""
-    if hook_route:
+    expected route's daemon, named by its start command and its fingerprint.
+
+    *hook_command*: the registered command's flag variables, for a hook route
+    built with them (its daemon is then started with ``--hook-command claude``)."""
+    if hook_route and hook_command is not None:
+        expected, start = _fp(monkeypatch, **hook_command), f"mms daemon start {HOOKED}"
+    elif hook_route:
         expected, start = _bare_fp(monkeypatch), "mms daemon start"
     else:
         expected = config_fingerprint(stm_config_for_cli(str(proxy_file)), create_key=True)
@@ -1166,6 +1178,22 @@ def test_a_nested_opt_out_is_replayed_by_adding_the_flat_name(
     ), row
     monkeypatch.setenv(HOOK_GATE, "true")
     monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": true, "daemon_timeout_seconds": 7}')
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+def test_a_payload_key_in_another_case_is_named(home, proxy_file, monkeypatch, tmp_path):
+    # Settings matches the payload's keys case-insensitively; the raw JSON
+    # holds no ``use_daemon`` key, so the advice reads what settings resolves.
+    monkeypatch.setenv(HOOK_BLOCK, '{"USE_DAEMON": false}')
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"{_SET_HOOK} and {_HOOK_PAYLOAD} or {_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    monkeypatch.setenv(HOOK_GATE, "true")
+    monkeypatch.setenv(HOOK_BLOCK, '{"USE_DAEMON": true}')
     _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
 
 
@@ -1268,13 +1296,20 @@ def test_the_no_daemon_branch_names_a_null_surfacing_block(
     _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
 
 
+def _hook_policy(flag: str, daemon_timeout: str) -> str:
+    """An installed command's words: every written form carries a daemon flag
+    (``host_runtime._policy_words``), so one without is not doctor's to read."""
+    policy = [flag, "--surfacing-timeout-seconds", "3"]
+    policy += ["--daemon-timeout-seconds", daemon_timeout, "--no-persist-query-text"]
+    return shlex.join(hook_command_words(hook_launcher(), "claude", policy))
+
+
+@pytest.mark.parametrize("flag", ["--no-daemon", "--use-daemon"])
 def test_a_hook_command_that_does_not_build_is_a_diagnostic(
-    home, proxy_file, monkeypatch, tmp_path
+    home, proxy_file, monkeypatch, tmp_path, flag
 ):
-    # Fixing the build alone leaves --no-daemon deciding the hook's route.
-    policy = ["--no-daemon", "--surfacing-timeout-seconds", "3"]
-    policy += ["--daemon-timeout-seconds", _EXTREME, "--no-persist-query-text"]
-    _settings(home, _cmd(shlex.join(hook_command_words(hook_launcher(), "claude", policy))))
+    # Only the hook's build fails (#1508's extreme deadline).
+    _settings(home, _cmd(_hook_policy(flag, _EXTREME)))
     _install(monkeypatch, LiveDaemons())
 
     checks = _measure(monkeypatch, tmp_path, proxy_file)
@@ -1285,12 +1320,18 @@ def test_a_hook_command_that_does_not_build_is_a_diagnostic(
         f"STM hook command at {FIRST} fails (see the env_overrides row), and "
         "surfacing.use_daemon is off"
     ), row
+    # Fixing the build alone leaves --no-daemon deciding the hook's route.
+    replace = ", and replace its --no-daemon with --use-daemon" if flag == "--no-daemon" else ""
     assert row["next_action"] == (
         f"fix the STM hook command at {FIRST}, whose configuration does not build (see "
-        "the env_overrides row), and replace its --no-daemon with --use-daemon, or "
-        f"{_SET_SURFACING}; {_rerun(proxy_file)}"
+        f"the env_overrides row){replace}, or {_SET_SURFACING}; {_rerun(proxy_file)}"
     ), row
     assert checks["env_overrides"]["status"] == "WARN", checks["env_overrides"]
+
+    # Replay: a deadline the build accepts, and --use-daemon for --no-daemon.
+    _settings(home, _cmd(_hook_policy("--use-daemon" if replace else flag, "5")))
+    flags = {PERSIST: "false", SURFACING_TIMEOUT: "3", DAEMON_TIMEOUT: "5"}
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True, hook_command=flags)
 
 
 def test_without_config_the_advice_ends_in_a_rerun(home, proxy_file, monkeypatch, tmp_path):

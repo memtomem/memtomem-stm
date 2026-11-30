@@ -143,13 +143,13 @@ changes inline only. See the deprecation policy in
   on every platform. That replaces `export
   MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
   true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
-  It adds `remove <name> from the environment (its null hides every …__*
+  It adds `remove <names> from the environment (its null hides every …__*
   variable; removing it applies them), then` when a `null` block hides them,
   and names the block's payload (`every spelling of the use_daemon key in
   <name>`) only when the spelling of the block variable that settings keeps
-  holds the key. Without
-  `--config` it ends in ``then rerun `mms doctor --measure-ltm` `` instead of
-  `mms daemon start`. When doctor's build of the registered hook command fails,
+  holds the key. Without `--config` it ends in
+  ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
+  `docs/cli.md` says so. When doctor's build of the registered hook command fails,
   the row names that build and the `env_overrides` row instead of offering
   `hook.use_daemon`.
 - `mms gateway mode --apply` now says when the environment overrides what it
