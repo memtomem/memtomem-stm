@@ -173,6 +173,17 @@ changes inline only. See the deprecation policy in
   reads `proxy config file could not be loaded`. The checks `mms` commands make
   on the path themselves (before the shared loader runs) are not changed: a
   looped path can still stop such a command on Python 3.12.
+- Upstream connection setup no longer turns a `KeyboardInterrupt` or
+  `SystemExit` raised while a cancelled setup is unwound into a connection
+  error; it propagates, as it already does when a connection is closed
+  (#1643, issue #1617).
+  **Behavior change**: when an upstream's transport cancels the connection
+  setup before it completes and unwinding it raises a `KeyboardInterrupt` or
+  `SystemExit` (bare or inside an exception group), that error now propagates
+  out of `start()` or the reconnect instead of being handled as that server's
+  connection failure (recorded as a failed server by `start()`, a failed
+  reconnect otherwise). A setup that fails with its own error still raises
+  that error.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and
