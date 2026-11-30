@@ -12,6 +12,7 @@ import pytest
 
 from memtomem_stm.proxy.config import (
     CacheConfig,
+    CleaningConfig,
     CompressionStrategy,
     ProgressiveConfig,
     ProxyConfig,
@@ -740,26 +741,89 @@ class TestMaxUpstreamChars:
             and "exceeded max_upstream_chars" in r.getMessage()
         ]
 
-    def test_shape_exact_cap_then_empty_block_is_just_the_text(self, caplog):
-        """The issue's reproduction (cap=3): no notice, no truncation warning."""
-        with caplog.at_level("WARNING", logger="memtomem_stm.proxy.manager"):
-            shaped = self._shape([_text_content("abc"), _text_content("")], 3)
+    # ── #1541: an empty block shapes the same whatever room is left ─────
 
-        assert shaped.original_text == "abc"
+    @pytest.mark.parametrize(
+        ("texts", "expected_text", "expected_lengths"),
+        [
+            (["abc", ""], "abc\n", (3, 0)),
+            (["abc", "", ""], "abc\n\n", (3, 0, 0)),
+            (["abc", None], "abc\n", (3, 0)),
+        ],
+    )
+    @pytest.mark.parametrize("cap", [3, 10])
+    def test_shape_empty_block_is_kept_at_and_below_the_cap(
+        self, caplog, texts, expected_text, expected_lengths, cap
+    ):
+        """At cap 3 the earlier blocks exactly fill the cap; at cap 10 they do
+        not. Both shape to the same text and parts, with no notice and no
+        truncation warning (the #1530 reproduction at cap 3)."""
+        blocks = [
+            SimpleNamespace(type="text", text=None) if t is None else _text_content(t)
+            for t in texts
+        ]
+        with caplog.at_level("WARNING", logger="memtomem_stm.proxy.manager"):
+            shaped = self._shape(blocks, cap)
+
+        assert shaped.original_text == expected_text
+        assert shaped.text_part_lengths == expected_lengths
         assert self._guard_warnings(caplog) == []
 
-    def test_shape_real_truncation_after_empty_block_is_unchanged(self, caplog):
-        """Positive control, and the byte-identity pin: the text, the single
-        notice and the one warning are what the guard produced before #1530 —
-        the skipped empty block adds no separator."""
+    @pytest.mark.parametrize("cap", [3, 10])
+    def test_shape_without_empty_block_has_no_separator(self, cap):
+        """Positive control: no empty block, no added newline, at either cap."""
+        shaped = self._shape([_text_content("abc")], cap)
+
+        assert shaped.original_text == "abc"
+        assert shaped.text_part_lengths == (3,)
+
+    def test_shape_empty_block_between_texts_below_cap_is_unchanged(self):
+        """A non-trailing empty block below the cap keeps its separator, as before."""
+        shaped = self._shape([_text_content("a"), _text_content(""), _text_content("b")], 10)
+
+        assert shaped.original_text == "a\n\nb"
+        assert shaped.text_part_lengths == (1, 0, 1)
+
+    _NOTICE = (
+        "\n\n[response truncated to {cap} chars at max_upstream_chars guard — "
+        "upstream returned an oversized payload]"
+    )
+
+    def test_shape_real_truncation_after_empty_block_at_exact_cap(self, caplog):
+        """Positive control: a later block that has text is still cut, with one
+        notice and one warning. The empty block before it now keeps its
+        separator, as it does below the cap (next test)."""
         with caplog.at_level("WARNING", logger="memtomem_stm.proxy.manager"):
             shaped = self._shape([_text_content("abc"), _text_content(""), _text_content("b")], 3)
 
-        assert shaped.original_text == (
-            "abc\n\n\n[response truncated to 3 chars at max_upstream_chars guard — "
-            "upstream returned an oversized payload]"
-        )
+        assert shaped.original_text == "abc\n\n" + self._NOTICE.format(cap=3)
+        assert shaped.original_text.count("max_upstream_chars guard") == 1
         assert len(self._guard_warnings(caplog)) == 1
+
+    def test_shape_real_truncation_after_empty_block_below_cap(self, caplog):
+        """The below-cap analog: the empty block's separator, then the cut text."""
+        with caplog.at_level("WARNING", logger="memtomem_stm.proxy.manager"):
+            shaped = self._shape([_text_content("abc"), _text_content(""), _text_content("xyz")], 4)
+
+        assert shaped.original_text == "abc\n\nx\n" + self._NOTICE.format(cap=4)
+        assert len(self._guard_warnings(caplog)) == 1
+
+    @pytest.mark.parametrize("cap", [3, 10])
+    async def test_exact_cap_and_below_deliver_the_same_text_without_cleaning(self, cap):
+        """The issue's last column: compression none, cleaning disabled. The
+        literal value also shows that cleaning is really off on this path (with
+        cleaning on, the trailing newline is stripped)."""
+        mgr = _make_manager(compression=CompressionStrategy.NONE)
+        mgr._config_loader._cached.max_upstream_chars = cap  # type: ignore[union-attr]
+        srv = mgr._config_loader._cached.upstream_servers["srv"]  # type: ignore[union-attr]
+        srv.cleaning = CleaningConfig(enabled=False)
+        mgr._connections["srv"].config = srv
+        session = _get_session(mgr)
+        session.call_tool.return_value = SimpleNamespace(
+            content=[_text_content("abc"), _text_content("")], is_error=False
+        )
+
+        assert await mgr.call_tool("srv", "tool", {}) == "abc\n"
 
 
 # ── Surfacing failure: graceful degradation ──────────────────────────────

@@ -6954,10 +6954,14 @@ class ProxyManager:
                 remaining = max_upstream - total_chars
                 if remaining <= 0:
                     # A block that exactly filled the cap leaves no room, but
-                    # only a block with text loses anything; an empty one is
-                    # skipped without claiming an oversized payload.
+                    # only a block with text loses anything. An empty one is
+                    # kept, as it is below the cap: it adds no characters, and
+                    # the separator it brings must not depend on whether the
+                    # earlier blocks landed exactly on the cap.
                     if text:
                         oversize = True
+                    else:
+                        text_parts.append(text)
                     continue
                 if len(text) > remaining:
                     text_parts.append(text[:remaining])

@@ -572,9 +572,24 @@ changes inline only. See the deprecation policy in
   text, and a truncation warning in the log; the guard now fires only when
   a block with text loses some or all of it. **Behavior change**: such a
   reply is now delivered without that notice and no longer logs the
-  warning; a reply that really is cut is unchanged. Replies the response
+  warning; a reply that really is cut is unchanged, except that the next
+  entry adds a newline to its joined text, before cleaning, when an empty
+  block sits at the cap. Replies the response
   cache stored with that notice are purged on its first successful open
   after the upgrade (cache key schema v9, issue #1540).
+- An empty text block now shapes the same whether or not the text blocks
+  before it exactly filled `max_upstream_chars` (issue #1541). Below the
+  cap an empty block was kept and the `"\n"` join gave it a separator; with
+  the cap exactly full it was skipped, so `["abc", ""]` shaped to `abc\n`
+  under a cap of 10 and to `abc` under a cap of 3. It is now kept in both
+  cases; no notice or warning is added, and a block with text after the cap
+  is still cut as before. **Behavior change**: only for a reply whose text
+  blocks reach the cap exactly and continue with an empty block, the joined
+  text, before cleaning, gains one newline per such block, and the sizes
+  recorded and shown from it (`original_chars`, on an upstream error also
+  `compressed_chars`, and the auto-index footer) count them, as they
+  already did below the cap. Rows an unreleased build wrote at cache key
+  schema v9 before this change are not purged.
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`

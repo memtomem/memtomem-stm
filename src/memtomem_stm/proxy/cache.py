@@ -551,7 +551,8 @@ class CachedResponse(str):
 # v9: markup removal no longer pairs across upstream text blocks (#1531) and
 # the SHAPE guard no longer reports a cut that did not happen (#1530); a v8 row
 # may be missing the text an older cleaner removed between two blocks, or carry
-# that spurious notice, and a hit served it (#1540).
+# that spurious notice, and a hit served it (#1540). v9 also covers SHAPE
+# keeping an empty text block when the cap is exactly full (#1541).
 _KEY_SCHEMA_VERSION = 9
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
