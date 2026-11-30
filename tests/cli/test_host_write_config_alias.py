@@ -107,6 +107,18 @@ def test_helper_refuses_a_case_variant_even_when_absent(home):
     assert _proxy_config_alias_error(home / ".MCP.JSON", home / ".mcp.json") is not None
 
 
+def test_helper_passes_existing_case_variants_that_are_distinct_files(home):
+    # Both exist and are different files (case-sensitive filesystem): the
+    # name fallback is only for when identity cannot be compared.
+    lower = home / ".mcp.json"
+    lower.write_text("{}")
+    upper = home / ".MCP.JSON"
+    if upper.exists():
+        pytest.skip("case-insensitive filesystem: the two names are one file")
+    upper.write_text("{}")
+    assert _proxy_config_alias_error(upper, lower) is None
+
+
 def test_helper_passes_distinct_files(config, home):
     other = home / "proj" / ".mcp.json"
     assert _proxy_config_alias_error(other, config) is None
@@ -157,6 +169,20 @@ def test_eject_without_keep_keeps_the_upstream_when_the_entry_is_already_there(c
     config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     before = config.read_bytes()
     result = _eject(f"mcp-json:{config}", config)
+    _assert_eject_refused(result, config, before)
+    assert "sv" in _upstreams(config)
+
+
+def test_eject_to_claude_user_when_claude_config_is_the_proxy_config(config, monkeypatch):
+    # Claude Code's global config is the proxy config and already holds the
+    # restore payload: the skip-write path would verify against the proxy
+    # config itself and drop the upstream.
+    doc = json.loads(config.read_text())
+    doc["mcpServers"] = {"sv": {"type": "stdio", "command": "echo"}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    monkeypatch.setattr(proxy_module, "claude_global_config", lambda: config)
+    before = config.read_bytes()
+    result = _eject("claude-user", config)
     _assert_eject_refused(result, config, before)
     assert "sv" in _upstreams(config)
 

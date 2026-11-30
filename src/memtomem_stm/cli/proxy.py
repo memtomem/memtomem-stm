@@ -1424,10 +1424,10 @@ def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
     Deliberately conservative: it refuses whenever the two *may* be one
     directory entry rather than modelling what ``os.replace`` would clobber.
     A hard link is refused although the atomic replace would leave the
-    proxy config's own entry alone, and names that differ only in case in
-    the same directory are refused on a case-sensitive filesystem too —
-    the check cannot stat an entry that does not exist yet, and refusing is
-    the side that loses nothing.
+    proxy config's own entry alone. When either file does not exist yet,
+    names that differ only in case in the same directory are refused on a
+    case-sensitive filesystem too — there is no file identity to compare,
+    and refusing is the side that loses nothing.
     """
     try:
         target = dest.expanduser().resolve()
@@ -1445,8 +1445,10 @@ def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
     if not alias:
         try:
             if target.exists() and config.exists():
+                # Identity is known: two existing files that are not the
+                # same file are distinct, whatever their names.
                 alias = os.path.samefile(target, config)
-            if not alias and target.name.casefold() == config.name.casefold():
+            elif target.name.casefold() == config.name.casefold():
                 alias = os.path.samefile(target.parent, config.parent)
         except OSError:
             alias = False
@@ -9652,30 +9654,16 @@ def _argv_spawn_error(name: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _eject_direct_target(plan: _EjectPlan) -> Path | None:
-    """The file eject edits itself for ``plan``; ``None`` for any other kind.
-
-    The writer below and the eject loop's alias check (#1636) both read this,
-    so the file checked is the file written.
-    """
-    if plan.kind == "mcp-json":
-        # ``plan.path`` is always set for mcp-json by plan resolution (the
-        # preflight rejected pathless targets); mypy can't see that invariant.
-        return Path(plan.path or "")
-    if plan.kind == "claude-desktop":
-        return _desktop_config_path()
-    return None
-
-
 def _eject_host_write(plan: _EjectPlan) -> tuple[bool, str | None]:
     """Dispatch the host write for one resolved plan (RFC §4.1 writer table)."""
     assert plan.payload is not None
     spec = _SOURCE_BY_KIND[plan.kind]
     if not spec.managed:
         # Plan resolution already refuses these, so this is the backstop rather
-        # than the gate (#955): a write to a config mms does not manage is a
-        # wrong-file write. A second reader of a rule goes wrong one copy at a
-        # time, so both copies say it.
+        # than the gate — but the final branch below writes Claude Desktop's
+        # config for every kind it does not recognize, which is exactly the
+        # wrong-file write #955 exists to prevent. A second reader of a rule
+        # goes wrong one copy at a time, so both copies say it.
         return (False, f"{spec.label} entries cannot be ejected — mms never writes that config")
     if plan.kind in ("claude-user", "claude-project"):
         scope = spec.claude_scope or "user"
@@ -9716,9 +9704,9 @@ def _eject_host_write(plan: _EjectPlan) -> tuple[bool, str | None]:
                     f"'{plan.name}' from the host and it was not added back",
                 )
         return _claude_mcp_add_json(plan.name, plan.payload, scope, cwd=cwd)
-    target = _eject_direct_target(plan)
-    if target is None:
-        return (False, f"{spec.label} entries cannot be ejected — mms has no writer for it")
+    # ``plan.path`` is always set for mcp-json by plan resolution (the
+    # preflight rejected pathless targets); mypy can't see that invariant.
+    target = Path(plan.path or "") if plan.kind == "mcp-json" else _desktop_config_path()
     # .mcp.json is a shared project file (0644 precedent in
     # _write_mcp_json_for_stm); the Desktop config carries secrets (0600).
     default_mode = 0o644 if plan.kind == "mcp-json" else 0o600
@@ -10045,9 +10033,12 @@ def eject(
             # Before the skip-write branch as well as the write (#1636): a
             # matching entry already in the proxy config would otherwise skip
             # the write, verify against that same file, and drop the upstream.
-            direct_target = _eject_direct_target(plan)
-            if direct_target is not None:
-                alias = _proxy_config_alias_error(direct_target, resolved)
+            # The file checked is the one the verify reads, for every kind —
+            # Claude Code's global config included, whose write goes through
+            # `claude mcp add-json`.
+            host_config = _eject_host_config_path(plan.kind, plan.path)
+            if host_config is not None:
+                alias = _proxy_config_alias_error(host_config, resolved)
                 if alias is not None:
                     failed.append((plan, alias + " — the STM entry is kept"))
                     continue
