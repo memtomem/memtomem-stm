@@ -29,11 +29,13 @@ from memtomem_stm.cli._display import _disp
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.proxy.config import (
     ProxyConfig,
+    _examine_config_spelling,
     _has_annotation_policy,
     _permissive_mode,
     _upstream_inert_state,
     find_unknown_keys,
 )
+from memtomem_stm.utils.fileio import read_regular_file
 
 _DEFAULT_CONFIG = DEFAULT_PROXY_CONFIG
 
@@ -77,22 +79,27 @@ def validate_command(config_path: str | None, as_json: bool) -> None:
     lints the artifact you edit and commit, not the runtime composite.
     """
     config_path = resolve_cli_config_path(config_path).path
-    resolved = Path(config_path).expanduser().resolve()
+    # The server's own reading of the path (#1638): a spelling the OS cannot
+    # reach is missing or unreadable here too, never its normalized sibling.
+    expanded, resolved, present, examine_error = _examine_config_spelling(Path(config_path))
     errors: list[str] = []
     unknown_keys: list[str] = []
     warnings: list[str] = []
     status = "ok"
 
-    if not resolved.exists():
+    if examine_error is not None:
+        status = "invalid"
+        errors.append(f"cannot read file: {examine_error}")
+    elif not present:
         status = "missing"
         errors.append(f"config file not found: {resolved}")
     else:
-        mode = _permissive_mode(resolved)
+        mode = _permissive_mode(expanded)
         if mode is not None:
             warnings.append(f"permissive mode {mode:o} — consider restricting to 0600")
         data = None
         try:
-            data = json.loads(resolved.read_text(encoding="utf-8"))
+            data = json.loads(read_regular_file(expanded).decode("utf-8"))
             if not isinstance(data, dict):
                 errors.append(f"config root must be a JSON object, got {type(data).__name__}")
                 data = None

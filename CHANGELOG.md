@@ -152,16 +152,24 @@ changes inline only. See the deprecation policy in
   did not start. The failure is now reported like a file that cannot be read:
   the server starts on env/default config and `stm_proxy_health` names the
   exception class. The loader now asks the OS about the path as written and
-  resolves it only to name it in log lines.
+  resolves it only to name it in log lines, and reads only a regular file: a
+  FIFO or device at the config path is refused as unreadable instead of
+  blocking the read, as the policy bundle already was (#1622).
+  `mms config validate` reads the path the same way, so it no longer passes a
+  spelling the server treats as missing or unreadable.
   **Behavior change**: where these layouts did not escape — the loop on Python
   3.13, both on 3.14 — they used to read as a missing file, and now read as
   unreadable, so commands that use the shared loader report a config error
   instead of using defaults. A path like `loop/../proxy.json`,
   `file/../proxy.json` or `missing/../proxy.json` used to load the `proxy.json`
   next to it, and now reads as unreadable or missing, which is what the OS
-  reports for it. A running server's config reload now follows the configured
-  path, so a symlink retargeted after startup is reloaded, where it used to keep
-  reading the file it resolved to at startup. The `stm_proxy_health` warning now
+  reports for it; `mms config validate` now reports such a path as `missing` or
+  `invalid` (exit 1) instead of validating the sibling. A config path naming a
+  FIFO used to block the server's start or reload and `mms config validate`; it
+  now reads as unreadable, and a running server keeps its last good config. A
+  running server's config reload now follows the configured path, so a symlink
+  retargeted after startup is reloaded, where it used to keep reading the file it
+  resolved to at startup. The `stm_proxy_health` warning now
   reads `proxy config file could not be loaded`. The checks `mms` commands make
   on the path themselves (before the shared loader runs) are not changed: a
   looped path can still stop such a command on Python 3.12.

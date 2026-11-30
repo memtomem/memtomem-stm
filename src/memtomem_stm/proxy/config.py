@@ -31,6 +31,7 @@ from pydantic_settings import (
 
 from memtomem_stm.proxy import prefixes
 from memtomem_stm.utils.display import _disp
+from memtomem_stm.utils.fileio import read_regular_file
 from memtomem_stm.utils.redact import exception_summary
 
 logger = logging.getLogger(__name__)
@@ -579,6 +580,26 @@ def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
     except _PATH_ERRORS as exc:
         return False, exc
     return True, None
+
+
+def _examine_config_spelling(path: Path) -> tuple[Path, Path, bool, Exception | None]:
+    """``(expanded, shown, present, error)`` for a configured config *path*.
+
+    The one reading of a config path that the runtime load and
+    ``mms config validate`` share, so the validator cannot pass a spelling the
+    server treats differently (#1638). ``expanded`` is what to stat and read;
+    ``shown`` is what to name in messages (resolved only once the OS reached
+    the file, and *path* as configured when it could not even be expanded:
+    ``absolute()`` of an unexpanded ``~user/...`` would invent a path under the
+    working directory). ``present`` and ``error`` are as in
+    ``_examine_config_path``, with an expansion failure as the ``error``.
+    """
+    try:
+        expanded = path.expanduser()
+    except _PATH_ERRORS as exc:
+        return path, path, False, exc
+    present, error = _examine_config_path(expanded)
+    return expanded, _display_path(expanded, resolve=present), present, error
 
 
 def _display_path(path: Path, *, resolve: bool = True) -> Path:
@@ -2783,20 +2804,7 @@ class ProxyConfig(BaseModel):
         cannot be expanded or examined (anything but "no such entry") is
         ``unreadable``, the same as one that cannot be read.
         """
-        examine_error: Exception | None
-        try:
-            expanded = path.expanduser()
-        except _PATH_ERRORS as exc:
-            # Named as configured: ``absolute()`` of an unexpanded ``~user/...``
-            # would invent a path under the working directory.
-            expanded, present, examine_error = path, False, exc
-            resolved = path
-        else:
-            present, examine_error = _examine_config_path(expanded)
-            # Resolved only once the OS reached the file: for a path it could
-            # not reach, ``resolve()`` may name a sibling the spelling never
-            # reached.
-            resolved = _display_path(expanded, resolve=present)
+        expanded, resolved, present, examine_error = _examine_config_spelling(path)
         # Every log line below names the file through ``shown``: a path can carry a
         # newline or a bidi control, which would forge or reorder the line (#1166).
         shown = _disp(str(resolved))
@@ -2864,7 +2872,9 @@ class ProxyConfig(BaseModel):
         file_data: dict[str, Any] | None = None
         unknown_keys: tuple[str, ...] = ()
         try:
-            loaded = json.loads(expanded.read_text(encoding="utf-8"))
+            # A regular file only: a FIFO with no writer (say, a config symlink
+            # retargeted at one while the server runs) would block the read.
+            loaded = json.loads(read_regular_file(expanded).decode("utf-8"))
             if not isinstance(loaded, dict):
                 # Reject non-object roots BEFORE the env merge: ``[]`` would
                 # otherwise slip through ``_deep_merge`` (``dict([])`` is

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -362,6 +363,59 @@ def test_loader_reloads_a_retarget_to_a_file_with_the_same_mtime(tmp_path):
     os.symlink(real_b, link)
 
     assert loader.get().max_description_chars == 2222
+
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _bounded(call):
+    """Run *call* in a daemon thread; a call that blocks fails instead of hanging."""
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert outcome, "the call blocked"
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]
+
+
+@_needs_fifo
+def test_a_fifo_config_is_unreadable_instead_of_blocking(tmp_path):
+    fifo = tmp_path / "proxy.json"
+    os.mkfifo(fifo)
+
+    result = _bounded(lambda: ProxyConfig.load_from_file_with_status(fifo, missing_ok=False))
+
+    assert (result.config, result.error, result.error_kind) == (None, "OSError", "unreadable")
+
+
+@_needs_fifo
+def test_loader_keeps_its_config_when_the_link_is_retargeted_at_a_fifo(tmp_path):
+    """Following a retargeted symlink must not let a FIFO block the server: the
+    read is refused and the last good config stays in service."""
+    real, pipes = tmp_path / "real", tmp_path / "pipes"
+    _write(real / "proxy.json", {"enabled": True, "max_description_chars": 1111})
+    pipes.mkdir()
+    os.mkfifo(pipes / "proxy.json")
+    link = tmp_path / "link"
+    os.symlink(real, link)
+    loader = ProxyConfigLoader(link / "proxy.json")
+    first = loader.get()
+    assert first.max_description_chars == 1111
+
+    link.unlink()
+    os.symlink(pipes, link)
+
+    assert _bounded(loader.get) is first
+    assert loader.current is first
 
 
 def test_seeded_loader_recovers_once_the_home_directory_expands(tmp_path, monkeypatch):

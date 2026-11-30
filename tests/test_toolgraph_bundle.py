@@ -1858,23 +1858,30 @@ def test_gateway_commands_fail_cleanly_on_a_too_deep_env_value(tmp_path, monkeyp
 def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
     tmp_path, monkeypatch, action, argv
 ):
-    # ``_load`` reads the file first; the startup-shaped read is the second.
+    # ``_load`` reads the file first (``Path.read_text``); the startup-shaped
+    # read is the shared loader's, through ``read_regular_file`` (#1638).
     config, _ = _gateway_file(tmp_path)
     real_read_text = Path.read_text
-    reads = {"count": 0}
+    real_read_regular = proxy_config_mod.read_regular_file
+    reads = {"cli": 0, "loader": 0}
 
     def read_text(self, *args, **kwargs):
         if self == config.resolve():
-            reads["count"] += 1
-            if reads["count"] > 1:
-                raise PermissionError(13, "secret-1583 denied")
+            reads["cli"] += 1
         return real_read_text(self, *args, **kwargs)
 
+    def read_regular(path):
+        if path.resolve() == config.resolve():
+            reads["loader"] += 1
+            raise PermissionError(13, "secret-1583 denied")
+        return real_read_regular(path)
+
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file", read_regular)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert reads["count"] == 2
+    assert reads == {"cli": 1, "loader": 1}
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action
