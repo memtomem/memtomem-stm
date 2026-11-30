@@ -140,8 +140,19 @@ export MEMTOMEM_STM_HOOK__METRICS_ENABLED=true
 mms stats --source hook
 ```
 
+The hook writes its rows to `~/.memtomem/proxy_metrics.db` unless its own
+environment sets `metrics.db_path` (for example
+`MEMTOMEM_STM_PROXY__METRICS__DB_PATH`). It does not take `metrics.db_path` from
+`stm_proxy.json`, while `mms stats` does whenever that file loads, so a path set
+only in that file that names another database leaves `mms stats --source hook`
+reading one the hook is not writing to. To move the database, set
+`MEMTOMEM_STM_PROXY__METRICS__DB_PATH` to the same absolute path in the host's
+environment and in the shell that runs `mms stats`;
+[`mms stats`](../cli.md#stats) gives the details.
+
 Rows contain source/tool identity, sizes, timing, and compression outcome—not
-the native tool's content. Set the variable to `false` to disable hook metrics.
+the native tool's content. Set `MEMTOMEM_STM_HOOK__METRICS_ENABLED` to `false` to
+disable hook metrics.
 `MEMTOMEM_STM_HOOK__RECORD_FEEDBACK_EVENTS` is a separate feedback-loop gate:
 when false it disables the rating prompt, durable-demotion reads, and auto-tune
 feedback processing. Surfacing telemetry events are still written with the
