@@ -44,6 +44,13 @@ uv tool install memtomem-stm
 mms --version
 ```
 
+설치 직후 `mms try`를 실행하면 임시 환경에서 같은 이슈를 원본과 압축본으로
+읽습니다. 최종 결정과 근거 문장을 확인하는 데 필요한 전체 문자 수와 추가 호출
+횟수를 비교할 수 있습니다. 내 MCP에서 시도할 때는 `mms add --import`로 서버
+하나를 선택하고, 안내된 질문으로 조회한 뒤 `mms stats --week --source mcp`에서
+해당 도구의 호출 수를 확인하세요. Codex TOML에만 있는 stdio 서버는
+[프로젝트 경유 등록 절차](project-scoped-mcps.md)를 사용합니다.
+
 PowerShell에서 `python`이나 `pip`가 보이지 않으면 `py --version`과
 `py -m pip install memtomem-stm`을 사용합니다.
 

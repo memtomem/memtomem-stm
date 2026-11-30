@@ -1181,6 +1181,7 @@ class SelectiveCompressor:
         # False on a ``with_policy`` view: the store belongs to the instance the
         # view was derived from, which is the one that closes it.
         self._owns_store = True
+        self._read_origin: tuple[str, str] | None = None
         if store is not None:
             self._store = store
         else:
@@ -1196,6 +1197,7 @@ class SelectiveCompressor:
         json_depth: int = 1,
         min_section_chars: int = 50,
         scorer: RelevanceScorer | None = None,
+        read_origin: tuple[str, str] | None = None,
         live_provider: Callable[[], SelectiveCompressor | None] | None = None,
         publish_lock: threading.Lock | None = None,
     ) -> SelectiveCompressor:
@@ -1218,6 +1220,7 @@ class SelectiveCompressor:
             publish_lock=publish_lock,
         )
         view._owns_store = False
+        view._read_origin = read_origin
         return view
 
     def compress(
@@ -1383,6 +1386,7 @@ class SelectiveCompressor:
             "chunks": records,
             "metadata_complete": bool(getattr(chunks, "records", {})),
             **({"text_block": block} if block else {}),
+            **({"read_origin": self._read_origin} if self._read_origin else {}),
         }
         ttl = self._ttl
         # Once per entry, not per ``build``: a JSON chunk's type comes from
@@ -1562,6 +1566,13 @@ class SelectiveCompressor:
         self._store.touch(key)
         result = DeliveryText("\n\n".join(selected_parts), descriptor)
         result.response_format = mode
+        origin = data.get("read_origin") if data else None
+        if (
+            isinstance(origin, list)
+            and len(origin) == 2
+            and all(isinstance(x, str) for x in origin)
+        ):
+            result.read_origin = (origin[0], origin[1])
         return with_text_block(result, block)
 
     def begin_use(self) -> None:

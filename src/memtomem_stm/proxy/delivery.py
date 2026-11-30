@@ -133,6 +133,7 @@ class DeliveryText(BlockText):
     out-of-band cache exclusion signal, independent of presentation markers.
     """
 
+    read_origin: tuple[str, str] | None = None
     descriptor: dict[str, Any]
     response_format: DeliveryFormat = "legacy"
 
