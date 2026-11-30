@@ -19,6 +19,11 @@ links. The split references above are the faster entrypoints for new readers.
 > environment/default-only; adding those blocks to the JSON file has no
 > effect. The proxy `consumer_model` propagation into surfacing budget
 > resolution is the documented exception.
+>
+> `mms hook` does not read the JSON's `metrics.db_path` or `metrics.max_history`:
+> it takes both from its environment, so a metrics database set only in the file
+> that names another file than the hook's is not the one the hook writes to. See
+> [native hooks: Metrics and privacy](guides/native-hooks.md#metrics-and-privacy).
 
 memtomem-stm combines two configuration domains:
 

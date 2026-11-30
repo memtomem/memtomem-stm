@@ -1283,6 +1283,47 @@ def test_orchestrate_writes_metrics_only_to_hermetic_db(
     assert not (home / ".memtomem" / "proxy_metrics.db").exists()
 
 
+def test_hook_metrics_ignore_a_db_path_set_only_in_the_proxy_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _hermetic_hook_state: tuple[Path, Path],
+):
+    """The hook takes ``metrics.db_path`` from its environment, never from the
+    proxy JSON that ``mms stats`` loads, so a path set only in the JSON leaves
+    stats reading a file the hook never wrote (#1574). docs/cli.md (``stats``),
+    docs/guides/native-hooks.md and docs/configuration.md describe this split;
+    if the hook starts reading the JSON, this fails and those docs need to change.
+    Surfacing is stubbed, so this covers the shared recorder, not either route.
+    """
+    from memtomem_stm.proxy.metrics_store import read_compression_summary
+
+    _, home = _hermetic_hook_state
+    monkeypatch.delenv("MEMTOMEM_STM_PROXY__METRICS__DB_PATH", raising=False)
+    json_db = tmp_path / "json_metrics.db"
+    (home / ".memtomem").mkdir(parents=True)
+    (home / ".memtomem" / "stm_proxy.json").write_text(
+        json.dumps({"metrics": {"db_path": str(json_db)}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("MEMTOMEM_STM_HOOK__METRICS_ENABLED", "1")
+    monkeypatch.setenv("MEMTOMEM_STM_HOOK__COMPRESSION__ENABLED", "0")
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._run_hook", AsyncMock(return_value={}))
+
+    out = asyncio.run(_orchestrate(_bash_payload({"stdout": _BIG_STDOUT}), ClaudeHookAdapter()))
+
+    assert out == {}
+    default_db = home / ".memtomem" / "proxy_metrics.db"
+    assert read_compression_summary(default_db, source="hook")["total_calls"] == 1
+    assert not json_db.exists()
+
+    result = CliRunner().invoke(cli, ["stats", "--source", "hook", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["config_status"] == "ok"
+    assert payload["compression"]["path"] == str(json_db.resolve())
+    assert payload["compression"]["total_calls"] == 0
+
+
 _HOOK_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "hooks"
 
 
