@@ -147,7 +147,8 @@ changes inline only. See the deprecation policy in
   ends in a traceback after the write.
 - The `mms gateway mode` preview (without `--apply`) now says when the
   environment sets a field it shows or writes (issue #1614): `exposure.profile`,
-  `toolgraph.query_profile`, `enabled`, `source`, `bundle_path` or `agent_id`.
+  `toolgraph.query_profile`, `toolgraph.enabled`, `toolgraph.source`,
+  `toolgraph.bundle_path` or `toolgraph.agent_id`.
   Those values take precedence over the file, so the preview could show a
   profile or bundle path the server would not use. The names come from the
   environment alone; the preview still does not read the config back or check
