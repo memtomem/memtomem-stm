@@ -274,6 +274,19 @@ def _settings_proxy_fragment(scoped: dict[str, str]) -> dict[str, Any]:
     return fragment if isinstance(fragment, dict) else {}
 
 
+def env_settings_data(environ: Mapping[str, str]) -> dict[str, Any]:
+    """What settings resolves *environ* to under ``STMConfig``, before validation.
+
+    Folded, exploded and decoded as the environment source does it, so a
+    ``null`` block is absent from the result and two spellings of one name
+    resolve as settings resolves them. Raises ``SettingsError`` for a value
+    the source cannot decode.
+    """
+    from memtomem_stm.config import STMConfig
+
+    return dict(_MappingEnvSource(STMConfig, dict(environ))())
+
+
 def _var_path(name: str) -> tuple[str, ...]:
     """The lower-cased variable name as a path under ``proxy``.
 

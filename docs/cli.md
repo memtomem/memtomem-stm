@@ -734,10 +734,15 @@ daemon. The command assumes doctor's environment and working directory otherwise
 On POSIX, for a path holding characters that cannot be displayed safely, the
 advice prints no path: it says, in words, to run the daemon command through
 `env` with each of those spellings set to the file given to `--config`.
-With `--config`, the `--measure-ltm` warning that no daemon route exists names
-no daemon command: after the setting it suggests, it asks you to rerun
+The `--measure-ltm` warning that no daemon route exists names no daemon
+command, with or without `--config`: the hook's daemon and the standalone one
+are started differently, so after the settings it suggests, it asks you to
+rerun doctor, and that run's rows report the route you chose.
+Without `--config` the rerun is `mms doctor --measure-ltm`; with it,
 `mms doctor --measure-ltm --config <file>` (on Windows, or where it cannot
-display the path safely, it says to rerun with the same `--config`).
+display the path safely, it says to rerun with the same `--config`). Keep
+`--config` on the rerun when you gave it: the standalone daemon is built from
+that file.
 
 The surfacing bootstrap payload also carries `rrf_boundary_checks`, using the
 same `id`, `label`, `status`, `detail`, `next_action` row shape as doctor checks.

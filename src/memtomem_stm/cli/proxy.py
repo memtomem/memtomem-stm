@@ -10694,6 +10694,71 @@ def _measure_rerun(config_file: Path) -> str:
     return same_config if command == _HINT_UNRENDERABLE else f"then rerun `{command}`"
 
 
+def _route_choice_tail(config_file: Path | None) -> str:
+    """How advice offering both daemon routes ends (#1504, #1565).
+
+    No single ``mms daemon start`` starts both alternatives' daemons (the
+    hook's carries ``--hook-command claude`` when doctor reads one, #1515), so
+    the advice asks for a rerun, whose rows name the command for the route the
+    operator chose — and anything a removed ``null`` block brought back.
+    """
+    if config_file is None:
+        return "then rerun `mms doctor --measure-ltm`"
+    return _measure_rerun(config_file)
+
+
+def _joined(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _use_daemon_advice(block: str, environ: Mapping[str, str] | None = None) -> str:
+    """Advice naming every variable in doctor's environment that sets
+    ``<block>.use_daemon``, and a ``null`` block that hides them (#1565).
+
+    Which spelling wins depends on environment order and on the payload's
+    shape (a payload naming the key twice outranks a flat variable), so the
+    advice does not pick one: with all of them true and nothing hiding them,
+    the field is true. The block's spellings are read together through the
+    settings source, the way it reads them. Names only, never values or
+    payload keys. A payload is named for its key only when it is the
+    spelling settings keeps; a ``null`` that settings keeps names every
+    spelling for removal, since another would take over.
+    """
+    from pydantic_settings import SettingsError
+
+    from memtomem_stm.proxy.config import env_settings_data
+
+    env = os.environ if environ is None else environ
+    bare = f"memtomem_stm_{block}"
+    flats = [name for name in env if name.lower() == f"{bare}__use_daemon"]
+    bares = [name for name in env if name.lower() == bare]
+    hidden = sets = False
+    if bares:
+        try:
+            data: dict[str, Any] | None = env_settings_data({name: env[name] for name in bares})
+        except (SettingsError, ValueError):
+            # Undecodable: that configuration does not build, so doctor's
+            # route rows report it, not this advice.
+            data = None
+        if data is not None:
+            hidden = block not in data
+            value = data.get(block)
+            sets = isinstance(value, dict) and "use_daemon" in value
+    targets = _joined(flats or [f"{bare.upper()}__USE_DAEMON"])
+    if sets:
+        # Settings keeps the last spelling's value, and matches the payload's
+        # keys case-insensitively (a later ``USE_DAEMON`` outranks
+        # ``use_daemon``).
+        targets += f" and every spelling of the use_daemon key in {bares[-1]}"
+    advice = f"set {block}.use_daemon to true in {targets}"
+    if hidden:
+        advice = (
+            f"remove {_joined(bares)} from the environment (its null hides every "
+            f"{bare.upper()}__* variable; removing it applies them), then {advice}"
+        )
+    return advice
+
+
 def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
     """Whether doctor's daemon advice should carry ``--hook-command claude``.
 
@@ -13346,13 +13411,34 @@ def doctor(
                     f"command at {hook_advice.location} sets --no-daemon, which decides "
                     "the hook's route, and surfacing.use_daemon is off",
                     "replace --no-daemon with --use-daemon in the STM hook command at "
-                    f"{hook_advice.location} (Claude Code user settings), or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{hook_advice.location} (Claude Code user settings), or "
+                    f"{_use_daemon_advice('surfacing')}; {_route_choice_tail(standalone_config)}",
+                )
+            elif (
+                measure_ltm
+                and isinstance(ltm, dict)
+                and ltm.get("route") != "daemon"
+                and isinstance(hook_advice, _HookAdvice)
+                and not hook_advice.built
+            ):
+                # The hook passes every call through while its build fails, so
+                # no ``hook.use_daemon`` gives it a route (#1565).
+                hook_fix = (
+                    f"fix the STM hook command at {hook_advice.location}, whose configuration "
+                    "does not build (see the env_overrides row)"
+                )
+                if hook_advice.use_daemon is False:
+                    # Fixed, the build would still route on the flag.
+                    hook_fix += ", and replace its --no-daemon with --use-daemon"
+                check(
+                    "ltm_measurement",
+                    "ltm measurement",
+                    "WARN",
+                    "--measure-ltm needs a daemon route and a running daemon: doctor's build of "
+                    f"the STM hook command at {hook_advice.location} fails (see the "
+                    "env_overrides row), and surfacing.use_daemon is off",
+                    f"{hook_fix}, or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("route") != "daemon":
                 # The daemon route is the hook's when its ``hook.use_daemon``
@@ -13364,14 +13450,8 @@ def doctor(
                     "WARN",
                     "--measure-ltm needs a daemon route (the hook's, with hook.use_daemon "
                     "true, the default, or surfacing.use_daemon=true) and a running daemon",
-                    "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-                    "use_daemon in MEMTOMEM_STM_HOOK) or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{_use_daemon_advice('hook')} or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif (
                 measure_ltm and isinstance(ltm, dict) and ltm.get("discovery_key_unusable") is True
