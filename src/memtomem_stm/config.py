@@ -26,6 +26,7 @@ from memtomem_stm.cli.host_runtime import HOOK_FLAG_NAMES, active_hook_flags, ho
 from memtomem_stm.proxy.config import (
     ProxyConfig,
     UpstreamServerCompletionSource,
+    drop_empty_env_config_path,
     guard_env_decode_depth,
 )
 from memtomem_stm.surfacing.config import SurfacingConfig
@@ -689,6 +690,9 @@ class STMConfig(BaseSettings):
         for source in (env_settings, dotenv_settings):
             if isinstance(source, EnvSettingsSource):
                 guard_env_decode_depth(source)
+        # Wrapped once, so the build and the completion source read the same
+        # environment: an empty ``config_path`` is unset in both (#1624).
+        env_settings = _EmptyEnvConfigPathAsUnset(settings_cls, env_settings)
         flags = active_hook_flags()
         env_source = _HookFlagsOverEnv(settings_cls, env_settings, flags) if flags else env_settings
         return (
@@ -848,6 +852,44 @@ def _flag_path(name: str) -> tuple[str, str]:
     """``MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`` → ``("surfacing", "timeout_seconds")``."""
     block, _, field = name[len("MEMTOMEM_STM_") :].lower().partition("__")
     return block, field
+
+
+class _EmptyEnvConfigPathAsUnset(PydanticBaseSettingsSource):
+    """The environment source's data with an empty ``proxy.config_path`` dropped (#1624).
+
+    Settings coerced ``MEMTOMEM_STM_PROXY__CONFIG_PATH=`` to ``Path(".")``, the
+    working directory, while the CLI resolved the same environment to the
+    default file. Dropping the value here makes the build fall back to the
+    field default, as if the variable were unset — the rule
+    :func:`~memtomem_stm.proxy.config.drop_empty_env_config_path` states, which
+    the overlay applies too. Only the process environment is wrapped: no
+    shipped entry point builds ``STMConfig`` with ``_env_file=``, so the dotenv
+    source is left as it is.
+    """
+
+    def __init__(
+        self, settings_cls: type[BaseSettings], env_settings: PydanticBaseSettingsSource
+    ) -> None:
+        super().__init__(settings_cls)
+        self._env_settings = env_settings
+
+    def _set_current_state(self, state: dict[str, Any]) -> None:
+        super()._set_current_state(state)
+        self._env_settings._set_current_state(state)
+
+    def _set_settings_sources_data(self, states: dict[str, dict[str, Any]]) -> None:
+        super()._set_settings_sources_data(states)
+        self._env_settings._set_settings_sources_data(states)
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        data = self._env_settings()
+        proxy = data.get("proxy")
+        if not isinstance(proxy, dict):
+            return data
+        return {**data, "proxy": drop_empty_env_config_path(proxy)}
 
 
 class _HookFlagsOverEnv(PydanticBaseSettingsSource):

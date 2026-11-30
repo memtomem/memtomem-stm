@@ -131,6 +131,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- An empty `MEMTOMEM_STM_PROXY__CONFIG_PATH` now reads as unset in the server
+  too, as it already did in `mms` (issue #1624). Settings used to turn it into
+  the working directory, so the server never loaded the file that `mms add`,
+  `mms gateway mode --apply` and the other commands write. The same holds for
+  `"config_path": ""` in a `MEMTOMEM_STM_PROXY` payload. A `--config ""` flag
+  and a `config_path` stored in the config file are unchanged.
+  **Behavior change**: a server started with the empty value used to try the
+  working directory, log `IsADirectoryError` and start without a config file.
+  It now looks for `~/.memtomem/stm_proxy.json` instead. When that file is
+  missing or does not load, startup continues as it did before without a file.
+  A settings validation failure still stops startup before the file is read.
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
