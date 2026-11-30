@@ -145,6 +145,16 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms selection replay` no longer blocks when `--dataset` or the telemetry log
+  (`--log`, or `selection_telemetry.path`) names a FIFO, a device or another
+  non-regular file (issue #1649). With a FIFO that had no writer, replay did not
+  return; `mms selection feedback` reads the log through the same reader.
+  **Behavior change**: such a path is now refused. Replay exits 1 with
+  `cannot read dataset: <name>: [Errno 22] not a regular file` or
+  `cannot read telemetry: <name>: [Errno 22] not a regular file`, and feedback
+  reports `log_unreadable`. A device used to be read; it is now refused without
+  being opened. The Toolgraph bundle loader (#1622) and these two readers now
+  share one helper.
 - Upstream connection setup no longer turns a `KeyboardInterrupt` or
   `SystemExit` raised while a cancelled setup is unwound into a connection
   error; it propagates, as it already does when a connection is closed
