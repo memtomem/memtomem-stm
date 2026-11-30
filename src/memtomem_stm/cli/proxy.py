@@ -1080,6 +1080,36 @@ def _registration_command(config_path: Path) -> tuple[str, list[str], dict[str, 
     return command, safe_module_argv("memtomem_stm", python=command)[1:], env
 
 
+def _check_registration_policy_before_write(
+    config_path: Path, upstream_servers: dict[str, Any]
+) -> None:
+    """Fail before ``init`` writes *config_path* if the registration's runtime
+    policy cannot be resolved.
+
+    Every registration branch resolves that policy first
+    (:func:`_registration_command`), and a broken ``MEMTOMEM_STM_*`` value
+    failed it after the config was saved, leaving setup half done (#1604).
+    Failures later in registration (a client write, a shell-out) are not
+    checked here.
+
+    The resolution reads the config file for an env-overridden server, and
+    the file does not exist yet, so the check resolves against the draft
+    *upstream_servers* instead (``draft_upstream_servers``). The state comes
+    first in the message because ``--json`` keeps only its first 1000
+    characters.
+    """
+    from memtomem_stm.proxy.config import draft_upstream_servers
+
+    try:
+        with draft_upstream_servers(config_path, upstream_servers):
+            _registration_command(config_path)
+    except click.ClickException as exc:
+        raise click.ClickException(
+            "the proxy config was not saved; correct the variable and rerun the same "
+            f"command — {exc.message}"
+        ) from exc
+
+
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
     """Return True if Claude Code has *name* registered as an MCP server.
 
@@ -7531,6 +7561,8 @@ def init(
                 # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
                 entry.setdefault(key, value)
 
+    # Before validation too: its failure lines say the config is being saved.
+    _check_registration_policy_before_write(resolved, imported)
     do_validate = not no_validate and (json_mode or _confirm_validation())
     if do_validate:
         probe_map = {n: e for n, e in imported.items()}
