@@ -226,19 +226,52 @@ def env_error_is_too_deep(exc: BaseException) -> bool:
     return False
 
 
+def drop_empty_env_config_path(proxy_fragment: dict[str, Any]) -> dict[str, Any]:
+    """*proxy_fragment* without ``config_path`` when the environment gave it as ``""``.
+
+    An empty value in the environment means the variable is unset (#1624). The
+    CLI resolver already read it that way (``resolve_cli_config_path``), while
+    settings coerced it to ``Path(".")``, so the server loaded the working
+    directory — never a readable config — instead of the file the CLI edits.
+    Both readers of the resolved process environment pass its ``proxy``
+    fragment through here: the settings build (``STMConfig``'s environment
+    source) and the overlay merged over a loaded file. A dotenv file read by
+    ``STMConfig(_env_file=...)`` is not one of them; no shipped entry point
+    builds that way.
+
+    It applies to the value that won the environment's own resolution, so an
+    empty flat ``…__CONFIG_PATH`` that outranks a bare ``MEMTOMEM_STM_PROXY``
+    payload naming a file still reads as unset, as it does in the CLI. Only
+    the exact empty ``str`` is dropped. Every other value, ``" "`` included,
+    passes through unchanged, and validation judges it. A value given as an
+    init kwarg or stored in a config file is not an environment value and
+    never passes through here.
+    """
+    # Exact type, then str's own comparison: a hand-built fragment can carry
+    # any object, and a subclass's ``__eq__``/``__bool__``/``__len__`` would run
+    # here, before validation gets to report the value.
+    raw = proxy_fragment.get("config_path")
+    if type(raw) is str and raw == "":
+        return {key: value for key, value in proxy_fragment.items() if key != "config_path"}
+    return proxy_fragment
+
+
 def _as_overlay(value: EnvOverlayResult | dict[str, Any] | None) -> EnvOverlayResult | None:
     """Normalize the ``env_overrides`` boundary.
 
     Callers that build a plain dict by hand (tests, mostly) keep working: the
     fragment is honored everywhere, but with no raw variables to measure the
     hint stays silent — attribution requires the overlay to come from
-    ``collect_proxy_env_overrides``.
+    ``collect_proxy_env_overrides``. A hand-built fragment is read as the
+    environment, so an empty ``config_path`` in it is dropped the same way.
     """
     if value is None:
         return None
     if isinstance(value, EnvOverlayResult):
         return value
-    return EnvOverlayResult(fragment=value, scoped={}, names={}, malformed=frozenset())
+    return EnvOverlayResult(
+        fragment=drop_empty_env_config_path(value), scoped={}, names={}, malformed=frozenset()
+    )
 
 
 class _MappingEnvSource(EnvSettingsSource):
@@ -271,7 +304,7 @@ def _settings_proxy_fragment(scoped: dict[str, str]) -> dict[str, Any]:
     from memtomem_stm.config import STMConfig
 
     fragment = _MappingEnvSource(STMConfig, scoped)().get("proxy")
-    return fragment if isinstance(fragment, dict) else {}
+    return drop_empty_env_config_path(fragment) if isinstance(fragment, dict) else {}
 
 
 def env_settings_data(environ: Mapping[str, str]) -> dict[str, Any]:
@@ -2972,10 +3005,13 @@ def _resolve_config_path_for_completion(
     ``config_path`` is itself configurable, so the completion source cannot ask
     a validated ``ProxyConfig`` for it — that config is what is being built.
     Init kwargs outrank the environment, matching the source order, and the
-    field default is the last word. A value that is PRESENT but empty is
-    honored, not skipped: ``config_path=""`` resolves to ``Path(".")`` at
-    runtime, and reading the default file instead would complete a server out
-    of a file the running config never names.
+    field default is the last word. An empty init value is honored, not
+    skipped: ``STMConfig(proxy={"config_path": ""})`` resolves to
+    ``Path(".")``, and reading the default file instead would complete a server
+    out of a file the running config never names. An empty ENVIRONMENT value
+    never arrives here — the environment source this reads has already dropped
+    it (``drop_empty_env_config_path``, #1624), so the default is read, as the
+    build itself does.
 
     A present value of some other type needs no handling of its own: the field
     is a ``Path``, which pydantic refuses to build from anything but a string

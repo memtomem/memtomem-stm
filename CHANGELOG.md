@@ -152,6 +152,18 @@ changes inline only. See the deprecation policy in
   `cannot read policy bundle <path>: [Errno 22] not a regular file`. A device
   such as `/dev/null` used to be read and then rejected as malformed JSON; it is
   now refused without being opened.
+- An empty `MEMTOMEM_STM_PROXY__CONFIG_PATH` now reads as unset in the server
+  too, as it already did in `mms` (issue #1624). Settings used to turn it into
+  the working directory, so the server never loaded the file that `mms add`,
+  `mms gateway mode --apply` and the other commands write. The same holds for
+  `"config_path": ""` in a `MEMTOMEM_STM_PROXY` payload. A `--config ""` flag
+  and a `config_path` stored in the config file are unchanged.
+  **Behavior change**: a server started with the empty value used to try the
+  working directory, log `IsADirectoryError` and start without a config file.
+  It now looks for `~/.memtomem/stm_proxy.json` instead. When that file is
+  missing or does not load, startup continues as it did before without a file.
+  A settings validation failure still stops startup before the main file load
+  (upstream-server completion may already have read the file by then).
 - `mms doctor --measure-ltm` now names, when it finds no daemon route, every
   variable in its environment that sets each `use_daemon` setting it offers
   (`hook.use_daemon`, `surfacing.use_daemon`), and a `null` block that hides
