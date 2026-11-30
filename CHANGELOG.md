@@ -157,6 +157,21 @@ changes inline only. See the deprecation policy in
   `mode` warns that overrides and the bundle were not checked, instead of
   checking the written path. A bundle path with an unknown `~user` no longer
   ends in a traceback after the write.
+- The `mms gateway mode` preview (without `--apply`) now says when the
+  environment sets a field it shows or writes (issue #1614): `exposure.profile`,
+  `toolgraph.query_profile`, `toolgraph.enabled`, `toolgraph.source`,
+  `toolgraph.bundle_path` or `toolgraph.agent_id`.
+  Those values take precedence over the file, so the preview could show a
+  profile or bundle path the server would not use. The names come from the
+  environment alone; the preview still does not read the config back or check
+  the bundle.
+  **Behavior change**: in that case stderr has one more line,
+  `Warning: the environment sets <fields>, which this command shows or writes; …`.
+  With `--config`, a `MEMTOMEM_STM_PROXY` payload that is malformed, or decodes
+  to a non-object value other than `null`, now also gets the existing
+  `Ignoring … MEMTOMEM_STM_PROXY payload` warning, which until now only a
+  preview without `--config` printed. Stdout and the exit
+  code are unchanged.
 - `mms gateway mode --apply` now warns about a `toolgraph.query_profile` /
   `exposure.profile` mismatch under `review` and `explore` too, where
   `gateway status` already reported the bundle invalid (issue #1613). The
