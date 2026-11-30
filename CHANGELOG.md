@@ -131,6 +131,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Commands that write `stm_proxy.json` no longer write while the bare
+  `MEMTOMEM_STM_PROXY` variable is rejected (not valid JSON, a JSON value other
+  than an object or `null`, or nested too deeply), and `mms stats` reports that state (issue #1596). A
+  rejected block is dropped whole, with any `config_path` it named, so `add` and
+  `remove` wrote the default file and exited 0.
+  **Behavior change**: `add`, `init`, `remove`, `surfacing <name> on|off`,
+  `prune` and `eject` (except `--dry-run`), `tune` (preview and `--apply`),
+  `gateway mode --apply` and `project route --apply` exit 1 with
+  `config_env_rejected` (in the `--json` envelope where the command has one),
+  with or without `--config`, and write nothing. `init --resume` on an existing
+  file and `eject --keep`, which never write `stm_proxy.json`, still run when
+  `--config` names the file. `stats` reports `config_status: "env_rejected"`.
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle

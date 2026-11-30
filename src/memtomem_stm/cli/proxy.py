@@ -56,7 +56,12 @@ from memtomem_stm.cli._defaults import (
 from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
-from memtomem_stm.cli._write_lock import ConfigWriteError, with_config_write_lock
+from memtomem_stm.cli._write_lock import (
+    CONFIG_ENV_REJECTED,
+    ConfigWriteError,
+    rejected_env_write_error,
+    with_config_write_lock,
+)
 from memtomem_stm.cli.host_runtime import (
     format_seconds,
     hook_launcher,
@@ -3573,9 +3578,12 @@ def stats(
     here reflect only what has been written to disk. An explicit
     ``--config`` also steers the STMConfig-backed feedback-DB location (#839).
     """
-    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.config import STMConfig, stm_config_for_cli
-    from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
+    from memtomem_stm.proxy.config import (
+        ProxyConfig,
+        _rejected_env_error,
+        collect_proxy_env_overrides,
+    )
     from memtomem_stm.proxy.metrics_store import (
         read_cache_summary,
         read_compression_all_time,
@@ -3596,6 +3604,10 @@ def stats(
     if tool_filter is not None and has_lone_surrogate(tool_filter):
         raise click.UsageError(f"--tool {tool_filter!r} is not valid UTF-8.")
 
+    # One collection for the path and the load: each one logs its own warning
+    # for a rejected bare block, which is this command's diagnostic for it.
+    overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     path = Path(config_path)
     resolved = path.expanduser().resolve()
 
@@ -3618,10 +3630,17 @@ def stats(
         else Path("~/.memtomem/stm_feedback.db")
     )
 
-    loaded = ProxyConfig.load_from_file(
-        path, env_overrides=collect_proxy_env_overrides(), missing_ok=False
-    )
-    if loaded is not None:
+    loaded = ProxyConfig.load_from_file(path, env_overrides=overlay, missing_ok=False)
+    if _rejected_env_error(overlay) is not None:
+        # The server refuses to start under this environment, whatever the
+        # file holds, so no file state describes it (#1596). The numbers below
+        # still come from the stores the branches below would pick.
+        config_status = "env_rejected"
+        if loaded is not None:
+            proxy_cfg = loaded
+        else:
+            proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
+    elif loaded is not None:
         config_status = "ok"
         proxy_cfg = loaded
     elif not resolved.exists():
@@ -7168,6 +7187,24 @@ def _confirm_validation() -> bool:
         click.echo("Error: invalid input")
 
 
+def _init_resumes_named_config(kwargs: dict[str, Any]) -> bool:
+    """``init --resume`` on an existing ``--config`` file only registers clients.
+
+    It never writes ``stm_proxy.json``, and its file is the one the operator
+    typed, so the write guard for a rejected ``MEMTOMEM_STM_PROXY`` block does
+    not stop it (#1596); registration runs its own environment checks. Without
+    ``--config``, or with a file still to be created, init is refused.
+    """
+    config_path = kwargs.get("config_path")
+    if not kwargs.get("resume") or config_path is None:
+        return False
+    try:
+        # The same normalization init applies before its own exists() check.
+        return Path(config_path).expanduser().resolve().exists()
+    except OSError:
+        return False
+
+
 @cli.command()
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option(
@@ -7253,7 +7290,7 @@ def _confirm_validation() -> bool:
         "'en' on non-TTY callers."
     ),
 )
-@with_config_write_lock(json_envelope=True)
+@with_config_write_lock(json_envelope=True, keeps_proxy_config=_init_resumes_named_config)
 @_setup_json_result("init")
 def init(
     config_path: str | None,
@@ -8247,14 +8284,27 @@ def tune(
     — but only when the DB files already exist; a preview never creates
     anything.
     """
-    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.proxy.compression_feedback_store import CompressionFeedbackStore
     from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
     from memtomem_stm.proxy.metrics_store import MetricsStore
     from memtomem_stm.proxy.tuner import CompressionTuner
 
+    overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
+
     if as_json and do_apply:
         raise click.UsageError("--json is a preview format; it cannot be combined with --apply.")
+
+    # The preview opens the metrics and feedback stores, and opening one
+    # reconciles its retention. Under a rejected bare block those are stores
+    # the operator did not choose, so the preview is refused too — before the
+    # file checks, like the write guard every `--apply` already passes (#1596).
+    env_rejected = rejected_env_write_error(overlay)
+    if env_rejected is not None:
+        click.echo(f"{_err('Error:')} {_disp(env_rejected)}.", err=True)
+        if as_json:
+            _json_fail("tune", CONFIG_ENV_REJECTED, env_rejected)
+        sys.exit(1)
 
     path = Path(config_path)
     resolved = path.expanduser().resolve()
@@ -8273,9 +8323,7 @@ def tune(
     # a file that vanished since the check above, one that could not be
     # re-read, and one that fails validation each get their own code in
     # ``--json`` mode (#1138).
-    loaded = ProxyConfig.load_from_file_with_status(
-        path, env_overrides=collect_proxy_env_overrides(), missing_ok=False
-    )
+    loaded = ProxyConfig.load_from_file_with_status(path, env_overrides=overlay, missing_ok=False)
     if loaded.config is None:
         if loaded.error is None:
             _tune_config_not_found(resolved, as_json=as_json)
@@ -9569,7 +9617,13 @@ def _eject_verify(plan: _EjectPlan) -> list[str]:
     is_flag=True,
     help="Output as JSON for scripting (requires --yes, or --dry-run).",
 )
-@with_config_write_lock(skip=lambda kwargs: bool(kwargs.get("dry_run")), json_envelope=True)
+@with_config_write_lock(
+    skip=lambda kwargs: bool(kwargs.get("dry_run")),
+    json_envelope=True,
+    keeps_proxy_config=lambda kwargs: (
+        bool(kwargs.get("keep")) and kwargs.get("config_path") is not None
+    ),
+)
 def eject(
     names: tuple[str, ...],
     config_path: str | None,
