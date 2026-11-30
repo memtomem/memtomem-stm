@@ -37,6 +37,7 @@ from memtomem_stm.proxy.selection_log import (
 from memtomem_stm.proxy.tool_eligibility import ExposureCandidate, filter_tools
 from memtomem_stm.utils import json_out
 from memtomem_stm.utils.display import _disp
+from memtomem_stm.utils.fileio import read_regular_file
 from memtomem_stm.utils.numeric import finite_number
 from memtomem_stm.proxy.tool_relevance import (
     RANKER_VERSION_BM25,
@@ -151,7 +152,8 @@ def _percentile(values: list[float], percentile: float) -> float | None:
 
 def _dataset_bytes(path: Path) -> bytes:
     try:
-        raw = path.read_bytes()
+        # A FIFO or device at the path is refused, not read (#1649).
+        raw = read_regular_file(path)
     except OSError as exc:
         raise SelectionEvaluationError(f"cannot read dataset: {path.name}: {exc}") from exc
     if contains_sensitive_content(raw.decode("utf-8", errors="replace")):
