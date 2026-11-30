@@ -8,7 +8,9 @@ import logging
 import os
 import re
 import types
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlparse
 from dataclasses import dataclass
 from enum import StrEnum
@@ -270,6 +272,19 @@ def _settings_proxy_fragment(scoped: dict[str, str]) -> dict[str, Any]:
 
     fragment = _MappingEnvSource(STMConfig, scoped)().get("proxy")
     return fragment if isinstance(fragment, dict) else {}
+
+
+def env_settings_data(environ: Mapping[str, str]) -> dict[str, Any]:
+    """What settings resolves *environ* to under ``STMConfig``, before validation.
+
+    Folded, exploded and decoded as the environment source does it, so a
+    ``null`` block is absent from the result and two spellings of one name
+    resolve as settings resolves them. Raises ``SettingsError`` for a value
+    the source cannot decode.
+    """
+    from memtomem_stm.config import STMConfig
+
+    return dict(_MappingEnvSource(STMConfig, dict(environ))())
 
 
 def _var_path(name: str) -> tuple[str, ...]:
@@ -868,11 +883,19 @@ def _env_override_hint(
     if not overlay.scoped:
         return ""  # hand-built overlay: fragment honored, nothing to measure
     merged_errors = exc.errors()
-    memo_key = _hint_memo_key(overlay, file_data, merged_errors)
-    cached = _hint_memo.get(memo_key)
-    if cached is not None:
-        return cached
-    hint = _attribute_env_overrides(overlay, merged_errors, file_data)
+    # The fragment nests one level per ``__`` segment of a variable name, and
+    # the measuring below walks it recursively. The hint is only a suffix on a
+    # warning, so running out of stack here names nothing instead of replacing
+    # the load's own failure with a traceback.
+    try:
+        memo_key = _hint_memo_key(overlay, file_data, merged_errors)
+        cached = _hint_memo.get(memo_key)
+        if cached is not None:
+            return cached
+        hint = _attribute_env_overrides(overlay, merged_errors, file_data)
+    except RecursionError:
+        logger.debug("Env override hint skipped: recursion limit reached")
+        return ""
     _hint_memo.clear()  # size-1: the loader retries one failing state
     _hint_memo[memo_key] = hint
     return hint
@@ -2993,6 +3016,32 @@ def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, 
     return True
 
 
+_DRAFT_UPSTREAM_SERVERS: ContextVar[tuple[Path, Mapping[str, Any]] | None] = ContextVar(
+    "draft_upstream_servers", default=None
+)
+
+
+@contextmanager
+def draft_upstream_servers(path: Path, servers: Mapping[str, Any]) -> Iterator[None]:
+    """Have the completion source read *servers* as the ``upstream_servers`` of
+    the not-yet-written config at *path*, inside this block only.
+
+    For a command that must resolve a config before it writes the file (#1604):
+    ``UpstreamServerCompletionSource`` reads the file, and before the write there
+    is none, so a per-field env override of a server the new file declares
+    would fail a check the post-write construction passes. Only a completion
+    whose resolved path equals *path* sees the draft; every other path reads its
+    own file. Meant for one synchronous construction — work started inside the
+    block with a copy of the current context (an asyncio task, say) can keep the
+    draft after the block exits.
+    """
+    token = _DRAFT_UPSTREAM_SERVERS.set((path, servers))
+    try:
+        yield
+    finally:
+        _DRAFT_UPSTREAM_SERVERS.reset(token)
+
+
 def _file_upstream_servers(path: Path) -> dict[str, Any]:
     """``upstream_servers`` as the file literally spells it, or ``{}``.
 
@@ -3086,8 +3135,10 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
         }
         if not env_entries:
             return {}
-        file_servers = _file_upstream_servers(
-            _resolve_config_path_for_completion(proxy_init, proxy_env)
+        path = _resolve_config_path_for_completion(proxy_init, proxy_env)
+        draft = _DRAFT_UPSTREAM_SERVERS.get()
+        file_servers = (
+            draft[1] if draft is not None and draft[0] == path else _file_upstream_servers(path)
         )
         completion = {}
         for name, env_entry in env_entries.items():

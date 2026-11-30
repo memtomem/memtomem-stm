@@ -1080,6 +1080,36 @@ def _registration_command(config_path: Path) -> tuple[str, list[str], dict[str, 
     return command, safe_module_argv("memtomem_stm", python=command)[1:], env
 
 
+def _check_registration_policy_before_write(
+    config_path: Path, upstream_servers: dict[str, Any]
+) -> None:
+    """Fail before ``init`` writes *config_path* if the registration's runtime
+    policy cannot be resolved.
+
+    Every registration branch resolves that policy first
+    (:func:`_registration_command`), and a broken ``MEMTOMEM_STM_*`` value
+    failed it after the config was saved, leaving setup half done (#1604).
+    Failures later in registration (a client write, a shell-out) are not
+    checked here.
+
+    The resolution reads the config file for an env-overridden server, and
+    the file does not exist yet, so the check resolves against the draft
+    *upstream_servers* instead (``draft_upstream_servers``). The state comes
+    first in the message because ``--json`` keeps only its first 1000
+    characters.
+    """
+    from memtomem_stm.proxy.config import draft_upstream_servers
+
+    try:
+        with draft_upstream_servers(config_path, upstream_servers):
+            _registration_command(config_path)
+    except click.ClickException as exc:
+        raise click.ClickException(
+            "the proxy config was not saved; correct the variable and rerun the same "
+            f"command — {exc.message}"
+        ) from exc
+
+
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
     """Return True if Claude Code has *name* registered as an MCP server.
 
@@ -1986,10 +2016,8 @@ def _gateway_runtime_config(
         )
     except RecursionError as exc:
         # A value too deep to accept is a SettingsError by now (#1590). This
-        # catches any other recursion in the runtime read: settings' merge of
-        # values that each pass is still unguarded (#1595), and the server's
-        # own ``STMConfig()`` raises there too. An explicit --config must not
-        # turn it into an empty --json stdout.
+        # catches any other recursion in the runtime read: an explicit
+        # --config must not turn it into an empty --json stdout.
         _gateway_fail(
             action,
             "config_invalid",
@@ -2033,9 +2061,30 @@ class _GatewayBundlePath(NamedTuple):
     path: Path | None
     """The expanded path to load, or ``None`` when ``error`` says why not."""
     error: str | None
+    st: os.stat_result | None = None
+    """What ``stat()`` returned, when it ran and succeeded."""
 
 
-def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
+def _gateway_expand_bundle_path(raw: Path) -> _GatewayBundlePath:
+    """Expand the bundle path for display, without a ``stat()`` of it.
+
+    The ``expanduser()`` half of ``_gateway_bundle_path``'s barrier: an unknown
+    ``~user`` raises ``RuntimeError``, which is named by type only. Expansion
+    may consult the account database, but never the bundle path itself, so a
+    display-only caller holding the config write lock does not wait on an
+    unresponsive mount there (#1607).
+    """
+    try:
+        expanded = raw.expanduser()
+    except Exception as exc:
+        error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
+        return _GatewayBundlePath(str(raw), None, error)
+    return _GatewayBundlePath(str(expanded), expanded, None)
+
+
+def _gateway_bundle_path(
+    raw: Path, expanded: _GatewayBundlePath | None = None
+) -> _GatewayBundlePath:
     """Resolve the bundle path inside the runtime's own reject barrier.
 
     ``ProxyManager._refresh_toolgraph_bundle`` runs ``expanduser()`` and
@@ -2044,19 +2093,23 @@ def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
     ``~user`` raises ``RuntimeError``, a NUL ``ValueError``). The same barrier
     here, so these commands reject what startup rejects. A ``stat()``
     ``OSError`` keeps the bundle loader's wording, so a missing bundle reads
-    as it always has; anything else is named by type only.
+    as it always has; anything else is named by type only. *expanded* is a
+    ``_gateway_expand_bundle_path(raw)`` result the caller also displays, so
+    the path probed and the path shown come from one ``~user`` lookup.
     """
-    expanded: Path | None = None
+    if expanded is None:
+        expanded = _gateway_expand_bundle_path(raw)
+    if expanded.path is None:
+        return expanded
     try:
-        expanded = raw.expanduser()
-        expanded.stat()
+        result = expanded.path.stat()
     except Exception as exc:
-        if isinstance(exc, OSError) and expanded is not None:
-            error = f"cannot read policy bundle {expanded}: {exc}"
+        if isinstance(exc, OSError):
+            error = f"cannot read policy bundle {expanded.path}: {exc}"
         else:
             error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
-        return _GatewayBundlePath(str(expanded if expanded is not None else raw), None, error)
-    return _GatewayBundlePath(str(expanded), expanded, None)
+        return _GatewayBundlePath(expanded.shown, None, error)
+    return _GatewayBundlePath(expanded.shown, expanded.path, None, result)
 
 
 @gateway_group.command(name="status")
@@ -2260,6 +2313,13 @@ _GATEWAY_MODE_FIELDS = frozenset(
 )
 """The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them."""
 
+_GATEWAY_PREVIEW_FIELDS = _GATEWAY_MODE_FIELDS | {"toolgraph.agent_id"}
+"""The fields the ``gateway mode`` preview shows or ``--apply`` writes.
+
+The preview prints ``agent`` from the file, which ``--apply`` leaves alone, and
+omits ``toolgraph.query_profile``, which ``--apply`` writes.
+"""
+
 
 def _gateway_written_config(
     path: Path, config_path: str
@@ -2289,28 +2349,73 @@ def _gateway_written_config(
     return runtime.config, [name for name in fields if name in _GATEWAY_MODE_FIELDS], None
 
 
-def _gateway_strict_refusals(config: ProxyConfig) -> list[str]:
-    """Why a server on *config* would refuse to start in strict bundle mode.
+class _GatewayModeCheck(NamedTuple):
+    warnings: list[str]
+    """What a server on the config would do with the bundle, one sentence each."""
+    directory: bool
+    """The strict check found a directory at the bundle path."""
+    expanded: _GatewayBundlePath | None = None
+    """The expansion the strict check probed, for display; ``None`` otherwise."""
 
-    The bundle check is for a file at the path, not for a valid bundle;
-    ``gateway status`` validates it.
+
+_GATEWAY_DISABLED = " (once the proxy is enabled; `enabled` is false now)"
+
+
+def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
+    """What a server on *config* would do with its policy bundle.
+
+    Under ``strict`` it refuses to start without a file at the bundle path or
+    with mismatched profiles. Under ``review`` / ``explore`` a profile mismatch
+    makes the runtime reject the bundle (#1613); that case needs no ``stat()``,
+    since the file cannot change the outcome. The bundle check is for a file
+    at the path, not for a valid bundle; ``gateway status`` validates it.
     """
     from memtomem_stm.proxy.config import ExposureProfile
 
     toolgraph = config.toolgraph
     if not toolgraph.enabled or toolgraph.source != "bundle":
-        return []
+        return _GatewayModeCheck([], False)
+    # Startup alone reads the top-level switch (``server.py``); a running
+    # proxy's live reload does not, so the qualifier belongs to startup only.
+    disabled = "" if config.enabled else _GATEWAY_DISABLED
+    mismatch = toolgraph.query_profile != config.exposure.profile.value
     if config.exposure.profile is not ExposureProfile.STRICT:
-        return []
+        if not mismatch:
+            return _GatewayModeCheck([], False)
+        return _GatewayModeCheck(
+            [
+                "toolgraph.query_profile does not match exposure.profile, so the policy "
+                "bundle is not adopted: a server starting with this config and "
+                f"environment{disabled} runs without a Toolgraph bundle policy, and a "
+                "running one that reloads into the same mismatch keeps its previous "
+                "bundle snapshot only if it has one."
+            ],
+            False,
+        )
     reasons = []
-    bundle = _gateway_bundle_path(toolgraph.bundle_path)
-    # ``os.path.isfile`` answers False rather than raising. "usable", not
-    # "no file": the path may name a file this process cannot reach.
-    if bundle.path is None or not os.path.isfile(bundle.path):
+    expanded = _gateway_expand_bundle_path(toolgraph.bundle_path)
+    bundle = _gateway_bundle_path(toolgraph.bundle_path, expanded)
+    # Classified from the one guarded ``stat()``. "usable", not "no file": the
+    # path may name a file this process cannot reach.
+    directory = bundle.st is not None and stat.S_ISDIR(bundle.st.st_mode)
+    if directory:
+        reasons.append(
+            f"{_disp(bundle.shown)} is a directory; toolgraph.bundle_path must name a "
+            "policy bundle file"
+        )
+    elif bundle.st is None or not stat.S_ISREG(bundle.st.st_mode):
         reasons.append(f"no usable policy bundle file at {_disp(bundle.shown)}")
-    if toolgraph.query_profile != config.exposure.profile.value:
+    if mismatch:
         reasons.append("toolgraph.query_profile does not match exposure.profile")
-    return reasons
+    return _GatewayModeCheck(
+        [
+            f"{reason}; strict mode will refuse to start with this config and "
+            f"environment{disabled}."
+            for reason in reasons
+        ],
+        directory,
+        expanded,
+    )
 
 
 @gateway_group.command(name="mode")
@@ -2333,9 +2438,19 @@ def gateway_mode(
     and atomically align both Toolgraph query and STM exposure profiles. After
     the write, the config is read the way the server starts, with this
     command's ``MEMTOMEM_STM_*`` values, and the output says when they override
-    what was written.
+    what was written. The preview names the fields it shows or ``--apply``
+    would write that those values set.
     """
-    config_path = resolve_cli_config_path(config_path).path
+    overlay = None
+    if not do_apply:
+        from memtomem_stm.proxy.config import collect_proxy_env_overrides
+
+        # The preview names overridden fields from the environment alone, so
+        # it never reads the config back: it holds no write lock, and the file
+        # may change or not exist yet. One collection serves the path too, so a
+        # rejected payload is warned about once.
+        overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     if do_apply and dry_run:
         raise click.UsageError("--apply and --dry-run are mutually exclusive")
     path = Path(config_path)
@@ -2351,9 +2466,23 @@ def gateway_mode(
         "agent": toolgraph.get("agent_id", "stm-proxy"),
         "bundle_path": str(target_bundle),
     }
-    if not do_apply:
+    if overlay is not None:
         click.echo(_json_dumps(preview, indent=2, ensure_ascii=False))
         click.echo("Preview only. Re-run with --apply to write the config.")
+        overridden = [
+            name
+            for name in _gateway_env_fields(overlay.fragment)
+            if name in _GATEWAY_PREVIEW_FIELDS
+        ]
+        if overridden:
+            click.echo(
+                f"{_warn('Warning:')} the environment sets {', '.join(overridden)}, which "
+                "this command shows or writes; the environment takes precedence over the "
+                "config file for them, and this preview does not validate the result. Run "
+                "`mms gateway status` with the same --config to inspect the current "
+                "configuration.",
+                err=True,
+            )
         return
     exposure = data.setdefault("exposure", {})
     writable_toolgraph = data.setdefault("toolgraph", {})
@@ -2371,11 +2500,24 @@ def gateway_mode(
     # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
     # surrogateescaped byte, and the config write above has already landed.
     # The written path is named as the publish target only when the server is
-    # known to take every written field from the file.
+    # known to take every written field from the file, so the strict check
+    # looks at this same path. Display adds no ``stat()`` (#1607); the strict
+    # check's own probe runs before ``Applied`` only when its result decides
+    # the publish target, so an override still prints first.
+    check: _GatewayModeCheck | None = None
     publish = ""
-    if unchecked is None and not overridden:
-        shown = _gateway_bundle_path(target_bundle).shown
-        publish = f"; publish a matching bundle to {_disp(shown)}"
+    unexpandable = None
+    if config is not None and unchecked is None and not overridden:
+        check = _gateway_mode_check(config)
+        # No override, so a strict check probed this same written path: show
+        # its expansion rather than looking ``~user`` up a second time.
+        target = check.expanded or _gateway_expand_bundle_path(target_bundle)
+        if target.path is None:
+            # Under strict the refusal already names the path.
+            if check.expanded is None:
+                unexpandable = target.error
+        elif not check.directory:
+            publish = f"; publish a matching bundle to {_disp(target.shown)}"
     click.echo(f"{_ok('Applied')} gateway mode {profile!r}{publish}.")
     if config is None:
         click.echo(
@@ -2392,13 +2534,15 @@ def gateway_mode(
             "file's. Run `mms gateway status` with the same --config to see the result.",
             err=True,
         )
-    disabled = "" if config.enabled else " (once the proxy is enabled; `enabled` is false now)"
-    for reason in _gateway_strict_refusals(config):
+    if unexpandable is not None:
         click.echo(
-            f"{_warn('Warning:')} {reason}; strict mode will refuse to start with this "
-            f"config and environment{disabled}.",
+            f"{_warn('Warning:')} {_disp(unexpandable)}; no publish target is named.",
             err=True,
         )
+    if check is None:
+        check = _gateway_mode_check(config)
+    for warning in check.warnings:
+        click.echo(f"{_warn('Warning:')} {warning}", err=True)
 
 
 cli.add_command(gateway_group)
@@ -7467,6 +7611,8 @@ def init(
                 # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
                 entry.setdefault(key, value)
 
+    # Before validation too: its failure lines say the config is being saved.
+    _check_registration_policy_before_write(resolved, imported)
     do_validate = not no_validate and (json_mode or _confirm_validation())
     if do_validate:
         probe_map = {n: e for n, e in imported.items()}
@@ -10542,6 +10688,71 @@ def _measure_rerun(config_file: Path) -> str:
     return same_config if command == _HINT_UNRENDERABLE else f"then rerun `{command}`"
 
 
+def _route_choice_tail(config_file: Path | None) -> str:
+    """How advice offering both daemon routes ends (#1504, #1565).
+
+    No single ``mms daemon start`` starts both alternatives' daemons (the
+    hook's carries ``--hook-command claude`` when doctor reads one, #1515), so
+    the advice asks for a rerun, whose rows name the command for the route the
+    operator chose — and anything a removed ``null`` block brought back.
+    """
+    if config_file is None:
+        return "then rerun `mms doctor --measure-ltm`"
+    return _measure_rerun(config_file)
+
+
+def _joined(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _use_daemon_advice(block: str, environ: Mapping[str, str] | None = None) -> str:
+    """Advice naming every variable in doctor's environment that sets
+    ``<block>.use_daemon``, and a ``null`` block that hides them (#1565).
+
+    Which spelling wins depends on environment order and on the payload's
+    shape (a payload naming the key twice outranks a flat variable), so the
+    advice does not pick one: with all of them true and nothing hiding them,
+    the field is true. The block's spellings are read together through the
+    settings source, the way it reads them. Names only, never values or
+    payload keys. A payload is named for its key only when it is the
+    spelling settings keeps; a ``null`` that settings keeps names every
+    spelling for removal, since another would take over.
+    """
+    from pydantic_settings import SettingsError
+
+    from memtomem_stm.proxy.config import env_settings_data
+
+    env = os.environ if environ is None else environ
+    bare = f"memtomem_stm_{block}"
+    flats = [name for name in env if name.lower() == f"{bare}__use_daemon"]
+    bares = [name for name in env if name.lower() == bare]
+    hidden = sets = False
+    if bares:
+        try:
+            data: dict[str, Any] | None = env_settings_data({name: env[name] for name in bares})
+        except (SettingsError, ValueError):
+            # Undecodable: that configuration does not build, so doctor's
+            # route rows report it, not this advice.
+            data = None
+        if data is not None:
+            hidden = block not in data
+            value = data.get(block)
+            sets = isinstance(value, dict) and "use_daemon" in value
+    targets = _joined(flats or [f"{bare.upper()}__USE_DAEMON"])
+    if sets:
+        # Settings keeps the last spelling's value, and matches the payload's
+        # keys case-insensitively (a later ``USE_DAEMON`` outranks
+        # ``use_daemon``).
+        targets += f" and every spelling of the use_daemon key in {bares[-1]}"
+    advice = f"set {block}.use_daemon to true in {targets}"
+    if hidden:
+        advice = (
+            f"remove {_joined(bares)} from the environment (its null hides every "
+            f"{bare.upper()}__* variable; removing it applies them), then {advice}"
+        )
+    return advice
+
+
 def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
     """Whether doctor's daemon advice should carry ``--hook-command claude``.
 
@@ -13194,13 +13405,34 @@ def doctor(
                     f"command at {hook_advice.location} sets --no-daemon, which decides "
                     "the hook's route, and surfacing.use_daemon is off",
                     "replace --no-daemon with --use-daemon in the STM hook command at "
-                    f"{hook_advice.location} (Claude Code user settings), or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{hook_advice.location} (Claude Code user settings), or "
+                    f"{_use_daemon_advice('surfacing')}; {_route_choice_tail(standalone_config)}",
+                )
+            elif (
+                measure_ltm
+                and isinstance(ltm, dict)
+                and ltm.get("route") != "daemon"
+                and isinstance(hook_advice, _HookAdvice)
+                and not hook_advice.built
+            ):
+                # The hook passes every call through while its build fails, so
+                # no ``hook.use_daemon`` gives it a route (#1565).
+                hook_fix = (
+                    f"fix the STM hook command at {hook_advice.location}, whose configuration "
+                    "does not build (see the env_overrides row)"
+                )
+                if hook_advice.use_daemon is False:
+                    # Fixed, the build would still route on the flag.
+                    hook_fix += ", and replace its --no-daemon with --use-daemon"
+                check(
+                    "ltm_measurement",
+                    "ltm measurement",
+                    "WARN",
+                    "--measure-ltm needs a daemon route and a running daemon: doctor's build of "
+                    f"the STM hook command at {hook_advice.location} fails (see the "
+                    "env_overrides row), and surfacing.use_daemon is off",
+                    f"{hook_fix}, or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("route") != "daemon":
                 # The daemon route is the hook's when its ``hook.use_daemon``
@@ -13212,14 +13444,8 @@ def doctor(
                     "WARN",
                     "--measure-ltm needs a daemon route (the hook's, with hook.use_daemon "
                     "true, the default, or surfacing.use_daemon=true) and a running daemon",
-                    "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-                    "use_daemon in MEMTOMEM_STM_HOOK) or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{_use_daemon_advice('hook')} or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif (
                 measure_ltm and isinstance(ltm, dict) and ltm.get("discovery_key_unusable") is True

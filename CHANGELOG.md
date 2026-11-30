@@ -140,6 +140,27 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor --measure-ltm` now names, when it finds no daemon route, every
+  variable in its environment that sets each `use_daemon` setting it offers
+  (`hook.use_daemon`, `surfacing.use_daemon`), and a `null` block that hides
+  them (issue #1565).
+  Following the old advice could change nothing: a `MEMTOMEM_STM_SURFACING=null`
+  hides the flat variable it asked to export, and a flat `false` outranks an
+  edited `MEMTOMEM_STM_HOOK` payload.
+  **Behavior change**: in the `ltm measurement` row's next action, each
+  `use_daemon` alternative reads `set <block>.use_daemon to true in <names>`,
+  on every platform. That replaces `export
+  MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
+  true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
+  It adds `remove <names> from the environment (its null hides every …__*
+  variable; removing it applies them), then` when a `null` block hides them,
+  and names the block's payload (`every spelling of the use_daemon key in
+  <name>`) only when the spelling of the block variable that settings keeps
+  holds the key. Without `--config` it ends in
+  ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
+  `docs/cli.md` says so. When doctor's build of the registered hook command fails,
+  the row names that build and the `env_overrides` row instead of offering
+  `hook.use_daemon`.
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
@@ -154,6 +175,39 @@ changes inline only. See the deprecation policy in
   `mode` warns that overrides and the bundle were not checked, instead of
   checking the written path. A bundle path with an unknown `~user` no longer
   ends in a traceback after the write.
+- The `mms gateway mode` preview (without `--apply`) now says when the
+  environment sets a field it shows or writes (issue #1614): `exposure.profile`,
+  `toolgraph.query_profile`, `toolgraph.enabled`, `toolgraph.source`,
+  `toolgraph.bundle_path` or `toolgraph.agent_id`.
+  Those values take precedence over the file, so the preview could show a
+  profile or bundle path the server would not use. The names come from the
+  environment alone; the preview still does not read the config back or check
+  the bundle.
+  **Behavior change**: in that case stderr has one more line,
+  `Warning: the environment sets <fields>, which this command shows or writes; …`.
+  With `--config`, a `MEMTOMEM_STM_PROXY` payload that is malformed, or decodes
+  to a non-object value other than `null`, now also gets the existing
+  `Ignoring … MEMTOMEM_STM_PROXY payload` warning, which until now only a
+  preview without `--config` printed. Stdout and the exit
+  code are unchanged.
+- `mms gateway mode --apply` now warns about a `toolgraph.query_profile` /
+  `exposure.profile` mismatch under `review` and `explore` too, where
+  `gateway status` already reported the bundle invalid (issue #1613). The
+  warning says the bundle is not adopted: a server starting with that
+  configuration runs without a Toolgraph bundle policy (once the proxy is
+  enabled, when `enabled` is false), and a running one that reloads into the
+  same mismatch keeps its previous bundle snapshot only if it has one. Showing
+  the publish target no longer adds a `stat()` of the bundle path under the
+  config write lock; under `strict` the startup check makes at most one
+  (issue #1607).
+  **Behavior change**: under `strict`, a directory at the bundle path reads
+  `<path> is a directory; toolgraph.bundle_path must name a policy bundle
+  file; strict mode will refuse to start …` instead of `no usable policy bundle
+  file at <path>`, and the `Applied` line no longer asks to publish there. A
+  bundle path with an unknown `~user` is no longer named as a publish target.
+  Where the `Applied` line would otherwise name it, `strict`'s refusal names it
+  instead, and under `review` or `explore` a warning says the path cannot be
+  resolved and that no publish target is named.
 - Three JSON reads no longer let a `RecursionError` escape on input nested too
   deeply to decode (#1559, issue #1349): the `mms hook` payload, the tool-graph
   `eligible_tools` reply, and a tool-graph consult-cache row. Python's decoder
@@ -195,6 +249,14 @@ changes inline only. See the deprecation policy in
   can start a fresh session. Outside a shutdown the session also closes now:
   before, an owner cancelled this way left its session serving until the next
   lifecycle op abandoned it.
+- A proxy configuration that fails validation beside a very long
+  `MEMTOMEM_STM_PROXY__…` variable name no longer ends `mms tune` or
+  `mms stats` in a `RecursionError` traceback and, under `--json`, an empty
+  stdout (issue #1595). The hint that names the variable behind a failure
+  walks one level per `__` segment; where that runs out of stack, the failure
+  is now reported without the hint. Reproduced with names of 20,000 and
+  40,000 segments on Python 3.12. Other code that walks a name or a config
+  entry that deep is unchanged.
 - A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
   arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
@@ -204,9 +266,12 @@ changes inline only. See the deprecation policy in
   the gateway commands read the environment the way the server starts, and the
   first value settings fails on is the too-deep one, they say "nested too
   deeply to parse" and name the candidate variables, never a value.
-  Recursion while settings merges two values that each pass is still not
-  guarded (issue #1595); the pair that issue reports, two values each deeper
-  than the limit, is now refused value by value before any merge. A refused
+  The pair issue #1595 reports, two values each deeper than the limit, is
+  refused value by value before any merge. Recursion while settings merges
+  two sources is still not guarded. It has been reproduced with a very long
+  variable name in the environment that overlaps, level for level, an
+  `_env_file=` or a `proxy=` argument passed in code; the only `proxy=`
+  argument `mms` passes sets `config_path`. A refused
   bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
   writing command run without `--config` writes the default file, as for any
   other refused block (issue #1596).

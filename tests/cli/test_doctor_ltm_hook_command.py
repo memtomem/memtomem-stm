@@ -28,7 +28,12 @@ from pydantic import ValidationError
 from helpers import set_home
 from memtomem_stm.cli.host_runtime import HostRuntimePolicy, hook_command_words, hook_launcher
 from memtomem_stm.cli.proxy import _shell_join, _surfacing_bootstrap_status, cli
-from memtomem_stm.config import HOOK_FLAG_ENV_NAMES, STMConfig, load_env_stm_config
+from memtomem_stm.config import (
+    HOOK_FLAG_ENV_NAMES,
+    STMConfig,
+    load_env_stm_config,
+    stm_config_for_cli,
+)
 from memtomem_stm.daemon.discovery import config_fingerprint
 from memtomem_stm.proxy.staged_status import ProbeStage, StagedProbeResult
 
@@ -1016,29 +1021,24 @@ def test_measure_ltm_names_the_commands_no_daemon_flag(home, proxy_file, monkeyp
     ), row
     assert row["next_action"] == (
         f"replace --no-daemon with --use-daemon in the STM hook command at {FIRST} "
-        "(Claude Code user settings), or export MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-        f"{_rerun(proxy_file)}"
+        "(Claude Code user settings), or set surfacing.use_daemon to true in "
+        f"MEMTOMEM_STM_SURFACING__USE_DAEMON; {_rerun(proxy_file)}"
     ), row
 
 
 _OLD_ROUTE_ACTION = (
-    "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-    "use_daemon in MEMTOMEM_STM_HOOK) or export "
-    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
+    "set hook.use_daemon to true in MEMTOMEM_STM_HOOK__USE_DAEMON or "
+    "set surfacing.use_daemon to true in MEMTOMEM_STM_SURFACING__USE_DAEMON; "
 )
 
 
-@pytest.mark.parametrize("case", ["build-fails", "no-hook-command", "ambient-opt-out"])
+# A command whose build fails has its own advice: see
+# ``test_a_hook_command_that_does_not_build_is_a_diagnostic``.
+@pytest.mark.parametrize("case", ["no-hook-command", "ambient-opt-out"])
 def test_measure_ltm_keeps_the_setting_advice_when_the_flag_did_not_decide(
     home, proxy_file, monkeypatch, tmp_path, case
 ):
-    if case == "build-fails":
-        # Only the hook's build fails (#1508's extreme deadline), so the
-        # standalone build still runs and the flag decided nothing doctor built.
-        policy = ["--no-daemon", "--surfacing-timeout-seconds", "3"]
-        policy += ["--daemon-timeout-seconds", _EXTREME, "--no-persist-query-text"]
-        _settings(home, _cmd(shlex.join(hook_command_words(hook_launcher(), "claude", policy))))
-    elif case == "ambient-opt-out":
+    if case == "ambient-opt-out":
         # A command without flags: the setting decides, as the advice says.
         _settings(home, _cmd(shlex.join(hook_command_words(hook_launcher(), "claude", []))))
         monkeypatch.setenv(HOOK_GATE, "0")
@@ -1050,6 +1050,312 @@ def test_measure_ltm_keeps_the_setting_advice_when_the_flag_did_not_decide(
 
     row = checks["ltm_measurement"]
     assert row["next_action"] == _OLD_ROUTE_ACTION + _rerun(proxy_file), row
+
+
+# --- the advice names every variable that sets use_daemon (#1565) ------------
+
+HOOK_BLOCK = "MEMTOMEM_STM_HOOK"
+SURFACING_BLOCK = "MEMTOMEM_STM_SURFACING"
+_HIDDEN_SURFACING = (
+    "remove MEMTOMEM_STM_SURFACING from the environment (its null hides every "
+    "MEMTOMEM_STM_SURFACING__* variable; removing it applies them), then "
+)
+_SET_HOOK = "set hook.use_daemon to true in MEMTOMEM_STM_HOOK__USE_DAEMON"
+_SET_SURFACING = "set surfacing.use_daemon to true in MEMTOMEM_STM_SURFACING__USE_DAEMON"
+_HOOK_PAYLOAD = "every spelling of the use_daemon key in MEMTOMEM_STM_HOOK"
+_WAITING = "--measure-ltm requires a running daemon for the probed configuration"
+
+
+@pytest.fixture
+def no_direct_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``null`` surfacing block hides the fixture's ``__missing_ltm__``
+    command too, so the direct route must not launch an installed server."""
+
+    async def refuse(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("direct LTM probe stubbed")
+
+    monkeypatch.setattr("memtomem_stm.cli.proxy._probe_ltm_mcp_server", refuse)
+
+
+def _measure(monkeypatch, tmp_path, proxy_file) -> dict[str, Any]:
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--config", str(proxy_file), "--measure-ltm")
+    return checks
+
+
+def _replay(
+    monkeypatch,
+    tmp_path,
+    proxy_file,
+    *,
+    hook_route: bool,
+    hook_command: dict[str, str] | None = None,
+) -> None:
+    """Doctor rerun after the advice was applied: that same run waits on the
+    expected route's daemon, named by its start command and its fingerprint.
+
+    *hook_command*: the registered command's flag variables, for a hook route
+    built with them (its daemon is then started with ``--hook-command claude``)."""
+    if hook_route and hook_command is not None:
+        expected, start = _fp(monkeypatch, **hook_command), f"mms daemon start {HOOKED}"
+    elif hook_route:
+        expected, start = _bare_fp(monkeypatch), "mms daemon start"
+    else:
+        expected = config_fingerprint(stm_config_for_cli(str(proxy_file)), create_key=True)
+        start = _from_config(proxy_file, "start")
+    daemons = LiveDaemons()
+    _install(monkeypatch, daemons)
+    checks, output = _doctor_cli(
+        monkeypatch, tmp_path, "--config", str(proxy_file), "--measure-ltm"
+    )
+    row = checks["ltm_measurement"]
+    assert (row["detail"], row["next_action"]) == (_WAITING, start), row
+    assert daemons.pinged and set(daemons.pinged) == {expected}, daemons.pinged
+    assert json.loads(output)["surfacing"]["hook_view"]["hook_route"] is hook_route
+
+
+def test_a_null_surfacing_block_is_named_and_removing_it_gives_a_route(
+    home, proxy_file, monkeypatch, tmp_path, no_direct_probe
+):
+    monkeypatch.setenv(HOOK_GATE, "0")
+    monkeypatch.setenv(STANDALONE_GATE, "true")
+    monkeypatch.setenv(SURFACING_BLOCK, "null")
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"{_SET_HOOK} or {_HIDDEN_SURFACING}{_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    # Replay the advice: the flat variable already says true.
+    monkeypatch.delenv(SURFACING_BLOCK)
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
+
+
+@pytest.mark.parametrize("hidden", ["bogus", "false"], ids=["invalid", "disabled"])
+def test_removing_a_null_block_says_it_applies_what_it_hid(
+    home, proxy_file, monkeypatch, tmp_path, no_direct_probe, hidden
+):
+    enabled = "MEMTOMEM_STM_SURFACING__ENABLED"
+    monkeypatch.setenv(HOOK_GATE, "0")
+    monkeypatch.setenv(STANDALONE_GATE, "true")
+    monkeypatch.setenv(enabled, hidden)
+    monkeypatch.setenv(SURFACING_BLOCK, "null")
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+    assert _HIDDEN_SURFACING in row["next_action"], row
+
+    # The rerun names what the hidden sibling still needs, not a start command.
+    monkeypatch.delenv(SURFACING_BLOCK)
+    replayed = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+    if hidden == "bogus":
+        assert replayed["detail"].startswith("--measure-ltm result unavailable"), replayed
+        return
+    assert (replayed["detail"], replayed["next_action"]) == (
+        "--measure-ltm did not run: surfacing is disabled",
+        "enable surfacing (surfacing.enabled, default true), then rerun",
+    ), replayed
+    monkeypatch.setenv(enabled, "true")
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
+
+
+def test_a_flat_false_and_a_payload_are_both_named(home, proxy_file, monkeypatch, tmp_path):
+    monkeypatch.setenv(HOOK_GATE, "false")
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": true}')
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"{_SET_HOOK} and {_HOOK_PAYLOAD} or {_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    monkeypatch.setenv(HOOK_GATE, "true")  # the payload already says true
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+def test_a_nested_opt_out_is_replayed_by_adding_the_flat_name(
+    home, proxy_file, monkeypatch, tmp_path
+):
+    # #1495's nested opt-out: no flat variable is set, so the advice names the
+    # canonical one beside the payload, and adding it is part of the edit.
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": false, "daemon_timeout_seconds": 7}')
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"{_SET_HOOK} and {_HOOK_PAYLOAD} or {_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    monkeypatch.setenv(HOOK_GATE, "true")
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": true, "daemon_timeout_seconds": 7}')
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+def test_a_payload_key_in_another_case_is_named(home, proxy_file, monkeypatch, tmp_path):
+    # Settings matches the payload's keys case-insensitively; the raw JSON
+    # holds no ``use_daemon`` key, so the advice reads what settings resolves.
+    monkeypatch.setenv(HOOK_BLOCK, '{"USE_DAEMON": false}')
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"{_SET_HOOK} and {_HOOK_PAYLOAD} or {_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    monkeypatch.setenv(HOOK_GATE, "true")
+    monkeypatch.setenv(HOOK_BLOCK, '{"USE_DAEMON": true}')
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+def test_a_payload_with_two_spellings_is_named_with_the_flat_name(
+    home, proxy_file, monkeypatch, tmp_path
+):
+    # The later spelling outranks even a flat ``true`` (measured for #1565),
+    # so a flat ``true`` and the lower-case key alone are not enough.
+    monkeypatch.setenv(HOOK_GATE, "false")
+    payload = '{"use_daemon": false, "USE_DAEMON": false, "daemon_timeout_seconds": 7}'
+    monkeypatch.setenv(HOOK_BLOCK, payload)
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"].startswith(f"{_SET_HOOK} and {_HOOK_PAYLOAD} or "), row
+    monkeypatch.setenv(HOOK_GATE, "true")
+    monkeypatch.setenv(HOOK_BLOCK, '{"use_daemon": true, "USE_DAEMON": false}')
+    assert _doctor(proxy_file)["hook_view"]["hook_route"] is False  # control: half an edit
+    # Every spelling edited in place; the sibling survives.
+    monkeypatch.setenv(HOOK_BLOCK, payload.replace("false", "true"))
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+    assert _doctor(proxy_file)["timeouts"]["hook_daemon_seconds"] == 7.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows environment folds case")
+@pytest.mark.parametrize("lower_first", [True, False], ids=["lower-first", "upper-first"])
+def test_every_spelling_of_the_flat_name_is_named(
+    home, proxy_file, monkeypatch, tmp_path, lower_first
+):
+    lower = HOOK_GATE.lower()
+    first, second = (lower, HOOK_GATE) if lower_first else (HOOK_GATE, lower)
+    monkeypatch.setenv(first, "false")
+    monkeypatch.setenv(second, "false")
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"].startswith(
+        f"set hook.use_daemon to true in {first} and {second} or "
+    ), row
+    monkeypatch.setenv(first, "true")
+    monkeypatch.setenv(second, "true")
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows environment folds case")
+@pytest.mark.parametrize("null_last", [True, False], ids=["null-last", "null-first"])
+def test_spellings_of_the_block_name_are_read_together(
+    home, proxy_file, monkeypatch, tmp_path, no_direct_probe, null_last
+):
+    lower = SURFACING_BLOCK.lower()
+    payload = '{"use_daemon": false}'
+    monkeypatch.setenv(HOOK_GATE, "0")
+    monkeypatch.setenv(STANDALONE_GATE, "false")
+    first, second = (SURFACING_BLOCK, lower) if null_last else (lower, SURFACING_BLOCK)
+    monkeypatch.setenv(first, payload if null_last else "null")
+    monkeypatch.setenv(second, "null" if null_last else payload)
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    if null_last:
+        # Settings keeps the later null; every spelling must go, or the other
+        # one takes over.
+        assert row["next_action"] == (
+            f"{_SET_HOOK} or remove {first} and {second} from the environment "
+            "(its null hides every MEMTOMEM_STM_SURFACING__* variable; removing it "
+            f"applies them), then {_SET_SURFACING}; {_rerun(proxy_file)}"
+        ), row
+        monkeypatch.delenv(first)
+        monkeypatch.delenv(second)
+    else:
+        # Settings keeps the later payload: only that one holds the key.
+        assert row["next_action"] == (
+            f"{_SET_HOOK} or {_SET_SURFACING} and every spelling of the use_daemon key "
+            f"in {second}; {_rerun(proxy_file)}"
+        ), row
+        monkeypatch.setenv(second, '{"use_daemon": true}')
+    monkeypatch.setenv(STANDALONE_GATE, "true")
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
+
+
+def test_the_no_daemon_branch_names_a_null_surfacing_block(
+    home, proxy_file, monkeypatch, tmp_path, no_direct_probe
+):
+    _settings(home, _cmd(_installed(use_daemon=False)))
+    monkeypatch.setenv(STANDALONE_GATE, "true")
+    monkeypatch.setenv(SURFACING_BLOCK, "null")
+    _install(monkeypatch, LiveDaemons())
+
+    row = _measure(monkeypatch, tmp_path, proxy_file)["ltm_measurement"]
+
+    assert row["next_action"] == (
+        f"replace --no-daemon with --use-daemon in the STM hook command at {FIRST} "
+        f"(Claude Code user settings), or {_HIDDEN_SURFACING}{_SET_SURFACING}; "
+        f"{_rerun(proxy_file)}"
+    ), row
+    monkeypatch.delenv(SURFACING_BLOCK)
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=False)
+
+
+def _hook_policy(flag: str, daemon_timeout: str) -> str:
+    """An installed command's explicit-policy words (``host_runtime._policy_words``):
+    a daemon flag, both deadlines and the persistence flag. The flagless form
+    ``--inherit-runtime-env`` writes carries no deadline to break the build."""
+    policy = [flag, "--surfacing-timeout-seconds", "3"]
+    policy += ["--daemon-timeout-seconds", daemon_timeout, "--no-persist-query-text"]
+    return shlex.join(hook_command_words(hook_launcher(), "claude", policy))
+
+
+@pytest.mark.parametrize("flag", ["--no-daemon", "--use-daemon"])
+def test_a_hook_command_that_does_not_build_is_a_diagnostic(
+    home, proxy_file, monkeypatch, tmp_path, flag
+):
+    # Only the hook's build fails (#1508's extreme deadline).
+    _settings(home, _cmd(_hook_policy(flag, _EXTREME)))
+    _install(monkeypatch, LiveDaemons())
+
+    checks = _measure(monkeypatch, tmp_path, proxy_file)
+
+    row = checks["ltm_measurement"]
+    assert row["detail"] == (
+        "--measure-ltm needs a daemon route and a running daemon: doctor's build of the "
+        f"STM hook command at {FIRST} fails (see the env_overrides row), and "
+        "surfacing.use_daemon is off"
+    ), row
+    # Fixing the build alone leaves --no-daemon deciding the hook's route.
+    replace = ", and replace its --no-daemon with --use-daemon" if flag == "--no-daemon" else ""
+    assert row["next_action"] == (
+        f"fix the STM hook command at {FIRST}, whose configuration does not build (see "
+        f"the env_overrides row){replace}, or {_SET_SURFACING}; {_rerun(proxy_file)}"
+    ), row
+    assert checks["env_overrides"]["status"] == "WARN", checks["env_overrides"]
+
+    # Replay: a deadline the build accepts, and --use-daemon for --no-daemon.
+    _settings(home, _cmd(_hook_policy("--use-daemon" if replace else flag, "5")))
+    flags = {PERSIST: "false", SURFACING_TIMEOUT: "3", DAEMON_TIMEOUT: "5"}
+    _replay(monkeypatch, tmp_path, proxy_file, hook_route=True, hook_command=flags)
+
+
+def test_without_config_the_advice_ends_in_a_rerun(home, proxy_file, monkeypatch, tmp_path):
+    # A bare ``mms daemon start`` cannot start both alternatives' daemons.
+    monkeypatch.setenv(CONFIG_PATH, str(proxy_file))
+    monkeypatch.setenv(HOOK_GATE, "0")
+    _install(monkeypatch, LiveDaemons())
+
+    checks, _ = _doctor_cli(monkeypatch, tmp_path, "--measure-ltm")
+
+    assert checks["ltm_measurement"]["next_action"] == (
+        f"{_SET_HOOK} or {_SET_SURFACING}; then rerun `mms doctor --measure-ltm`"
+    )
 
 
 _OUTCOME_CASES = pytest.mark.parametrize(
