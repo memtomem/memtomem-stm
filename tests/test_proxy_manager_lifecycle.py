@@ -1765,9 +1765,9 @@ class TestTransportCancelsOwner:
         ],
     )
     async def test_process_exit_cleanup_error_is_raised_as_is(self, error):
-        # ``close()`` lets a ``KeyboardInterrupt`` / ``SystemExit`` through
-        # (#1608); setup's rollback must classify the same error the same way
-        # rather than record it as one failed server (#1617).
+        # ``close()`` raises a ``KeyboardInterrupt`` / ``SystemExit`` as is;
+        # setup's rollback must classify the same error the same way rather
+        # than record it as one failed server (#1617).
         mgr, transport, raised = await self._connect_with_failed_unwind(error)
 
         assert raised is error
