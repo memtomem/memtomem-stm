@@ -140,6 +140,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A Toolgraph policy bundle path that names a FIFO, a device or another
+  non-regular file is now refused instead of read (issue #1622). With a FIFO
+  that had no writer, strict startup, `mms gateway status` and
+  `mms gateway explain` blocked and did not return, while `gateway mode strict`
+  warned that strict mode would refuse to start.
+  **Behavior change**: such a path is now rejected like an unreadable bundle.
+  Strict refuses to start (and withholds every tool on a live reload), review
+  degrades, `gateway status` reports it invalid, and `gateway explain` fails
+  with `bundle_unreadable`. The message reads
+  `cannot read policy bundle <path>: [Errno 22] not a regular file`. A device
+  such as `/dev/null` used to be read and then rejected as malformed JSON; it is
+  now refused without being opened.
 - Commands that write `stm_proxy.json` no longer write while the bare
   `MEMTOMEM_STM_PROXY` variable is rejected (not valid JSON, a JSON value other
   than an object or `null`, or nested too deeply), and `mms stats` reports
