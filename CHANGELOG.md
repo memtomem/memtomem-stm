@@ -147,9 +147,10 @@ changes inline only. See the deprecation policy in
   **Behavior change**: when an upstream's transport cancels the connection
   setup before it completes and unwinding it raises a `KeyboardInterrupt` or
   `SystemExit` (bare or inside an exception group), that error now propagates
-  out of `start()` or the reconnect instead of being recorded as that server's
-  connection failure. A setup that fails with its own error still raises that
-  error.
+  out of `start()` or the reconnect instead of being handled as that server's
+  connection failure (recorded as a failed server by `start()`, a failed
+  reconnect otherwise). A setup that fails with its own error still raises
+  that error.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and
