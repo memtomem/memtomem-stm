@@ -205,10 +205,14 @@ changes inline only. See the deprecation policy in
   MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
   true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
   It adds `remove <names> from the environment (its null hides every …__*
-  variable; removing it applies them), then` when a `null` block hides them,
-  and names the block's payload (`every spelling of the use_daemon key in
-  <name>`) only when the spelling of the block variable that settings keeps
-  holds the key. Without `--config` it ends in
+  variable; removing it applies them), then` when a `null` block hides them
+  (with several case spellings of the block variable: `(together they resolve
+  to null, which hides every …__* variable; removing them all applies those
+  variables)`, issue #1640), and names the block's payload (`every spelling of
+  the use_daemon key in <name>`) only when the spelling of the block variable
+  that settings keeps holds the key. That payload clause is the last item of the
+  same list as the flat variable names, joined with one final `and` (issue
+  #1640). Without `--config` it ends in
   ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
   `docs/cli.md` says so. When doctor's build of the registered hook command fails,
   the row names that build and the `env_overrides` row instead of offering
