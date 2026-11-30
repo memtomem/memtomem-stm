@@ -14,6 +14,7 @@ server, which lets any entrypoint be registered with an MCP client.
 
 | Command | Purpose |
 |---|---|
+| `mms try` | Try selective compression on a bundled issue thread offline |
 | `mms init` | Guided first-time setup, optional probe, and client registration |
 | `mms register` | Register an existing STM configuration with a client |
 | `mms add` | Add one upstream; supports stdio, SSE, and Streamable HTTP |
@@ -61,7 +62,12 @@ mms gateway explain server::tool
 
 `mode` is preview-only unless `--apply` is present. It aligns
 `exposure.profile` and `toolgraph.query_profile`, enables `source: "bundle"`,
-and leaves bundle publication to `toolgraph policy compile`. `status --json`
+and leaves bundle publication to `toolgraph policy compile`. The preview
+summarizes the proposed mode and bundle settings, with the agent from the file,
+and warns on stderr when `MEMTOMEM_STM_*` values in its environment set a field
+`mode` shows or writes (the two profile fields or `toolgraph.enabled`, `source`,
+`bundle_path`, `agent_id`), since those values take precedence over the file.
+It does not validate those values, the configuration or the bundle. `status --json`
 validates and identifies the exact artifact; `explain` shows one qualified
 tool decision without calling the upstream.
 

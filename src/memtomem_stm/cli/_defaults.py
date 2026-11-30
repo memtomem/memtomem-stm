@@ -7,7 +7,10 @@ default in ``proxy/config.py`` because the proxy layer must not import CLI code.
 """
 
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from memtomem_stm.proxy.config import EnvOverlayResult
 
 
 DEFAULT_PROXY_CONFIG = Path("~/.memtomem/stm_proxy.json")
@@ -22,7 +25,9 @@ class ResolvedConfigPath(NamedTuple):
     source: Literal["flag", "env", "default"]
 
 
-def resolve_cli_config_path(config_path: str | None) -> ResolvedConfigPath:
+def resolve_cli_config_path(
+    config_path: str | None, *, overlay: "EnvOverlayResult | None" = None
+) -> ResolvedConfigPath:
     """Resolve a command's ``--config`` value: explicit flag > env > default.
 
     ``None`` means the operator did not type the flag (every ``--config``
@@ -39,19 +44,24 @@ def resolve_cli_config_path(config_path: str | None) -> ResolvedConfigPath:
     The returned path is the raw string: every use site already expands with
     ``Path(...).expanduser().resolve()``, matching how the env value arrives
     (see ``stm_config_for_cli``). A present-but-EMPTY env value falls back to
-    the default: pydantic coerces ``""`` to ``Path(".")``, which the server's
-    file load degrades on (a directory is never a readable config), while a
-    CLI command needs a concrete file target — resolving it to the working
-    directory made every file-loading command crash on a directory and let
-    ``register`` serialize one. A non-string value (a JSON payload's number,
-    say) also falls through: the server rejects that environment at startup,
-    and the CLI keeps its pre-#848 target rather than inventing one.
+    the default, as if it were unset. Settings reads it the same way
+    (``drop_empty_env_config_path``, #1624), so the server loads the same file;
+    the overlay this reads has already dropped it. A non-string value (a JSON
+    payload's number, say) also falls through: the server rejects that
+    environment at startup, and the CLI keeps its pre-#848 target rather than
+    inventing one.
+
+    *overlay* is a ``collect_proxy_env_overrides()`` result the caller also
+    reads, so the environment is resolved, and a rejected payload warned
+    about, once per command.
     """
     if config_path is not None:
         return ResolvedConfigPath(config_path, "flag")
-    from memtomem_stm.proxy.config import collect_proxy_env_overrides
+    if overlay is None:
+        from memtomem_stm.proxy.config import collect_proxy_env_overrides
 
-    fragment = collect_proxy_env_overrides().fragment
+        overlay = collect_proxy_env_overrides()
+    fragment = overlay.fragment
     env_value = fragment.get("config_path")
     if isinstance(env_value, str) and env_value:
         return ResolvedConfigPath(env_value, "env")

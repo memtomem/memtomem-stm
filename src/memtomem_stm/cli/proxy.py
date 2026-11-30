@@ -1818,6 +1818,7 @@ def _stdin_is_tty() -> bool:
 # ``selection_cmd``, whose ``proxy.manager`` dependency pulls in the whole MCP
 # SDK (~230 ms of the ~340 ms total). Value = ``(module, attribute)``.
 _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
+    "try": ("memtomem_stm.cli.try_cmd", "try_command"),
     # `mms project ...` — RFC §7.1, kept out of this file for the W1 surface.
     "project": ("memtomem_stm.cli.mms_project", "project_group"),
     # `mms import ...` — RFC §7.2.
@@ -2312,6 +2313,13 @@ _GATEWAY_MODE_FIELDS = frozenset(
 )
 """The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them."""
 
+_GATEWAY_PREVIEW_FIELDS = _GATEWAY_MODE_FIELDS | {"toolgraph.agent_id"}
+"""The fields the ``gateway mode`` preview shows or ``--apply`` writes.
+
+The preview prints ``agent`` from the file, which ``--apply`` leaves alone, and
+omits ``toolgraph.query_profile``, which ``--apply`` writes.
+"""
+
 
 def _gateway_written_config(
     path: Path, config_path: str
@@ -2430,9 +2438,19 @@ def gateway_mode(
     and atomically align both Toolgraph query and STM exposure profiles. After
     the write, the config is read the way the server starts, with this
     command's ``MEMTOMEM_STM_*`` values, and the output says when they override
-    what was written.
+    what was written. The preview names the fields it shows or ``--apply``
+    would write that those values set.
     """
-    config_path = resolve_cli_config_path(config_path).path
+    overlay = None
+    if not do_apply:
+        from memtomem_stm.proxy.config import collect_proxy_env_overrides
+
+        # The preview names overridden fields from the environment alone, so
+        # it never reads the config back: it holds no write lock, and the file
+        # may change or not exist yet. One collection serves the path too, so a
+        # rejected payload is warned about once.
+        overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     if do_apply and dry_run:
         raise click.UsageError("--apply and --dry-run are mutually exclusive")
     path = Path(config_path)
@@ -2448,9 +2466,23 @@ def gateway_mode(
         "agent": toolgraph.get("agent_id", "stm-proxy"),
         "bundle_path": str(target_bundle),
     }
-    if not do_apply:
+    if overlay is not None:
         click.echo(_json_dumps(preview, indent=2, ensure_ascii=False))
         click.echo("Preview only. Re-run with --apply to write the config.")
+        overridden = [
+            name
+            for name in _gateway_env_fields(overlay.fragment)
+            if name in _GATEWAY_PREVIEW_FIELDS
+        ]
+        if overridden:
+            click.echo(
+                f"{_warn('Warning:')} the environment sets {', '.join(overridden)}, which "
+                "this command shows or writes; the environment takes precedence over the "
+                "config file for them, and this preview does not validate the result. Run "
+                "`mms gateway status` with the same --config to inspect the current "
+                "configuration.",
+                err=True,
+            )
         return
     exposure = data.setdefault("exposure", {})
     writable_toolgraph = data.setdefault("toolgraph", {})
@@ -3579,6 +3611,9 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "Progressive delivery likewise counts "
     "purged reads since its rollup was installed; surfacing stays retained.",
 )
+@click.option(
+    "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def stats(
     config_path: str | None,
@@ -3586,6 +3621,7 @@ def stats(
     tool_filter: str | None = None,
     source_filter: str | None = None,
     all_time: bool = False,
+    week: bool = False,
     as_json: bool = False,
 ) -> None:
     """Show proxy compression and surfacing stats from the persistent stores.
@@ -3625,6 +3661,9 @@ def stats(
     # not valid UTF-8 decodes with ``surrogateescape``.
     if tool_filter is not None and has_lone_surrogate(tool_filter):
         raise click.UsageError(f"--tool {tool_filter!r} is not valid UTF-8.")
+
+    if week and all_time:
+        raise click.UsageError("Choose either --week or --all-time.")
 
     path = Path(config_path)
     resolved = path.expanduser().resolve()
@@ -3669,6 +3708,12 @@ def stats(
         # fallback would read a different DB whenever an env var moves one.
         config_status = "invalid"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
+
+    if week:
+        from memtomem_stm.cli.weekly_stats import show_week
+
+        show_week(proxy_cfg, tool_filter, source_filter, config_status, as_json)
+        return
 
     read_compression = read_compression_all_time if all_time else read_compression_summary
     compression = read_compression(
@@ -6826,6 +6871,10 @@ def _add_from_clients(
         # contradict that note, so name what was searched as importable.
         found = "No importable MCP servers" if plugin_bypass or codex_extras else "No MCP servers"
         info(f"{found} found in Claude Desktop / Code / Cursor / .mcp.json.")
+        info(
+            "For a Codex-only stdio definition, preview it with `mms import --from codex`, "
+            "then select it with `mms project enable` and preview `mms project route`."
+        )
         info("Use `mms add <NAME> --prefix ... --command ...` to register one manually.")
         emit([], skipped, warnings_json)
         return
@@ -7004,6 +7053,15 @@ def _add_from_clients(
             {"name": cand.name, "prefix": prefix, "source": cand.source, "server": None}
         )
 
+    if len(imported) == 1 and not noninteractive:
+        name, entry = next(iter(imported.items()))
+        info(
+            f"Preview: add {_disp(name)} as {_disp(entry['prefix'])}__… in {_disp(str(resolved))}."
+        )
+        if _stdin_is_tty() and not click.confirm("Save this upstream to STM?", default=True):
+            info("Import cancelled.")
+            return
+
     if validate:
         info("")
         info(f"Validating {len(imported)} server(s) (timeout={validate_timeout}s)...")
@@ -7085,6 +7143,29 @@ def _add_from_clients(
         interactive=not noninteractive,
         quiet=as_json,
     )
+    if len(imported) == 1 and not as_json:
+        name, entry = next(iter(imported.items()))
+        config_args = ["--config", str(resolved)]
+        info("Register with the client you use, then restart that client:")
+        for client in ("claude", "codex"):
+            info("  " + _shell_join(["mms", "register", "--client", client, *config_args]))
+        info(
+            f"Ask the client: Use a read-only {_disp(entry['prefix'])}__ tool through STM "
+            "for one lookup. Ask me for any required input, then report the tool name and one fact."
+        )
+        info("Verify that the MCP call count for " + _disp(name) + " increases:")
+        info("  " + _shell_join(["mms", "stats", "--week", "--source", "mcp", *config_args]))
+        if pruned:
+            info(
+                "Preview restoring the pruned registration: "
+                + _shell_join(["mms", "eject", "--dry-run", *config_args, "--", name])
+            )
+            info(
+                "Undo after checking the preview: "
+                + _shell_join(["mms", "eject", *config_args, "--", name])
+            )
+        else:
+            info("Undo this import: " + _shell_join(["mms", "remove", *config_args, "--", name]))
     emit(
         imported_rows,
         skipped,
@@ -10613,6 +10694,71 @@ def _measure_rerun(config_file: Path) -> str:
     return same_config if command == _HINT_UNRENDERABLE else f"then rerun `{command}`"
 
 
+def _route_choice_tail(config_file: Path | None) -> str:
+    """How advice offering both daemon routes ends (#1504, #1565).
+
+    No single ``mms daemon start`` starts both alternatives' daemons (the
+    hook's carries ``--hook-command claude`` when doctor reads one, #1515), so
+    the advice asks for a rerun, whose rows name the command for the route the
+    operator chose — and anything a removed ``null`` block brought back.
+    """
+    if config_file is None:
+        return "then rerun `mms doctor --measure-ltm`"
+    return _measure_rerun(config_file)
+
+
+def _joined(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _use_daemon_advice(block: str, environ: Mapping[str, str] | None = None) -> str:
+    """Advice naming every variable in doctor's environment that sets
+    ``<block>.use_daemon``, and a ``null`` block that hides them (#1565).
+
+    Which spelling wins depends on environment order and on the payload's
+    shape (a payload naming the key twice outranks a flat variable), so the
+    advice does not pick one: with all of them true and nothing hiding them,
+    the field is true. The block's spellings are read together through the
+    settings source, the way it reads them. Names only, never values or
+    payload keys. A payload is named for its key only when it is the
+    spelling settings keeps; a ``null`` that settings keeps names every
+    spelling for removal, since another would take over.
+    """
+    from pydantic_settings import SettingsError
+
+    from memtomem_stm.proxy.config import env_settings_data
+
+    env = os.environ if environ is None else environ
+    bare = f"memtomem_stm_{block}"
+    flats = [name for name in env if name.lower() == f"{bare}__use_daemon"]
+    bares = [name for name in env if name.lower() == bare]
+    hidden = sets = False
+    if bares:
+        try:
+            data: dict[str, Any] | None = env_settings_data({name: env[name] for name in bares})
+        except (SettingsError, ValueError):
+            # Undecodable: that configuration does not build, so doctor's
+            # route rows report it, not this advice.
+            data = None
+        if data is not None:
+            hidden = block not in data
+            value = data.get(block)
+            sets = isinstance(value, dict) and "use_daemon" in value
+    targets = _joined(flats or [f"{bare.upper()}__USE_DAEMON"])
+    if sets:
+        # Settings keeps the last spelling's value, and matches the payload's
+        # keys case-insensitively (a later ``USE_DAEMON`` outranks
+        # ``use_daemon``).
+        targets += f" and every spelling of the use_daemon key in {bares[-1]}"
+    advice = f"set {block}.use_daemon to true in {targets}"
+    if hidden:
+        advice = (
+            f"remove {_joined(bares)} from the environment (its null hides every "
+            f"{bare.upper()}__* variable; removing it applies them), then {advice}"
+        )
+    return advice
+
+
 def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
     """Whether doctor's daemon advice should carry ``--hook-command claude``.
 
@@ -13265,13 +13411,34 @@ def doctor(
                     f"command at {hook_advice.location} sets --no-daemon, which decides "
                     "the hook's route, and surfacing.use_daemon is off",
                     "replace --no-daemon with --use-daemon in the STM hook command at "
-                    f"{hook_advice.location} (Claude Code user settings), or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{hook_advice.location} (Claude Code user settings), or "
+                    f"{_use_daemon_advice('surfacing')}; {_route_choice_tail(standalone_config)}",
+                )
+            elif (
+                measure_ltm
+                and isinstance(ltm, dict)
+                and ltm.get("route") != "daemon"
+                and isinstance(hook_advice, _HookAdvice)
+                and not hook_advice.built
+            ):
+                # The hook passes every call through while its build fails, so
+                # no ``hook.use_daemon`` gives it a route (#1565).
+                hook_fix = (
+                    f"fix the STM hook command at {hook_advice.location}, whose configuration "
+                    "does not build (see the env_overrides row)"
+                )
+                if hook_advice.use_daemon is False:
+                    # Fixed, the build would still route on the flag.
+                    hook_fix += ", and replace its --no-daemon with --use-daemon"
+                check(
+                    "ltm_measurement",
+                    "ltm measurement",
+                    "WARN",
+                    "--measure-ltm needs a daemon route and a running daemon: doctor's build of "
+                    f"the STM hook command at {hook_advice.location} fails (see the "
+                    "env_overrides row), and surfacing.use_daemon is off",
+                    f"{hook_fix}, or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("route") != "daemon":
                 # The daemon route is the hook's when its ``hook.use_daemon``
@@ -13283,14 +13450,8 @@ def doctor(
                     "WARN",
                     "--measure-ltm needs a daemon route (the hook's, with hook.use_daemon "
                     "true, the default, or surfacing.use_daemon=true) and a running daemon",
-                    "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-                    "use_daemon in MEMTOMEM_STM_HOOK) or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{_use_daemon_advice('hook')} or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif (
                 measure_ltm and isinstance(ltm, dict) and ltm.get("discovery_key_unusable") is True
