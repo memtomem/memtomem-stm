@@ -137,8 +137,11 @@ def _eject(target: str, config: Path, *extra: str):
 def _assert_eject_refused(result, config: Path, before: bytes) -> None:
     assert result.exit_code != 0, result.output
     document = json.loads(result.stdout)
-    reasons = " ".join(str(row) for row in document.get("failed", []))
-    assert ALIAS in reasons, result.output
+    [row] = document["failed"]
+    assert ALIAS in row["error"], result.output
+    # The manual step must not be "paste it into that same file" (#1636).
+    assert "is the proxy config" in row["hint"], row["hint"]
+    assert "mcpServers" not in row["hint"], row["hint"]
     assert config.read_bytes() == before
 
 
@@ -185,6 +188,14 @@ def test_eject_to_claude_user_when_claude_config_is_the_proxy_config(config, mon
     result = _eject("claude-user", config)
     _assert_eject_refused(result, config, before)
     assert "sv" in _upstreams(config)
+
+
+def test_eject_text_mode_does_not_tell_the_user_to_paste_into_the_proxy_config(config):
+    args = ["eject", "sv", "--yes", "--keep", "--config", str(config), "--to", f"mcp-json:{config}"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code != 0, result.output
+    assert "is the proxy config: re-run with --to" in result.output
+    assert "add under mcpServers" not in result.output
 
 
 def test_eject_to_a_distinct_file_still_restores(config, home):
@@ -273,9 +284,22 @@ def _assert_prune_refused(config: Path, home: Path, before: bytes) -> None:
     result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
     document = json.loads(result.stdout)
     assert document["pruned"] == [], result.output
-    assert any(ALIAS in json.dumps(row) for row in document["failed"]), result.output
+    [row] = document["failed"]
+    assert ALIAS in row["error"], result.output
+    # Not "edit the Desktop config": that file is the proxy config (#1636).
+    assert "give the two separate files" in row["hint"], row["hint"]
+    assert result.exit_code == 1, result.output
     assert config.read_bytes() == before
     assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_prune_text_mode_does_not_tell_the_user_to_edit_the_proxy_config(config, home, monkeypatch):
+    _seed_desktop_row(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert "give the two separate files" in result.output
+    assert "remove 'sv' under mcpServers" not in result.output
 
 
 def test_prune_from_a_desktop_config_that_is_the_proxy_config_is_refused(config, home, monkeypatch):

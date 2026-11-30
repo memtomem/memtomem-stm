@@ -1441,7 +1441,10 @@ def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
             f"{_disp(str(proxy_config))} ({type(exc).__name__}); refusing to write a host "
             "registration into it, nothing was written"
         )
-    alias = target == config
+    # String equality, not ``Path`` equality: a Windows path compares
+    # case-insensitively, which would equate two distinct files in a
+    # case-sensitive directory before ``samefile`` could tell them apart.
+    alias = str(target) == str(config)
     if not alias:
         try:
             if target.exists() and config.exists():
@@ -5760,6 +5763,28 @@ def _overlap_hint(cand: _DiscoveredCandidate) -> str:
     return f"  ({'; '.join(parts)})"
 
 
+def _prune_failure_hint(name: str, source: str, proxy_config: Path) -> str:
+    """Manual step for a failed prune row.
+
+    A row refused because the Claude Desktop config is the proxy config
+    (#1636) must not be told to edit that file by hand — that is the write
+    the refusal exists to prevent. The alias is asked again here, from the
+    same inputs as the refusal, rather than read back out of the error text.
+    """
+    spec = _SOURCE_BY_LABEL.get(source)
+    if (
+        spec is not None
+        and spec.managed
+        and spec.claude_scope is None
+        and _proxy_config_alias_error(_desktop_config_path(), proxy_config) is not None
+    ):
+        return (
+            f"# The Claude Desktop config is the proxy config {_disp(str(proxy_config))}: "
+            "give the two separate files, then re-run the prune."
+        )
+    return _source_removal_hint(name, source)
+
+
 def _source_removal_hint(name: str, source: str) -> str:
     """One informational shell-line telling the user how to remove a server
     from the client that originated it.
@@ -6355,7 +6380,7 @@ def _handle_source_prune(
         servers, imported_candidates, pruned, pruned_at
     ):
         _save(config_path, data)
-    _report_prune_results(pruned, failed, quiet_success=quiet)
+    _report_prune_results(pruned, failed, config_path=config_path, quiet_success=quiet)
     if not quiet:
         _print_manual_prune_rows(manual)
         _print_conflict_rows(imported_candidates)
@@ -6366,6 +6391,7 @@ def _report_prune_results(
     pruned: list[tuple[str, str]],
     failed: list[tuple[str, str, str]],
     *,
+    config_path: Path,
     quiet_success: bool = False,
 ) -> bool:
     """Print the prune outcome — shared by ``_handle_source_prune`` and the
@@ -6397,7 +6423,7 @@ def _report_prune_results(
         click.echo("", err=True)
         click.echo("To remove them manually:", err=True)
         for name, src, _ in failed:
-            click.echo(f"  {_source_removal_hint(name, src)}", err=True)
+            click.echo(f"  {_prune_failure_hint(name, src, config_path)}", err=True)
     return bool(failed)
 
 
@@ -8810,7 +8836,7 @@ def prune(
             "conflicts": conflicts or [],
             "pruned": [{"name": n, "source": s} for n, s in pruned],
             "failed": [
-                {"name": n, "source": s, "error": e, "hint": _source_removal_hint(n, s)}
+                {"name": n, "source": s, "error": e, "hint": _prune_failure_hint(n, s, resolved)}
                 for n, s, e in failed
             ],
             # Plugin servers STM never imported, so prune has nothing to
@@ -8967,7 +8993,9 @@ def prune(
         _save(resolved, data)
     # In --json mode the stdout success block is replaced by the payload;
     # the stderr failure diagnostics keep printing (stdout stays pure JSON).
-    had_failures = _report_prune_results(pruned, failed, quiet_success=as_json)
+    had_failures = _report_prune_results(
+        pruned, failed, config_path=resolved, quiet_success=as_json
+    )
     if as_json:
         _echo_json(_prune_json_payload(planned, pruned, failed, manual, _conflict_rows(dual)))
     if had_failures:
@@ -9304,6 +9332,26 @@ def _claude_mcp_add_json(
         msg = (result.stderr or result.stdout or "").strip()
         return (False, msg or f"`claude mcp add-json` exited {result.returncode}")
     return (True, None)
+
+
+def _eject_failure_hint(
+    name: str, kind: str, path: str | None, payload: dict[str, Any], proxy_config: Path
+) -> str:
+    """Manual step for a failed eject row.
+
+    A row refused because its host config is the proxy config (#1636) gets
+    no paste-into-this-file instruction — following it would make the write
+    the refusal prevented. The alias is asked again from the same inputs as
+    the refusal, not read back out of the error text.
+    """
+    host_config = _eject_host_config_path(kind, path)
+    if host_config is not None and _proxy_config_alias_error(host_config, proxy_config):
+        return (
+            f"# {_disp(str(host_config))} is the proxy config: re-run with --to naming "
+            f"the host's own config, or give the two separate files ('{_disp(name)}' "
+            "remains in STM)."
+        )
+    return _eject_manual_hint(name, kind, path, payload)
 
 
 def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str, Any]) -> str:
@@ -9928,7 +9976,7 @@ def eject(
                 {
                     "name": p.name,
                     "error": err,
-                    "hint": _eject_manual_hint(p.name, p.kind, p.path, p.payload)
+                    "hint": _eject_failure_hint(p.name, p.kind, p.path, p.payload, resolved)
                     if p.payload is not None
                     else None,
                 }
@@ -10140,7 +10188,8 @@ def eject(
         for plan, _err_msg in failed:
             if plan.payload is not None:
                 click.echo(
-                    f"  {_eject_manual_hint(plan.name, plan.kind, plan.path, plan.payload)}",
+                    "  "
+                    + _eject_failure_hint(plan.name, plan.kind, plan.path, plan.payload, resolved),
                     err=True,
                 )
 
