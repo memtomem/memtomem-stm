@@ -26,10 +26,12 @@ def test_try_matches_readme_and_isolates_user_state(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMTOMEM_STM_PROXY__ENABLED", "false")
     result = CliRunner().invoke(cli, ["try"])
     assert result.exit_code == 0, result.output
-    excerpt = (ROOT / "README.md").read_text().split("## Try a long MCP response")[1]
+    excerpt = (
+        (ROOT / "README.md").read_text(encoding="utf-8").split("## Try a long MCP response")[1]
+    )
     sample = excerpt.split("```text\n", 1)[1].split("\n```", 1)[0]
     assert sample in result.output
-    assert config.read_text() == "leave this alone"
+    assert config.read_text(encoding="utf-8") == "leave this alone"
     assert list(tmp_path.iterdir()) == [config]
 
 
@@ -38,12 +40,12 @@ async def test_documented_search_and_selective_followup_on_wire(tmp_path, monkey
     original, delivered, evidence, calls = await _compare(tmp_path)
     assert original > delivered and calls == 1 and len(evidence) == 2
     cfg = tmp_path / "stm_proxy.json"
-    options = json.loads(cfg.read_text())
+    options = json.loads(cfg.read_text(encoding="utf-8"))
     options["upstream_servers"] = {
         "demo": {**options["upstream_servers"]["issue"], "prefix": "demo"}
     }
-    cfg.write_text(json.dumps(options))
-    example = (ROOT / "docs/getting-started.md").read_text()
+    cfg.write_text(json.dumps(options), encoding="utf-8")
+    example = (ROOT / "docs/getting-started.md").read_text(encoding="utf-8")
     name, args = re.search(r"`(demo__demo_search)\((\{[^}]+\})\)\x60", example).groups()
     async with _session(
         "memtomem_stm",
@@ -75,7 +77,7 @@ def test_import_preview_then_verify_and_undo(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy, "_stdin_is_tty", lambda: True)
     direct = tmp_path / ".mcp.json"
     contents = '{"mcpServers":{"notes":{"command":"my-docs"}}}'
-    direct.write_text(contents)
+    direct.write_text(contents, encoding="utf-8")
     cfg = tmp_path / "trial.json"
     args = ["add", "--import", "--allow-project-configs", "--config", str(cfg)]
     runner = CliRunner()
@@ -92,11 +94,11 @@ def test_import_preview_then_verify_and_undo(tmp_path, monkeypatch):
         "mms remove",
     ):
         assert hint in saved.output
-    assert "notes" in json.loads(cfg.read_text())["upstream_servers"]
+    assert "notes" in json.loads(cfg.read_text(encoding="utf-8"))["upstream_servers"]
     undone = runner.invoke(cli, ["remove", "--config", str(cfg), "--yes", "--", "notes"])
     assert undone.exit_code == 0, undone.output
-    assert json.loads(cfg.read_text())["upstream_servers"] == {}
-    assert direct.read_text() == contents
+    assert json.loads(cfg.read_text(encoding="utf-8"))["upstream_servers"] == {}
+    assert direct.read_text(encoding="utf-8") == contents
 
 
 def test_week_bounds_sources_and_old_data(tmp_path, monkeypatch):
