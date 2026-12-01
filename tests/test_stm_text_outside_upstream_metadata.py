@@ -2,9 +2,10 @@
 
 Surfaced memories and the auto-index notice used to be written into the one
 block copied from the first upstream text block, so they carried that block's
-``annotations`` (``audience``, ``priority``) and block ``_meta``. Under legacy
-delivery they now arrive as separate plain text blocks around the upstream
-block; a response whose text block has no metadata is unchanged.
+``annotations`` (``audience``, ``priority``) and block ``_meta``. When the
+response is delivered as plain text they now arrive as separate plain text
+blocks around the upstream block; a response whose text block has no metadata
+is unchanged.
 """
 
 from __future__ import annotations
@@ -49,6 +50,29 @@ class _ModeFaithfulEngine:
         if self.injection_mode == "prepend":
             return f"{_MEM}\n\n{response_text}"
         return f"{response_text}\n\n{_MEM}"
+
+
+class _FormatterEngine:
+    """Renders through the real ``SurfacingFormatter``, so a change to its
+    placement or joiner reaches these tests instead of a copy of the rule."""
+
+    observability = None
+
+    def __init__(self, mode: str) -> None:
+        from memtomem_stm.surfacing.config import SurfacingConfig
+        from memtomem_stm.surfacing.formatter import SurfacingFormatter
+
+        self.injection_mode = mode
+        self._formatter = SurfacingFormatter(SurfacingConfig(injection_mode=mode))
+
+    async def surface(self, *, response_text: str, **_: Any) -> str:
+        chunk = SimpleNamespace(
+            id="mem-1",
+            content="remembered fact",
+            metadata=SimpleNamespace(source_file=Path("/notes/a.md"), namespace="default"),
+        )
+        result = SimpleNamespace(chunk=chunk, score=0.9, score_scale=None, score_ceiling=None)
+        return self._formatter.inject(response_text, [result], "query")
 
 
 class _OffContractEngine:
@@ -244,7 +268,12 @@ async def test_index_notice_gets_its_own_plain_block(build, background, engine):
     elif engine == "off_contract":
         mgr._surfacing_engine = _OffContractEngine()
     _upstream(mgr, _annotated(_BODY))
-    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    try:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+    finally:
+        # A background run is scheduled off the request path; let it finish
+        # before the fixture closes the stores.
+        await mgr.stop()
     shape = _shape(res)
     notice = shape[0]
     assert notice[1:3] == (None, None)
@@ -266,6 +295,27 @@ async def test_index_notice_gets_its_own_plain_block(build, background, engine):
     else:
         assert "\n\n" not in notice[3]
         assert shape[1:] == [("text", _ANN, None, _BODY)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("mode", ["append", "section", "prepend"])
+async def test_real_formatter_output_is_split(build, warm, mode):
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _FormatterEngine(mode)
+    session = _upstream(mgr, _annotated(_BODY))
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    shape = _shape(res)
+    upstream = ("text", _ANN, None, _BODY)
+    [memories] = [b for b in shape if b != upstream]
+    assert shape == ([memories, upstream] if mode == "prepend" else [upstream, memories])
+    assert memories[1:3] == (None, None)
+    assert memories[3].startswith("<surfaced-memories>\n")
+    assert memories[3].endswith("\n</surfaced-memories>")
+    assert "remembered fact" in memories[3]
 
 
 # ── ordering with non-text blocks; unannotated responses unchanged ───────
