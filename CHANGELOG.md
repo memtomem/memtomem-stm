@@ -199,6 +199,46 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Two processes that write the same metrics source with different
+  `metrics.max_history` values no longer leave it untrimmed for thousands of
+  rows (#1674, issue #1664). Examples are two hook hosts with different
+  `MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY`, or two servers on different
+  configs sharing one file. Each writer trimmed on its own interval of
+  `max_history // 100` rows, clamped to between 1 and 64. Two intervals such
+  as 64 and 63 shared a boundary only every 4,032 rows, and a crafted order of
+  writes held the source 3,931 rows above the higher cap. That clamped interval
+  is now rounded down to a power of two, so the boundaries nest. A source
+  shared by such writers, starting at or below the highest cap, stays within
+  that cap plus the largest interval minus one, as long as every writer runs
+  this release. A source already above it falls to at most that cap within one
+  largest interval of writes to it. The lower caps are still not enforced on a
+  shared source. Where the clamped interval is not already a power of two it
+  gets shorter, so the longest stretch of writes between trims shrinks: 8
+  instead of 10 at a cap of 1,000, and 32 instead of 63 at caps from 6,300 to
+  6,399. Caps below 200 and the default cap of 10,000 keep their intervals.
+  **Behavior change**: a shared source written at different caps, starting at
+  or below the highest one, now holds at most 63 rows above that cap, where it
+  could hold thousands more. At an affected cap, a single writer's source can
+  sit fewer rows above the cap before a trim (at most 7 instead of 9 at a cap
+  of 1,000).
+- A FIFO or device found at `selection_telemetry.path` no longer blocks the
+  selection-telemetry writer or `stm_selection_stats` (issue #1661; the swaps
+  listed under "Not covered" below are the exception). With a FIFO
+  that had no reader, the writer's open at server startup did not return, so
+  the server did not start, and an append on a proxied call would have blocked
+  the event loop; the stats read blocked on a FIFO with no writer, on the event
+  loop when the rotation lock was not taken.
+  **Behavior change**: a FIFO or device found at the path is now refused. At
+  startup selection telemetry is disabled with the existing
+  `Selection telemetry init failed` warning, and `stm_selection_stats` then
+  says selection telemetry is disabled. One that replaces the log while
+  telemetry is running is counted as a write error on the next append (the
+  selection is not paired), and `stm_selection_stats` reads no persisted records
+  from it, as for an unreadable file: it says none are recorded yet, or shows
+  only this process's live counters. A device such as `/dev/null` used to
+  accept and drop every record; it now disables telemetry at startup. Not
+  covered: a FIFO swapped in for the active log while a rotation renames it
+  (issue #1673), and a device swapped in between the type check and the open.
 - The Toolgraph policy gateway guide's walkthrough now sets `toolgraph.agent_id`
   to the bundle's agent before applying the review bundle (it defaults to
   `stm-proxy`, so the bundle was reported invalid), and compiles the strict

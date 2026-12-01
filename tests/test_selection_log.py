@@ -3142,7 +3142,8 @@ class TestSelectionFeedbackRobustness:
 
     @pytest.mark.skipif(
         sys.platform == "win32",
-        reason="_still_reachable short-circuits on win32, so os.fstat is never reached",
+        reason="_still_reachable short-circuits on win32, so the post-write probe never "
+        "calls os.fstat",
     )
     def test_a_reachability_probe_that_cannot_run_is_unconfirmed_not_written(
         self, tmp_path, monkeypatch
@@ -3159,12 +3160,22 @@ class TestSelectionFeedbackRobustness:
         log = SelectionTelemetryLog(log_path)
         log.initialize()
 
-        def refuse(fd):
+        real_fstat = selection_log_module.os.fstat
+        calls = {"n": 0}
+
+        def refuse_the_probe(fd):
+            # The append's first fstat is the open guard's type check (#1661);
+            # failing that one would refuse the open, not the probe. The probe
+            # is the second.
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_fstat(fd)
             raise OSError(5, "Input/output error")
 
-        monkeypatch.setattr(selection_log_module.os, "fstat", refuse)
+        monkeypatch.setattr(selection_log_module.os, "fstat", refuse_the_probe)
         assert log.log_feedback(selection_id="a", user_corrected=True) == "unconfirmed"
         monkeypatch.undo()
+        assert calls["n"] == 2, "the probe's fstat was not the one refused"
 
         # The bytes ARE there — which is why the answer is "unknown", not
         # "failed": telling the operator nothing was written would invite a
@@ -3665,3 +3676,113 @@ def test_reader_refuses_a_fifo_segment_instead_of_blocking(tmp_path: Path) -> No
     assert isinstance(result, selection_log_module.SelectionLogUnreadable), result
     assert result.segment == "selection.jsonl"
     assert isinstance(result.error, OSError) and result.error.errno == errno.EINVAL
+
+
+# ── The writer and the stats reader refuse a non-regular log (#1661) ─────────
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _bounded(call):
+    """Run *call* in a daemon thread; a call that blocks fails instead of hanging."""
+    outcome: list[BaseException | object] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular log path"
+    (result,) = outcome
+    return result
+
+
+@contextlib.contextmanager
+def _fifo_reader(path: Path):
+    """Hold a reader open on the FIFO, so a writer's open would not block or fail."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def _select(log: SelectionTelemetryLog) -> str | None:
+    return log.log_selection(
+        server="gh",
+        selected_tool="gh__a",
+        candidate_tools=["gh__a"],
+        arguments={},
+        trace_id=None,
+    )
+
+
+@_needs_fifo
+def test_initialize_refuses_a_fifo_instead_of_blocking(tmp_path: Path) -> None:
+    import errno
+
+    path = tmp_path / "selection.jsonl"
+    os.mkfifo(path)
+    result = _bounded(SelectionTelemetryLog(path).initialize)
+    assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+
+
+@_needs_fifo
+def test_an_append_to_a_fifo_fails_instead_of_blocking(tmp_path: Path) -> None:
+    path = tmp_path / "selection.jsonl"
+    os.mkfifo(path)
+    log = SelectionTelemetryLog(path)
+    assert _bounded(lambda: _select(log)) is None, "a failed selection must not pair"
+    assert log.write_errors == 1
+    assert log.events_written == 0
+
+
+@_needs_fifo
+def test_an_append_to_a_fifo_with_a_reader_is_refused_too(tmp_path: Path) -> None:
+    # With a reader present a bare non-blocking open succeeds and writes into
+    # the pipe, so this is the case that shows the append goes through the
+    # regular-file guard at all. The guard's own check of the opened descriptor
+    # is pinned by the swap tests in tests/test_utils_fileio.py.
+    path = tmp_path / "selection.jsonl"
+    os.mkfifo(path)
+    log = SelectionTelemetryLog(path)
+    with _fifo_reader(path):
+        assert _bounded(lambda: _select(log)) is None
+    assert log.write_errors == 1
+    assert log.events_written == 0
+
+
+@_needs_fifo
+def test_stats_refuse_a_fifo_without_opening_it(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "selection.jsonl"
+    os.mkfifo(path)
+    real_open = os.open
+    opened: list[str] = []
+
+    def _spy(file, *args, **kwargs):
+        if os.fspath(file) == os.fspath(path):
+            opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy)
+    agg = _bounded(lambda: aggregate_selection_log(path))
+    assert isinstance(agg, dict), agg
+    assert agg["exists"] is True
+    assert agg["total_lines"] == 0
+    # A non-blocking open that read EOF would give the same counts.
+    assert opened == []
+
+
+def test_a_regular_log_still_appends_and_aggregates(tmp_path: Path) -> None:
+    # Control for the FIFO cases above.
+    path = tmp_path / "selection.jsonl"
+    log = SelectionTelemetryLog(path)
+    log.initialize()
+    assert _select(log) is not None
+    assert log.write_errors == 0
+    assert log.events_written == 1
+    assert aggregate_selection_log(path)["events"]["selection"] == 1

@@ -5,7 +5,8 @@ extracted from. Centralising the temp + ``os.replace`` pattern keeps the
 third re-implementation of it from showing up. ``open_regular_file`` and
 ``read_regular_file`` are the one read for files an operator can point
 anywhere: the policy bundle (#1622), the proxy config (#1638), and the
-selection dataset and telemetry log (#1649).
+selection dataset and telemetry log (#1649). ``open_regular_file_for_append``
+is the write side, for the selection telemetry writer (#1661).
 """
 
 from __future__ import annotations
@@ -78,6 +79,49 @@ def read_regular_file(path: Path) -> bytes:
     """
     with open_regular_file(path) as handle:
         return handle.read()
+
+
+# The append flags callers used before this helper, plus O_NONBLOCK. No
+# O_BINARY: adding it would change the bytes a Windows append writes.
+_APPEND_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+
+
+def open_regular_file_for_append(path: Path, mode: int = 0o600) -> int:
+    """Open *path* for appending, creating it with *mode*, only if it is a regular file.
+
+    Returns the raw descriptor; the caller owns it from here. A write-only open
+    of a FIFO with no reader blocks (#1661), so the write side is checked the
+    way :func:`open_regular_file` checks the read side. A special file already
+    at the path is refused before any open, so a device is never opened. The
+    opened descriptor is checked again, which refuses a FIFO swapped in after
+    the first check while a reader holds it open. Both raise
+    ``OSError(EINVAL, "not a regular file")``, and every refusal after the
+    open closes the descriptor first.
+
+    Not covered: a FIFO swapped in with no reader makes the non-blocking open
+    itself fail with ``ENXIO`` (still an ``OSError``, no descriptor exists),
+    and a device swapped in between the checks is opened, which can block if
+    its driver ignores ``O_NONBLOCK``. A dangling symlink reads as missing, so
+    its target is created, as with a plain ``O_CREAT`` open.
+
+    ``O_NONBLOCK`` stays set on the returned descriptor; writes and ``fsync``
+    on a regular file ignore it.
+    """
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat_module.S_ISREG(info.st_mode):
+            raise _not_a_regular_file()
+    fd = os.open(path, _APPEND_FLAGS, mode)
+    try:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_a_regular_file()
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def read_regular_text(path: Path, encoding: str = "utf-8") -> str:
