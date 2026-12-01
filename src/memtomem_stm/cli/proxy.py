@@ -56,7 +56,12 @@ from memtomem_stm.cli._defaults import (
 from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
-from memtomem_stm.cli._write_lock import ConfigWriteError, with_config_write_lock
+from memtomem_stm.cli._write_lock import (
+    CONFIG_ENV_REJECTED,
+    ConfigWriteError,
+    rejected_env_write_error,
+    with_config_write_lock,
+)
 from memtomem_stm.cli.host_runtime import (
     format_seconds,
     hook_launcher,
@@ -1080,6 +1085,36 @@ def _registration_command(config_path: Path) -> tuple[str, list[str], dict[str, 
     return command, safe_module_argv("memtomem_stm", python=command)[1:], env
 
 
+def _check_registration_policy_before_write(
+    config_path: Path, upstream_servers: dict[str, Any]
+) -> None:
+    """Fail before ``init`` writes *config_path* if the registration's runtime
+    policy cannot be resolved.
+
+    Every registration branch resolves that policy first
+    (:func:`_registration_command`), and a broken ``MEMTOMEM_STM_*`` value
+    failed it after the config was saved, leaving setup half done (#1604).
+    Failures later in registration (a client write, a shell-out) are not
+    checked here.
+
+    The resolution reads the config file for an env-overridden server, and
+    the file does not exist yet, so the check resolves against the draft
+    *upstream_servers* instead (``draft_upstream_servers``). The state comes
+    first in the message because ``--json`` keeps only its first 1000
+    characters.
+    """
+    from memtomem_stm.proxy.config import draft_upstream_servers
+
+    try:
+        with draft_upstream_servers(config_path, upstream_servers):
+            _registration_command(config_path)
+    except click.ClickException as exc:
+        raise click.ClickException(
+            "the proxy config was not saved; correct the variable and rerun the same "
+            f"command — {exc.message}"
+        ) from exc
+
+
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
     """Return True if Claude Code has *name* registered as an MCP server.
 
@@ -1379,12 +1414,121 @@ def _echo_kept_registration(mcp_path: Path) -> None:
         click.echo(f"    {_disp(refresh)}")
 
 
+def _stat_unless_absent(path: Path) -> os.stat_result | None:
+    """``os.stat`` of ``path``; ``None`` only when the path does not exist.
+
+    Unlike ``Path.exists`` (which answers ``False`` for every ``OSError``),
+    a permission error or a symlink loop propagates, so the caller can tell
+    "absent" from "could not look".
+    """
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _proxy_config_alias(dest: Path, proxy_config: Path) -> tuple[str, str | None]:
+    """Whether a host-config destination is the proxy config (#1636).
+
+    Returns ``("yes", None)``, ``("no", None)`` or ``("unknown", <exception
+    type name>)``. Both paths are resolved as :func:`atomic_write_text`
+    resolves its target (``expanduser().resolve()``), so a symlink, a
+    symlinked parent, a dangling symlink or a ``~`` reaches the same file
+    here as in the writer. Then, with every probe classified as present,
+    absent or failed:
+
+    * resolved paths equal as strings → yes (``Path`` equality is
+      case-insensitive on Windows and would equate distinct files);
+    * both files present → yes exactly when they are the same file
+      (``samestat``; a hard link counts, conservatively);
+    * exactly one present → no: a case variant of an existing file would
+      have stat-ed as that file on a case-insensitive filesystem;
+    * both absent → they can only become one entry under names equal up to
+      case in the same directory; names that differ → no, else compare the
+      parent directories: both present → ``samestat``, exactly one present
+      → no, neither present → unknown;
+    * any probe that fails for a reason other than absence (a permission
+      error, a symlink loop, an unexpandable ``~user``, a NUL byte) → unknown.
+    """
+    try:
+        target = dest.expanduser().resolve()
+        config = proxy_config.expanduser().resolve()
+        if str(target) == str(config):
+            return ("yes", None)
+        target_st = _stat_unless_absent(target)
+        config_st = _stat_unless_absent(config)
+        if target_st is not None and config_st is not None:
+            return ("yes" if os.path.samestat(target_st, config_st) else "no", None)
+        if target_st is not None or config_st is not None:
+            # One name resolves to a file and the other to nothing, so they
+            # are different entries: on a case-insensitive filesystem a case
+            # variant of an existing file would have stat-ed as that file.
+            return ("no", None)
+        # Neither exists yet: only names equal up to case in one directory
+        # can become one entry.
+        if target.name.casefold() != config.name.casefold():
+            return ("no", None)
+        target_parent = _stat_unless_absent(target.parent)
+        config_parent = _stat_unless_absent(config.parent)
+        if target_parent is not None and config_parent is not None:
+            return ("yes" if os.path.samestat(target_parent, config_parent) else "no", None)
+        if target_parent is not None or config_parent is not None:
+            # An existing directory and an absent one are not one directory.
+            return ("no", None)
+        return ("unknown", "both parent directories are absent")
+    except (OSError, RuntimeError, ValueError) as exc:
+        # RuntimeError: a symlink loop before Python 3.13.
+        return ("unknown", type(exc).__name__)
+
+
+def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
+    """The refusal for a host-config write into the proxy config, or ``None``.
+
+    Fails closed: an ``unknown`` answer from :func:`_proxy_config_alias` is a
+    refusal too. The text is raw (it also lands in ``--json`` output);
+    terminal callers apply ``_disp``.
+    """
+    verdict, reason = _proxy_config_alias(dest, proxy_config)
+    if verdict == "no":
+        return None
+    if verdict == "unknown":
+        return (
+            f"cannot tell whether the host config {dest} is the proxy config "
+            f"{proxy_config} ({reason}); refusing to modify it, nothing was written"
+        )
+    return (
+        f"the host config {dest} is the proxy config {proxy_config}; "
+        "refusing to modify it, nothing was written"
+    )
+
+
+def _proxy_config_alias_hint(host_config: Path, proxy_config: Path, retry: str) -> str | None:
+    """Manual step for a row refused by :func:`_proxy_config_alias_error`.
+
+    ``None`` when the row was not refused for that reason, so the caller
+    prints its usual hint. A confirmed alias and an undecidable one are
+    worded apart: only the first is stated as fact.
+    """
+    verdict, _ = _proxy_config_alias(host_config, proxy_config)
+    if verdict == "no":
+        return None
+    if verdict == "yes":
+        head = f"# {_disp(str(host_config))} is the proxy config {_disp(str(proxy_config))}"
+    else:
+        head = (
+            f"# STM cannot tell whether {_disp(str(host_config))} is the proxy config "
+            f"{_disp(str(proxy_config))}; check that the path can be read"
+        )
+    return f"{head}: {retry}"
+
+
 def _write_mcp_json_for_stm(
     target_dir: Path,
     server_cmd: str,
     server_args: list[str],
     env: dict[str, str] | None = None,
     *,
+    proxy_config: Path,
     replace_existing: bool = False,
 ) -> tuple[Path, bool]:
     """Write or merge ``<target_dir>/.mcp.json`` with the memtomem-stm entry.
@@ -1395,6 +1539,12 @@ def _write_mcp_json_for_stm(
     registration already in the file. On abort the file is left untouched.
     """
     mcp_path = target_dir / ".mcp.json"
+    alias = _proxy_config_alias_error(mcp_path, proxy_config)
+    if alias is not None:
+        # One line, and the last on stderr: the ``--json`` setup wrapper
+        # reports the last stderr line as its ``message``.
+        click.echo(f"{_err('Error:')} {_disp(alias)}.", err=True)
+        raise SystemExit(1)
     existing: dict[str, Any]
     if mcp_path.exists():
         try:
@@ -1696,6 +1846,7 @@ def _run_mcp_integration(
             server_cmd,
             server_args,
             server_env,
+            proxy_config=config_path,
             replace_existing=replace_registration,
         )
         if written:
@@ -1756,6 +1907,7 @@ def _run_mcp_integration(
         server_cmd,
         server_args,
         server_env,
+        proxy_config=config_path,
         replace_existing=replace_registration,
     )
     if written:
@@ -1788,6 +1940,7 @@ def _stdin_is_tty() -> bool:
 # ``selection_cmd``, whose ``proxy.manager`` dependency pulls in the whole MCP
 # SDK (~230 ms of the ~340 ms total). Value = ``(module, attribute)``.
 _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
+    "try": ("memtomem_stm.cli.try_cmd", "try_command"),
     # `mms project ...` — RFC §7.1, kept out of this file for the W1 surface.
     "project": ("memtomem_stm.cli.mms_project", "project_group"),
     # `mms import ...` — RFC §7.2.
@@ -1985,10 +2138,8 @@ def _gateway_runtime_config(
         )
     except RecursionError as exc:
         # A value too deep to accept is a SettingsError by now (#1590). This
-        # catches any other recursion in the runtime read: settings' merge of
-        # values that each pass is still unguarded (#1595), and the server's
-        # own ``STMConfig()`` raises there too. An explicit --config must not
-        # turn it into an empty --json stdout.
+        # catches any other recursion in the runtime read: an explicit
+        # --config must not turn it into an empty --json stdout.
         _gateway_fail(
             action,
             "config_invalid",
@@ -2032,9 +2183,30 @@ class _GatewayBundlePath(NamedTuple):
     path: Path | None
     """The expanded path to load, or ``None`` when ``error`` says why not."""
     error: str | None
+    st: os.stat_result | None = None
+    """What ``stat()`` returned, when it ran and succeeded."""
 
 
-def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
+def _gateway_expand_bundle_path(raw: Path) -> _GatewayBundlePath:
+    """Expand the bundle path for display, without a ``stat()`` of it.
+
+    The ``expanduser()`` half of ``_gateway_bundle_path``'s barrier: an unknown
+    ``~user`` raises ``RuntimeError``, which is named by type only. Expansion
+    may consult the account database, but never the bundle path itself, so a
+    display-only caller holding the config write lock does not wait on an
+    unresponsive mount there (#1607).
+    """
+    try:
+        expanded = raw.expanduser()
+    except Exception as exc:
+        error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
+        return _GatewayBundlePath(str(raw), None, error)
+    return _GatewayBundlePath(str(expanded), expanded, None)
+
+
+def _gateway_bundle_path(
+    raw: Path, expanded: _GatewayBundlePath | None = None
+) -> _GatewayBundlePath:
     """Resolve the bundle path inside the runtime's own reject barrier.
 
     ``ProxyManager._refresh_toolgraph_bundle`` runs ``expanduser()`` and
@@ -2043,26 +2215,33 @@ def _gateway_bundle_path(raw: Path) -> _GatewayBundlePath:
     ``~user`` raises ``RuntimeError``, a NUL ``ValueError``). The same barrier
     here, so these commands reject what startup rejects. A ``stat()``
     ``OSError`` keeps the bundle loader's wording, so a missing bundle reads
-    as it always has; anything else is named by type only.
+    as it always has; anything else is named by type only. *expanded* is a
+    ``_gateway_expand_bundle_path(raw)`` result the caller also displays, so
+    the path probed and the path shown come from one ``~user`` lookup.
     """
-    expanded: Path | None = None
+    if expanded is None:
+        expanded = _gateway_expand_bundle_path(raw)
+    if expanded.path is None:
+        return expanded
     try:
-        expanded = raw.expanduser()
-        expanded.stat()
+        result = expanded.path.stat()
     except Exception as exc:
-        if isinstance(exc, OSError) and expanded is not None:
-            error = f"cannot read policy bundle {expanded}: {exc}"
+        if isinstance(exc, OSError):
+            error = f"cannot read policy bundle {expanded.path}: {exc}"
         else:
             error = f"cannot resolve policy bundle path {raw}: {type(exc).__name__}"
-        return _GatewayBundlePath(str(expanded if expanded is not None else raw), None, error)
-    return _GatewayBundlePath(str(expanded), expanded, None)
+        return _GatewayBundlePath(expanded.shown, None, error)
+    return _GatewayBundlePath(expanded.shown, expanded.path, None, result)
 
 
 @gateway_group.command(name="status")
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
-    """Show the policy source the server would start with and validate its bundle.
+    """Show the server's policy source; check the bundle when Toolgraph uses one.
+
+    The bundle is checked only when ``toolgraph.enabled`` is true and
+    ``toolgraph.source`` is ``bundle``.
 
     The config is read the way the server starts: ``MEMTOMEM_STM_*`` values in
     this command's environment apply over the file, and the output names the
@@ -2259,6 +2438,13 @@ _GATEWAY_MODE_FIELDS = frozenset(
 )
 """The fields ``gateway mode --apply`` writes, as ``_gateway_env_fields`` names them."""
 
+_GATEWAY_PREVIEW_FIELDS = _GATEWAY_MODE_FIELDS | {"toolgraph.agent_id"}
+"""The fields the ``gateway mode`` preview shows or ``--apply`` writes.
+
+The preview prints ``agent`` from the file, which ``--apply`` leaves alone, and
+omits ``toolgraph.query_profile``, which ``--apply`` writes.
+"""
+
 
 def _gateway_written_config(
     path: Path, config_path: str
@@ -2288,28 +2474,73 @@ def _gateway_written_config(
     return runtime.config, [name for name in fields if name in _GATEWAY_MODE_FIELDS], None
 
 
-def _gateway_strict_refusals(config: ProxyConfig) -> list[str]:
-    """Why a server on *config* would refuse to start in strict bundle mode.
+class _GatewayModeCheck(NamedTuple):
+    warnings: list[str]
+    """What a server on the config would do with the bundle, one sentence each."""
+    directory: bool
+    """The strict check found a directory at the bundle path."""
+    expanded: _GatewayBundlePath | None = None
+    """The expansion the strict check probed, for display; ``None`` otherwise."""
 
-    The bundle check is for a file at the path, not for a valid bundle;
-    ``gateway status`` validates it.
+
+_GATEWAY_DISABLED = " (once the proxy is enabled; `enabled` is false now)"
+
+
+def _gateway_mode_check(config: ProxyConfig) -> _GatewayModeCheck:
+    """What a server on *config* would do with its policy bundle.
+
+    Under ``strict`` it refuses to start without a file at the bundle path or
+    with mismatched profiles. Under ``review`` / ``explore`` a profile mismatch
+    makes the runtime reject the bundle (#1613); that case needs no ``stat()``,
+    since the file cannot change the outcome. The bundle check is for a file
+    at the path, not for a valid bundle; ``gateway status`` validates it.
     """
     from memtomem_stm.proxy.config import ExposureProfile
 
     toolgraph = config.toolgraph
     if not toolgraph.enabled or toolgraph.source != "bundle":
-        return []
+        return _GatewayModeCheck([], False)
+    # Startup alone reads the top-level switch (``server.py``); a running
+    # proxy's live reload does not, so the qualifier belongs to startup only.
+    disabled = "" if config.enabled else _GATEWAY_DISABLED
+    mismatch = toolgraph.query_profile != config.exposure.profile.value
     if config.exposure.profile is not ExposureProfile.STRICT:
-        return []
+        if not mismatch:
+            return _GatewayModeCheck([], False)
+        return _GatewayModeCheck(
+            [
+                "toolgraph.query_profile does not match exposure.profile, so the policy "
+                "bundle is not adopted: a server starting with this config and "
+                f"environment{disabled} runs without a Toolgraph bundle policy, and a "
+                "running one that reloads into the same mismatch keeps its previous "
+                "bundle snapshot only if it has one."
+            ],
+            False,
+        )
     reasons = []
-    bundle = _gateway_bundle_path(toolgraph.bundle_path)
-    # ``os.path.isfile`` answers False rather than raising. "usable", not
-    # "no file": the path may name a file this process cannot reach.
-    if bundle.path is None or not os.path.isfile(bundle.path):
+    expanded = _gateway_expand_bundle_path(toolgraph.bundle_path)
+    bundle = _gateway_bundle_path(toolgraph.bundle_path, expanded)
+    # Classified from the one guarded ``stat()``. "usable", not "no file": the
+    # path may name a file this process cannot reach.
+    directory = bundle.st is not None and stat.S_ISDIR(bundle.st.st_mode)
+    if directory:
+        reasons.append(
+            f"{_disp(bundle.shown)} is a directory; toolgraph.bundle_path must name a "
+            "policy bundle file"
+        )
+    elif bundle.st is None or not stat.S_ISREG(bundle.st.st_mode):
         reasons.append(f"no usable policy bundle file at {_disp(bundle.shown)}")
-    if toolgraph.query_profile != config.exposure.profile.value:
+    if mismatch:
         reasons.append("toolgraph.query_profile does not match exposure.profile")
-    return reasons
+    return _GatewayModeCheck(
+        [
+            f"{reason}; strict mode will refuse to start with this config and "
+            f"environment{disabled}."
+            for reason in reasons
+        ],
+        directory,
+        expanded,
+    )
 
 
 @gateway_group.command(name="mode")
@@ -2332,9 +2563,19 @@ def gateway_mode(
     and atomically align both Toolgraph query and STM exposure profiles. After
     the write, the config is read the way the server starts, with this
     command's ``MEMTOMEM_STM_*`` values, and the output says when they override
-    what was written.
+    what was written. The preview names the fields it shows or ``--apply``
+    would write that those values set.
     """
-    config_path = resolve_cli_config_path(config_path).path
+    overlay = None
+    if not do_apply:
+        from memtomem_stm.proxy.config import collect_proxy_env_overrides
+
+        # The preview names overridden fields from the environment alone, so
+        # it never reads the config back: it holds no write lock, and the file
+        # may change or not exist yet. One collection serves the path too, so a
+        # rejected payload is warned about once.
+        overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     if do_apply and dry_run:
         raise click.UsageError("--apply and --dry-run are mutually exclusive")
     path = Path(config_path)
@@ -2350,9 +2591,23 @@ def gateway_mode(
         "agent": toolgraph.get("agent_id", "stm-proxy"),
         "bundle_path": str(target_bundle),
     }
-    if not do_apply:
+    if overlay is not None:
         click.echo(_json_dumps(preview, indent=2, ensure_ascii=False))
         click.echo("Preview only. Re-run with --apply to write the config.")
+        overridden = [
+            name
+            for name in _gateway_env_fields(overlay.fragment)
+            if name in _GATEWAY_PREVIEW_FIELDS
+        ]
+        if overridden:
+            click.echo(
+                f"{_warn('Warning:')} the environment sets {', '.join(overridden)}, which "
+                "this command shows or writes; the environment takes precedence over the "
+                "config file for them, and this preview does not validate the result. Run "
+                "`mms gateway status` with the same --config to inspect the current "
+                "configuration.",
+                err=True,
+            )
         return
     exposure = data.setdefault("exposure", {})
     writable_toolgraph = data.setdefault("toolgraph", {})
@@ -2370,11 +2625,24 @@ def gateway_mode(
     # Post-write prose again: ``--bundle`` is argv, so on POSIX it can carry a
     # surrogateescaped byte, and the config write above has already landed.
     # The written path is named as the publish target only when the server is
-    # known to take every written field from the file.
+    # known to take every written field from the file, so the strict check
+    # looks at this same path. Display adds no ``stat()`` (#1607); the strict
+    # check's own probe runs before ``Applied`` only when its result decides
+    # the publish target, so an override still prints first.
+    check: _GatewayModeCheck | None = None
     publish = ""
-    if unchecked is None and not overridden:
-        shown = _gateway_bundle_path(target_bundle).shown
-        publish = f"; publish a matching bundle to {_disp(shown)}"
+    unexpandable = None
+    if config is not None and unchecked is None and not overridden:
+        check = _gateway_mode_check(config)
+        # No override, so a strict check probed this same written path: show
+        # its expansion rather than looking ``~user`` up a second time.
+        target = check.expanded or _gateway_expand_bundle_path(target_bundle)
+        if target.path is None:
+            # Under strict the refusal already names the path.
+            if check.expanded is None:
+                unexpandable = target.error
+        elif not check.directory:
+            publish = f"; publish a matching bundle to {_disp(target.shown)}"
     click.echo(f"{_ok('Applied')} gateway mode {profile!r}{publish}.")
     if config is None:
         click.echo(
@@ -2391,13 +2659,15 @@ def gateway_mode(
             "file's. Run `mms gateway status` with the same --config to see the result.",
             err=True,
         )
-    disabled = "" if config.enabled else " (once the proxy is enabled; `enabled` is false now)"
-    for reason in _gateway_strict_refusals(config):
+    if unexpandable is not None:
         click.echo(
-            f"{_warn('Warning:')} {reason}; strict mode will refuse to start with this "
-            f"config and environment{disabled}.",
+            f"{_warn('Warning:')} {_disp(unexpandable)}; no publish target is named.",
             err=True,
         )
+    if check is None:
+        check = _gateway_mode_check(config)
+    for warning in check.warnings:
+        click.echo(f"{_warn('Warning:')} {warning}", err=True)
 
 
 cli.add_command(gateway_group)
@@ -3191,10 +3461,11 @@ def _render_compression_block(
             click.echo(line)
     elif max_history is not None:
         click.echo(
-            f"  Window: retained rows only; this config caps each source at {max_history:,} rows\n"
-            "    (proxy.metrics.max_history). The oldest are trimmed in batches, so a source\n"
-            "    can briefly exceed it; `mms hook` takes its cap only from\n"
-            "    MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY."
+            "  Window: retained rows only. This config resolves proxy.metrics.max_history to\n"
+            f"    {max_history:,}; rows are trimmed at the cap of the process doing the trimming,"
+            " which\n"
+            "    can differ from it. `mms hook` uses the value from its environment (default\n"
+            "    10,000), not the proxy JSON's."
         )
     unknown = summary.get("unclassified_mcp_calls", 0)
     if unknown:
@@ -3372,24 +3643,64 @@ def _opportunity_lines(summary: dict[str, Any]) -> list[str]:
     ]
 
 
+def _surfacing_coverage_lines(rollup: dict[str, Any]) -> list[str]:
+    """Coverage lines for the ``rollup`` of an all-time surfacing summary (#1650).
+
+    The loss is never a count here: surfacing ids are not AUTOINCREMENT, so it
+    is either known to be zero or unknown. The boundary is when the history
+    became complete — the installation, or a later repair of a damaged rollup.
+    """
+    earliest = rollup.get("earliest_created_at")
+    if earliest is not None:
+        since = _utc_text(float(earliest), "%Y-%m-%d")
+        lines = [
+            "  Window: all time — retained rows plus the rollup; "
+            f"earliest surfaced event {since} UTC."
+        ]
+    else:
+        lines = ["  Window: all time — retained rows plus the rollup."]
+    incomplete = rollup.get("incomplete_before")
+    if incomplete is not None:
+        when = _utc_text(float(incomplete), "%Y-%m-%d %H:%M")
+        lines.append(
+            f"  Possibly incomplete before {when} UTC: an unknown number of surfacing\n"
+            "    rows recorded before then may be missing."
+        )
+    return lines
+
+
 def _render_surfacing_block(summary: dict[str, Any]) -> None:
-    click.echo(_hdr("Surfacing"))
+    raw_rollup = summary.get("rollup")
+    rollup: dict[str, Any] | None = raw_rollup if isinstance(raw_rollup, dict) else None
+    click.echo(_hdr("Surfacing" if rollup is None else "Surfacing (all time)"))
     click.echo("=" * 30)
     if not summary.get("available"):
         click.echo("  No surfacing events recorded yet.")
         return
-    click.echo(
-        f"  surfaced events: {summary['events_total']}  "
-        f"(distinct tools: {summary['distinct_tools']})"
-    )
-    withheld = summary.get("withheld_total") or 0
-    if withheld:
-        click.echo(f"  withheld (holdout): {withheld}  (not counted as surfaced)")
-    for line in _opportunity_lines(summary):
-        click.echo(line)
-    click.echo(f"  feedback ratings: {summary['total_feedback']}")
-    for rating, count in sorted((summary.get("rating_distribution") or {}).items()):
-        click.echo(f"    {rating:<20} {count}")
+    if rollup is not None and not rollup.get("installed"):
+        click.echo(
+            "  All-time totals unavailable: this feedback DB has no usable surfacing rollup\n"
+            "    (none yet, or part of it is missing or damaged). It is installed or repaired\n"
+            "    the next time the MCP server or daemon of this STM version opens it to persist\n"
+            "    surfacing data; rows purged without a working rollup are not recoverable.\n"
+            "    Without --all-time this command reports the retained rows."
+        )
+    else:
+        click.echo(
+            f"  surfaced events: {summary['events_total']}  "
+            f"(distinct tools: {summary['distinct_tools']})"
+        )
+        withheld = summary.get("withheld_total") or 0
+        if withheld:
+            click.echo(f"  withheld (holdout): {withheld}  (not counted as surfaced)")
+        for line in _opportunity_lines(summary):
+            click.echo(line)
+        click.echo(f"  feedback ratings: {summary['total_feedback']}")
+        for rating, count in sorted((summary.get("rating_distribution") or {}).items()):
+            click.echo(f"    {rating:<20} {count}")
+        if rollup is not None:
+            for line in _surfacing_coverage_lines(rollup):
+                click.echo(line)
     faults = summary.get("faults") or {}
     if faults:
         window_days = summary.get("faults_window_days")
@@ -3463,8 +3774,11 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "The hook status counts include trimmed rows only while the status rollup's triggers "
     "are this version's, its table has the columns the read uses, and its counts match the "
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
-    "Progressive delivery likewise counts "
-    "purged reads since its rollup was installed; surfacing stays retained.",
+    "Progressive delivery and surfacing likewise count "
+    "purged rows since their rollups were installed; surfacing faults keep their 7-day window.",
+)
+@click.option(
+    "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
 def stats(
@@ -3473,26 +3787,31 @@ def stats(
     tool_filter: str | None = None,
     source_filter: str | None = None,
     all_time: bool = False,
+    week: bool = False,
     as_json: bool = False,
 ) -> None:
     """Show proxy compression and surfacing stats from the persistent stores.
 
     Reads ``proxy_metrics.db`` and ``stm_feedback.db`` read-only (it never
     creates or migrates them) and reports totals over the rows still retained
-    (``proxy.metrics.max_history`` per source, ``retention_days`` for
-    progressive reads and surfacing), not all-time totals. ``--all-time`` switches
+    (trimmed per source at the ``proxy.metrics.max_history`` of the process that
+    trims, ``retention_days`` for progressive reads and surfacing), not all-time
+    totals. ``--all-time`` switches
     the compression section to the never-pruned daily rollup plus retained rows
     (#1316), and the progressive section to its per-response rollup plus retained
-    rows (#1328); surfacing stays retained-window. The cache block
+    rows (#1328), and the surfacing counts to theirs (#1650). The cache block
     reads ``proxy_cache_daily``, which is never pruned and covers everything
     written since it was created (#1329). The live MCP server keeps additional
     in-memory counters that a separate CLI process cannot see, so the numbers
     here reflect only what has been written to disk. An explicit
     ``--config`` also steers the STMConfig-backed feedback-DB location (#839).
     """
-    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.config import STMConfig, stm_config_for_cli
-    from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
+    from memtomem_stm.proxy.config import (
+        ProxyConfig,
+        _rejected_env_error,
+        collect_proxy_env_overrides,
+    )
     from memtomem_stm.proxy.metrics_store import (
         read_cache_summary,
         read_compression_all_time,
@@ -3513,6 +3832,13 @@ def stats(
     if tool_filter is not None and has_lone_surrogate(tool_filter):
         raise click.UsageError(f"--tool {tool_filter!r} is not valid UTF-8.")
 
+    if week and all_time:
+        raise click.UsageError("Choose either --week or --all-time.")
+
+    # One collection for the path and the load: each one logs its own warning
+    # for a rejected bare block, which is this command's diagnostic for it.
+    overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     path = Path(config_path)
     resolved = path.expanduser().resolve()
 
@@ -3535,10 +3861,17 @@ def stats(
         else Path("~/.memtomem/stm_feedback.db")
     )
 
-    loaded = ProxyConfig.load_from_file(
-        path, env_overrides=collect_proxy_env_overrides(), missing_ok=False
-    )
-    if loaded is not None:
+    loaded = ProxyConfig.load_from_file(path, env_overrides=overlay, missing_ok=False)
+    if _rejected_env_error(overlay) is not None:
+        # The server refuses to start under this environment, whatever the
+        # file holds, so no file state describes it (#1596). The numbers below
+        # still come from the stores the branches below would pick.
+        config_status = "env_rejected"
+        if loaded is not None:
+            proxy_cfg = loaded
+        else:
+            proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
+    elif loaded is not None:
         config_status = "ok"
         proxy_cfg = loaded
     elif not resolved.exists():
@@ -3556,6 +3889,12 @@ def stats(
         # fallback would read a different DB whenever an env var moves one.
         config_status = "invalid"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
+
+    if week:
+        from memtomem_stm.cli.weekly_stats import show_week
+
+        show_week(proxy_cfg, tool_filter, source_filter, config_status, as_json)
+        return
 
     read_compression = read_compression_all_time if all_time else read_compression_summary
     compression = read_compression(
@@ -3606,7 +3945,7 @@ def stats(
     progressive = read_progressive_summary(
         proxy_cfg.progressive_reads.db_path, tool=tool_filter, all_time=all_time
     )
-    surfacing = read_surfacing_summary(feedback_path, tool=tool_filter)
+    surfacing = read_surfacing_summary(feedback_path, tool=tool_filter, all_time=all_time)
 
     # These numbers come only from the on-disk stores; the live MCP server
     # keeps additional in-memory-only counters (latency, reconnects, cache counts
@@ -3641,6 +3980,7 @@ def stats(
                     "cache": cache,
                     "progressive_scope": progressive["scope"],
                     "progressive": progressive,
+                    "surfacing_scope": surfacing["scope"],
                     "surfacing": surfacing,
                 },
                 indent=2,
@@ -5527,6 +5867,25 @@ def _overlap_hint(cand: _DiscoveredCandidate) -> str:
     return f"  ({'; '.join(parts)})"
 
 
+def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
+    """:func:`_source_removal_hint`, unless the source file is the proxy config.
+
+    Used wherever a removal hint is printed for a prunable source — a failed
+    prune row, or the import-only "still registered" note. When the Claude
+    Desktop config is the proxy config (#1636), "edit that file by hand" is
+    the write the prune refusal exists to prevent. The alias is asked from
+    the same inputs as the refusal, never read back out of an error text.
+    """
+    spec = _SOURCE_BY_LABEL.get(source)
+    if spec is not None and spec.managed and spec.claude_scope is None:
+        hint = _proxy_config_alias_hint(
+            _desktop_config_path(), proxy_config, "give the two separate files, then prune."
+        )
+        if hint is not None:
+            return hint
+    return _source_removal_hint(name, source)
+
+
 def _source_removal_hint(name: str, source: str) -> str:
     """One informational shell-line telling the user how to remove a server
     from the client that originated it.
@@ -5616,7 +5975,9 @@ def _print_conflict_rows(candidates: list[_DiscoveredCandidate]) -> None:
         click.echo(f"{_warn('Note:')} {row}")
 
 
-def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate]) -> None:
+def _print_source_removal_hints(
+    imported_candidates: list[_DiscoveredCandidate], *, config_path: Path
+) -> None:
     """Print the post-import dual-registration warning, deduped across sources.
 
     A single server can be discovered in more than one client (e.g. Claude
@@ -5629,7 +5990,7 @@ def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate])
     seen: set[str] = set()
     for cand in imported_candidates:
         for registration in cand.registrations:
-            line = _source_removal_hint(cand.name, registration.source)
+            line = _source_removal_hint_for(cand.name, registration.source, config_path)
             if line in seen:
                 continue
             seen.add(line)
@@ -5883,6 +6244,7 @@ def _prune_imported_candidates(
     imported_candidates: list[_DiscoveredCandidate],
     *,
     pruned_at: str,
+    proxy_config: Path,
     allowed_sources: set[tuple[str, str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
     """Prune each imported candidate from every source that registered it.
@@ -5929,6 +6291,14 @@ def _prune_imported_candidates(
                 # copies of the rule drift apart.
                 failed.append((cand.name, src, refusal))
                 continue
+            if registration.spec.claude_scope is None:
+                # The direct-edit writer (`_desktop_json_remove_entry`) is the
+                # only one here that opens a file STM picks; refused before
+                # the backup append for the same reason as above (#1636).
+                alias = _proxy_config_alias_error(_desktop_config_path(), proxy_config)
+                if alias is not None:
+                    failed.append((cand.name, src, alias))
+                    continue
             ok, err = _append_pruned_backup(
                 cand.name, registration.source_ref, registration.raw, pruned_at
             )
@@ -6097,7 +6467,7 @@ def _handle_source_prune(
 
     if not should_prune:
         if not quiet:
-            _print_source_removal_hints(imported_candidates)
+            _print_source_removal_hints(imported_candidates, config_path=config_path)
             _print_conflict_rows(imported_candidates)
         return [], [], manual
 
@@ -6105,6 +6475,7 @@ def _handle_source_prune(
     pruned, failed = _prune_imported_candidates(
         imported_candidates,
         pruned_at=pruned_at,
+        proxy_config=config_path,
         allowed_sources={(row["name"], row["source"]) for row in writable},
     )
     servers = data.get("upstream_servers")
@@ -6112,7 +6483,7 @@ def _handle_source_prune(
         servers, imported_candidates, pruned, pruned_at
     ):
         _save(config_path, data)
-    _report_prune_results(pruned, failed, quiet_success=quiet)
+    _report_prune_results(pruned, failed, config_path=config_path, quiet_success=quiet)
     if not quiet:
         _print_manual_prune_rows(manual)
         _print_conflict_rows(imported_candidates)
@@ -6123,6 +6494,7 @@ def _report_prune_results(
     pruned: list[tuple[str, str]],
     failed: list[tuple[str, str, str]],
     *,
+    config_path: Path,
     quiet_success: bool = False,
 ) -> bool:
     """Print the prune outcome — shared by ``_handle_source_prune`` and the
@@ -6154,7 +6526,7 @@ def _report_prune_results(
         click.echo("", err=True)
         click.echo("To remove them manually:", err=True)
         for name, src, _ in failed:
-            click.echo(f"  {_source_removal_hint(name, src)}", err=True)
+            click.echo(f"  {_source_removal_hint_for(name, src, config_path)}", err=True)
     return bool(failed)
 
 
@@ -6713,6 +7085,10 @@ def _add_from_clients(
         # contradict that note, so name what was searched as importable.
         found = "No importable MCP servers" if plugin_bypass or codex_extras else "No MCP servers"
         info(f"{found} found in Claude Desktop / Code / Cursor / .mcp.json.")
+        info(
+            "For a Codex-only stdio definition, preview it with `mms import --from codex`, "
+            "then select it with `mms project enable` and preview `mms project route`."
+        )
         info("Use `mms add <NAME> --prefix ... --command ...` to register one manually.")
         emit([], skipped, warnings_json)
         return
@@ -6891,6 +7267,15 @@ def _add_from_clients(
             {"name": cand.name, "prefix": prefix, "source": cand.source, "server": None}
         )
 
+    if len(imported) == 1 and not noninteractive:
+        name, entry = next(iter(imported.items()))
+        info(
+            f"Preview: add {_disp(name)} as {_disp(entry['prefix'])}__… in {_disp(str(resolved))}."
+        )
+        if _stdin_is_tty() and not click.confirm("Save this upstream to STM?", default=True):
+            info("Import cancelled.")
+            return
+
     if validate:
         info("")
         info(f"Validating {len(imported)} server(s) (timeout={validate_timeout}s)...")
@@ -6972,6 +7357,29 @@ def _add_from_clients(
         interactive=not noninteractive,
         quiet=as_json,
     )
+    if len(imported) == 1 and not as_json:
+        name, entry = next(iter(imported.items()))
+        config_args = ["--config", str(resolved)]
+        info("Register with the client you use, then restart that client:")
+        for client in ("claude", "codex"):
+            info("  " + _shell_join(["mms", "register", "--client", client, *config_args]))
+        info(
+            f"Ask the client: Use a read-only {_disp(entry['prefix'])}__ tool through STM "
+            "for one lookup. Ask me for any required input, then report the tool name and one fact."
+        )
+        info("Verify that the MCP call count for " + _disp(name) + " increases:")
+        info("  " + _shell_join(["mms", "stats", "--week", "--source", "mcp", *config_args]))
+        if pruned:
+            info(
+                "Preview restoring the pruned registration: "
+                + _shell_join(["mms", "eject", "--dry-run", *config_args, "--", name])
+            )
+            info(
+                "Undo after checking the preview: "
+                + _shell_join(["mms", "eject", *config_args, "--", name])
+            )
+        else:
+            info("Undo this import: " + _shell_join(["mms", "remove", *config_args, "--", name]))
     emit(
         imported_rows,
         skipped,
@@ -7085,6 +7493,26 @@ def _confirm_validation() -> bool:
         click.echo("Error: invalid input")
 
 
+def _init_resumes_named_config(kwargs: dict[str, Any]) -> bool:
+    """``init --resume`` on an existing ``--config`` file only registers clients.
+
+    It never writes ``stm_proxy.json``, and its file is the one the operator
+    typed, so the write guard for a rejected ``MEMTOMEM_STM_PROXY`` block does
+    not stop it (#1596); registration runs its own environment checks. Without
+    ``--config``, or with a file still to be created, init is refused.
+    """
+    config_path = kwargs.get("config_path")
+    if not kwargs.get("resume") or config_path is None:
+        return False
+    try:
+        # The same normalization init applies before its own exists() check.
+        return Path(config_path).expanduser().resolve().exists()
+    except (OSError, RuntimeError, ValueError):
+        # ``~unknown_user`` raises RuntimeError, an embedded NUL ValueError:
+        # not a file to resume, so the guard decides.
+        return False
+
+
 @cli.command()
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option(
@@ -7099,9 +7527,9 @@ def _confirm_validation() -> bool:
     type=click.Choice(["claude", "json", "skip"]),
     default=None,
     help=(
-        "Pre-answer the MCP-registration prompt for scripted runs: "
+        "Legacy alias for --client, kept for older scripts: "
         "'claude' = `claude mcp add`, 'json' = write .mcp.json, 'skip' = "
-        "no registration. Omit the flag for the interactive prompt."
+        "no registration. Omit both flags for the interactive prompt."
     ),
 )
 @click.option(
@@ -7170,7 +7598,7 @@ def _confirm_validation() -> bool:
         "'en' on non-TTY callers."
     ),
 )
-@with_config_write_lock(json_envelope=True)
+@with_config_write_lock(json_envelope=True, keeps_proxy_config=_init_resumes_named_config)
 @_setup_json_result("init")
 def init(
     config_path: str | None,
@@ -7188,7 +7616,11 @@ def init(
 ) -> None:
     """Guided first-time setup for memtomem-stm.
 
-    Prompts for a single upstream server and writes the config file. Without
+    Looks for servers in existing MCP client configs first and imports the ones
+    you pick, which can be several; project-local entries are offered only with
+    ``--allow-project-configs``. Picking none exits without writing a config. If
+    none are eligible, prompts for one upstream server manually. ``--demo`` skips
+    discovery and configures the bundled read-only demo server. Without
     ``--resume``, aborts when the config already exists; ``--resume`` preserves
     that config and continues client registration. Use ``mms add`` to append
     more servers.
@@ -7417,6 +7849,8 @@ def init(
                 # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
                 entry.setdefault(key, value)
 
+    # Before validation too: its failure lines say the config is being saved.
+    _check_registration_policy_before_write(resolved, imported)
     do_validate = not no_validate and (json_mode or _confirm_validation())
     if do_validate:
         probe_map = {n: e for n, e in imported.items()}
@@ -7506,9 +7940,9 @@ def init(
     type=click.Choice(["claude", "json", "skip"]),
     default=None,
     help=(
-        "Pre-answer the registration prompt for scripted runs: "
+        "Legacy alias for --client, kept for older scripts: "
         "'claude' = `claude mcp add`, 'json' = write .mcp.json, 'skip' = "
-        "print manual hints. Omit for the interactive prompt."
+        "print manual hints. Omit both flags for the interactive prompt."
     ),
 )
 @click.option(
@@ -7543,6 +7977,8 @@ def register(
     Requires that ``mms init`` has been run so ``~/.memtomem/stm_proxy.json``
     (or the ``--config`` path) exists. Safe to re-run; pre-checks existing
     Claude Code registration and defaults to 'keep' when already registered.
+    ``--client`` selects the downstream client; ``--mcp`` is the older flag, kept
+    for older scripts.
     """
     config_path = resolve_cli_config_path(config_path).path
     resolved = Path(config_path).expanduser().resolve()
@@ -8164,14 +8600,27 @@ def tune(
     — but only when the DB files already exist; a preview never creates
     anything.
     """
-    config_path = resolve_cli_config_path(config_path).path
     from memtomem_stm.proxy.compression_feedback_store import CompressionFeedbackStore
     from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
     from memtomem_stm.proxy.metrics_store import MetricsStore
     from memtomem_stm.proxy.tuner import CompressionTuner
 
+    overlay = collect_proxy_env_overrides()
+    config_path = resolve_cli_config_path(config_path, overlay=overlay).path
+
     if as_json and do_apply:
         raise click.UsageError("--json is a preview format; it cannot be combined with --apply.")
+
+    # The preview opens the metrics and feedback stores, and opening one
+    # reconciles its retention. Under a rejected bare block those are stores
+    # the operator did not choose, so the preview is refused too — before the
+    # file checks, like the write guard every `--apply` already passes (#1596).
+    env_rejected = rejected_env_write_error(overlay)
+    if env_rejected is not None:
+        click.echo(f"{_err('Error:')} {_disp(env_rejected)}.", err=True)
+        if as_json:
+            _json_fail("tune", CONFIG_ENV_REJECTED, env_rejected)
+        sys.exit(1)
 
     path = Path(config_path)
     resolved = path.expanduser().resolve()
@@ -8190,9 +8639,7 @@ def tune(
     # a file that vanished since the check above, one that could not be
     # re-read, and one that fails validation each get their own code in
     # ``--json`` mode (#1138).
-    loaded = ProxyConfig.load_from_file_with_status(
-        path, env_overrides=collect_proxy_env_overrides(), missing_ok=False
-    )
+    loaded = ProxyConfig.load_from_file_with_status(path, env_overrides=overlay, missing_ok=False)
     if loaded.config is None:
         if loaded.error is None:
             _tune_config_not_found(resolved, as_json=as_json)
@@ -8492,7 +8939,12 @@ def prune(
             "conflicts": conflicts or [],
             "pruned": [{"name": n, "source": s} for n, s in pruned],
             "failed": [
-                {"name": n, "source": s, "error": e, "hint": _source_removal_hint(n, s)}
+                {
+                    "name": n,
+                    "source": s,
+                    "error": e,
+                    "hint": _source_removal_hint_for(n, s, resolved),
+                }
                 for n, s, e in failed
             ],
             # Plugin servers STM never imported, so prune has nothing to
@@ -8636,6 +9088,7 @@ def prune(
         pruned, failed = _prune_imported_candidates(
             dual,
             pruned_at=pruned_at,
+            proxy_config=resolved,
             allowed_sources=allowed_sources,
         )
     else:
@@ -8648,7 +9101,9 @@ def prune(
         _save(resolved, data)
     # In --json mode the stdout success block is replaced by the payload;
     # the stderr failure diagnostics keep printing (stdout stays pure JSON).
-    had_failures = _report_prune_results(pruned, failed, quiet_success=as_json)
+    had_failures = _report_prune_results(
+        pruned, failed, config_path=resolved, quiet_success=as_json
+    )
     if as_json:
         _echo_json(_prune_json_payload(planned, pruned, failed, manual, _conflict_rows(dual)))
     if had_failures:
@@ -8985,6 +9440,59 @@ def _claude_mcp_add_json(
         msg = (result.stderr or result.stdout or "").strip()
         return (False, msg or f"`claude mcp add-json` exited {result.returncode}")
     return (True, None)
+
+
+def _eject_failure_hint(
+    name: str, kind: str, path: str | None, payload: dict[str, Any], proxy_config: Path
+) -> str:
+    """Manual step for a failed eject row.
+
+    A row refused because its host config is the proxy config (#1636) gets
+    no paste-into-this-file instruction — following it would make the write
+    the refusal prevented. The alias is asked again from the same inputs as
+    the refusal, not read back out of the error text.
+    """
+    for host_config in _eject_alias_paths(kind, path):
+        hint = _proxy_config_alias_hint(
+            host_config,
+            proxy_config,
+            # ``--to`` does not override a usable recorded origin, so it is
+            # offered only for an entry without one.
+            "point the restore at the host's own config — correct the entry's "
+            "recorded origin, or pass --to when it has none — or give the two separate "
+            f"files ('{_disp(name)}' remains in STM).",
+        )
+        if hint is not None:
+            return hint
+    return _eject_manual_hint(name, kind, path, payload)
+
+
+def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
+    """Every spelling of an eject target that must not be the proxy config.
+
+    The writer expands ``~`` (:func:`atomic_write_text`), while the verify
+    opens the recorded path as written, relative to the cwd
+    (:func:`_read_host_servers`). A recorded ``~/x`` is therefore checked both
+    ways: if either reaches the proxy config, the write or the verify would
+    land there.
+    """
+    host_config = _eject_host_config_path(kind, path)
+    if host_config is None:
+        return []
+    paths = [host_config]
+    if not host_config.is_absolute():
+        # ``cwd / "~/x"`` no longer starts with ``~``, so it is not expanded.
+        paths.append(Path.cwd() / host_config)
+    return paths
+
+
+def _eject_alias_error(kind: str, path: str | None, proxy_config: Path) -> str | None:
+    """The alias refusal for an eject target, checking each of its spellings."""
+    for host_config in _eject_alias_paths(kind, path):
+        error = _proxy_config_alias_error(host_config, proxy_config)
+        if error is not None:
+            return error
+    return None
 
 
 def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str, Any]) -> str:
@@ -9486,7 +9994,13 @@ def _eject_verify(plan: _EjectPlan) -> list[str]:
     is_flag=True,
     help="Output as JSON for scripting (requires --yes, or --dry-run).",
 )
-@with_config_write_lock(skip=lambda kwargs: bool(kwargs.get("dry_run")), json_envelope=True)
+@with_config_write_lock(
+    skip=lambda kwargs: bool(kwargs.get("dry_run")),
+    json_envelope=True,
+    keeps_proxy_config=lambda kwargs: (
+        bool(kwargs.get("keep")) and kwargs.get("config_path") is not None
+    ),
+)
 def eject(
     names: tuple[str, ...],
     config_path: str | None,
@@ -9603,7 +10117,7 @@ def eject(
                 {
                     "name": p.name,
                     "error": err,
-                    "hint": _eject_manual_hint(p.name, p.kind, p.path, p.payload)
+                    "hint": _eject_failure_hint(p.name, p.kind, p.path, p.payload, resolved)
                     if p.payload is not None
                     else None,
                 }
@@ -9695,6 +10209,18 @@ def eject(
     for plan in actionable:
         assert plan.payload is not None
         try:
+            # Before the skip-write branch as well as the write (#1636): a
+            # matching entry already in the proxy config would otherwise skip
+            # the write, verify against that same file, and drop the upstream.
+            # The file checked is the one the verify reads, for every kind —
+            # Claude Code's global config included, whose write goes through
+            # `claude mcp add-json`. Also before the secret prompt: a row that
+            # is refused anyway must not ask for argv-exposure consent.
+            alias = _eject_alias_error(plan.kind, plan.path, resolved)
+            if alias is not None:
+                failed.append((plan, alias + " — the STM entry is kept"))
+                continue
+
             if plan.needs_secret_confirm:
                 ok = click.confirm(
                     f"  '{_disp(plan.name)}': pass the secret value(s) above on `claude` argv "
@@ -9802,7 +10328,8 @@ def eject(
         for plan, _err_msg in failed:
             if plan.payload is not None:
                 click.echo(
-                    f"  {_eject_manual_hint(plan.name, plan.kind, plan.path, plan.payload)}",
+                    "  "
+                    + _eject_failure_hint(plan.name, plan.kind, plan.path, plan.payload, resolved),
                     err=True,
                 )
 
@@ -10490,6 +11017,75 @@ def _measure_rerun(config_file: Path) -> str:
         return same_config
     command = _shell_join(["mms", "doctor", "--measure-ltm", "--config", str(config_file)])
     return same_config if command == _HINT_UNRENDERABLE else f"then rerun `{command}`"
+
+
+def _route_choice_tail(config_file: Path | None) -> str:
+    """How advice offering both daemon routes ends (#1504, #1565).
+
+    No single ``mms daemon start`` starts both alternatives' daemons (the
+    hook's carries ``--hook-command claude`` when doctor reads one, #1515), so
+    the advice asks for a rerun, whose rows name the command for the route the
+    operator chose — and anything a removed ``null`` block brought back.
+    """
+    if config_file is None:
+        return "then rerun `mms doctor --measure-ltm`"
+    return _measure_rerun(config_file)
+
+
+def _joined(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _use_daemon_advice(block: str, environ: Mapping[str, str] | None = None) -> str:
+    """Advice naming every variable in doctor's environment that sets
+    ``<block>.use_daemon``, and a ``null`` block that hides them (#1565).
+
+    Which spelling wins depends on environment order and on the payload's
+    shape (a payload naming the key twice outranks a flat variable), so the
+    advice does not pick one: with all of them true and nothing hiding them,
+    the field is true. The block's spellings are read together through the
+    settings source, the way it reads them. Names only, never values or
+    payload keys. A payload is named for its key only when it is the
+    spelling settings keeps; a ``null`` that settings keeps names every
+    spelling for removal, since another would take over.
+    """
+    from pydantic_settings import SettingsError
+
+    from memtomem_stm.proxy.config import env_settings_data
+
+    env = os.environ if environ is None else environ
+    bare = f"memtomem_stm_{block}"
+    flats = [name for name in env if name.lower() == f"{bare}__use_daemon"]
+    bares = [name for name in env if name.lower() == bare]
+    hidden = sets = False
+    if bares:
+        try:
+            data: dict[str, Any] | None = env_settings_data({name: env[name] for name in bares})
+        except (SettingsError, ValueError):
+            # Undecodable: that configuration does not build, so doctor's
+            # route rows report it, not this advice.
+            data = None
+        if data is not None:
+            hidden = block not in data
+            value = data.get(block)
+            sets = isinstance(value, dict) and "use_daemon" in value
+    targets = flats or [f"{bare.upper()}__USE_DAEMON"]
+    if sets:
+        # Settings keeps the last spelling's value, and matches the payload's
+        # keys case-insensitively (a later ``USE_DAEMON`` outranks
+        # ``use_daemon``).
+        targets = [*targets, f"every spelling of the use_daemon key in {bares[-1]}"]
+    advice = f"set {block}.use_daemon to true in {_joined(targets)}"
+    if hidden:
+        # With several spellings only the kept value is known to be null.
+        why = (
+            f"its null hides every {bare.upper()}__* variable; removing it applies them"
+            if len(bares) == 1
+            else f"together they resolve to null, which hides every {bare.upper()}__* "
+            "variable; removing them all applies those variables"
+        )
+        advice = f"remove {_joined(bares)} from the environment ({why}), then {advice}"
+    return advice
 
 
 def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
@@ -13144,13 +13740,34 @@ def doctor(
                     f"command at {hook_advice.location} sets --no-daemon, which decides "
                     "the hook's route, and surfacing.use_daemon is off",
                     "replace --no-daemon with --use-daemon in the STM hook command at "
-                    f"{hook_advice.location} (Claude Code user settings), or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{hook_advice.location} (Claude Code user settings), or "
+                    f"{_use_daemon_advice('surfacing')}; {_route_choice_tail(standalone_config)}",
+                )
+            elif (
+                measure_ltm
+                and isinstance(ltm, dict)
+                and ltm.get("route") != "daemon"
+                and isinstance(hook_advice, _HookAdvice)
+                and not hook_advice.built
+            ):
+                # The hook passes every call through while its build fails, so
+                # no ``hook.use_daemon`` gives it a route (#1565).
+                hook_fix = (
+                    f"fix the STM hook command at {hook_advice.location}, whose configuration "
+                    "does not build (see the env_overrides row)"
+                )
+                if hook_advice.use_daemon is False:
+                    # Fixed, the build would still route on the flag.
+                    hook_fix += ", and replace its --no-daemon with --use-daemon"
+                check(
+                    "ltm_measurement",
+                    "ltm measurement",
+                    "WARN",
+                    "--measure-ltm needs a daemon route and a running daemon: doctor's build of "
+                    f"the STM hook command at {hook_advice.location} fails (see the "
+                    "env_overrides row), and surfacing.use_daemon is off",
+                    f"{hook_fix}, or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif measure_ltm and isinstance(ltm, dict) and ltm.get("route") != "daemon":
                 # The daemon route is the hook's when its ``hook.use_daemon``
@@ -13162,14 +13779,8 @@ def doctor(
                     "WARN",
                     "--measure-ltm needs a daemon route (the hook's, with hook.use_daemon "
                     "true, the default, or surfacing.use_daemon=true) and a running daemon",
-                    "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-                    "use_daemon in MEMTOMEM_STM_HOOK) or export "
-                    "MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
-                    + (
-                        "mms daemon start"
-                        if standalone_config is None
-                        else _measure_rerun(standalone_config)
-                    ),
+                    f"{_use_daemon_advice('hook')} or {_use_daemon_advice('surfacing')}; "
+                    + _route_choice_tail(standalone_config),
                 )
             elif (
                 measure_ltm and isinstance(ltm, dict) and ltm.get("discovery_key_unusable") is True

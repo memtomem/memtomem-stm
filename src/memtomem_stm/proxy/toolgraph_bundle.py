@@ -21,6 +21,7 @@ from typing import Any
 from memtomem_stm.proxy.tool_eligibility import (
     toolgraph_reject_code,
 )
+from memtomem_stm.utils.fileio import read_regular_file
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 
 SCHEMA_VERSION = 1
@@ -478,7 +479,7 @@ def parse_policy_bundle(
 
 def load_policy_bundle(path: Path, *, expected_agent: str, expected_profile: str) -> PolicySnapshot:
     try:
-        payload = path.expanduser().read_bytes()
+        payload = read_regular_file(path.expanduser())
     except OSError as exc:
         raise PolicyBundleError(f"cannot read policy bundle {path.expanduser()}: {exc}") from exc
     return parse_policy_bundle(

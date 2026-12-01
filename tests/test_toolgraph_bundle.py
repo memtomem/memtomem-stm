@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
@@ -1078,6 +1080,178 @@ def test_invalid_startup_fails_strict_but_review_degrades(tmp_path):
     assert status["withholding_all"] is None
 
 
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _bounded(call):
+    """Run *call* in a daemon thread; a call that blocks fails instead of hanging."""
+    outcome: list[BaseException | object] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular bundle path"
+    assert len(outcome) == 1
+    return outcome[0]
+
+
+def _load(path: Path):
+    return toolgraph_bundle_mod.load_policy_bundle(
+        path, expected_agent="stm-proxy", expected_profile="strict"
+    )
+
+
+def _assert_not_a_regular_file(outcome: object, path: Path) -> None:
+    # The refusal is a read failure (an OSError chained under the loader's own
+    # error), not a malformed document: an empty read of a FIFO with no writer
+    # would also fail JSON parsing, so the cause is what tells the two apart.
+    assert isinstance(outcome, PolicyBundleError), outcome
+    assert str(outcome).startswith(f"cannot read policy bundle {path}: ")
+    assert isinstance(outcome.__cause__, OSError)
+    assert outcome.__cause__.errno == errno.EINVAL
+
+
+@_needs_fifo
+def test_a_fifo_at_the_bundle_path_is_refused_instead_of_blocking(tmp_path):
+    # #1622: read_bytes() on a FIFO with no writer blocks in open().
+    path = tmp_path / "policy-bundle.json"
+    os.mkfifo(path)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+
+
+@_needs_fifo
+def test_a_fifo_bundle_fails_strict_startup_and_degrades_review(tmp_path):
+    # What `gateway mode strict` predicts: strict refuses to start.
+    strict, strict_path, _ = _manager(tmp_path / "strict")
+    strict_path.parent.mkdir(parents=True)
+    os.mkfifo(strict_path)
+    outcome = _bounded(lambda: strict._refresh_toolgraph_bundle(force=True, startup=True))
+    assert isinstance(outcome, ToolgraphStartupError), outcome
+    assert "Invalid Toolgraph policy bundle" in str(outcome)
+
+    review, review_path, _ = _manager(tmp_path / "review", profile=ExposureProfile.REVIEW)
+    review_path.parent.mkdir(parents=True)
+    os.mkfifo(review_path)
+    assert _bounded(lambda: review._refresh_toolgraph_bundle(force=True, startup=True)) is None
+    status = review.get_toolgraph_status()
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX character device")
+def test_a_device_at_the_bundle_path_is_refused_without_being_opened(monkeypatch):
+    # The type is checked before the open, so a device already in place is
+    # never opened at all (its open() could block or have side effects).
+    device = Path(os.devnull)
+    real_open = os.open
+    opened: list[str] = []
+
+    def _spy(file, *args, **kwargs):
+        if os.fspath(file) == os.fspath(device):
+            opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy)
+    _assert_not_a_regular_file(_bounded(lambda: _load(device)), device)
+    assert opened == []
+
+
+def _swap_on_open(monkeypatch, path: Path, replace) -> list[int]:
+    """Replace *path* by ``replace(path)`` just before its first ``os.open``.
+
+    Models a swap that lands after the loader's type check and before its open:
+    only the check of the opened descriptor can refuse it. Returns the fds the
+    real ``os.open`` handed out for *path*, so a test can tell the hook ran.
+    """
+    real_open = os.open
+    fds: list[int] = []
+
+    def _hook(file, *args, **kwargs):
+        if os.fspath(file) != os.fspath(path):
+            return real_open(file, *args, **kwargs)
+        if not fds:
+            path.unlink()
+            replace(path)
+        fd = real_open(file, *args, **kwargs)
+        fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", _hook)
+    return fds
+
+
+@_needs_fifo
+def test_a_fifo_swapped_in_after_the_type_check_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    fds = _swap_on_open(monkeypatch, path, os.mkfifo)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+    assert len(fds) == 1, "the swap did not run"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="opening a directory is POSIX-only")
+def test_a_directory_swapped_in_after_the_type_check_closes_its_descriptor(tmp_path, monkeypatch):
+    # The fd check refuses the directory; the refusal must still close the fd
+    # it opened, or every rejected retry leaks one.
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    fds = _swap_on_open(monkeypatch, path, os.mkdir)
+    # Counted at the call rather than probed afterwards with fstat(): once the
+    # fd is closed its number can be reused, and a probe would then see an
+    # open fd that is not the loader's.
+    real_close = os.close
+    closes: list[int] = []
+
+    def _close_spy(fd: int) -> None:
+        if fds and fd == fds[0]:
+            closes.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", _close_spy)
+    _assert_not_a_regular_file(_bounded(lambda: _load(path)), path)
+    assert len(fds) == 1, "the swap did not run"
+    assert closes == fds, "the directory's descriptor was not closed exactly once"
+
+
+def test_a_failing_fdopen_still_closes_the_descriptor(tmp_path, monkeypatch):
+    # os.fdopen() can raise before it owns the fd (measured: IsADirectoryError
+    # on a directory's fd, with the fd left open), so the loader closes the fd
+    # itself rather than leaving that to the file object.
+    path = tmp_path / "policy-bundle.json"
+    _write_bundle(path, _bundle(_tool()))
+    real_open, real_close = os.open, os.close
+    opened: list[int] = []
+    closes: list[int] = []
+
+    def _open_spy(file, *args, **kwargs):
+        fd = real_open(file, *args, **kwargs)
+        if os.fspath(file) == os.fspath(path):
+            opened.append(fd)
+        return fd
+
+    def _close_spy(fd: int) -> None:
+        if fd in opened:
+            closes.append(fd)
+        real_close(fd)
+
+    def _failing_fdopen(*args, **kwargs):
+        raise OSError(errno.EIO, "injected fdopen failure")
+
+    monkeypatch.setattr(os, "open", _open_spy)
+    monkeypatch.setattr(os, "close", _close_spy)
+    monkeypatch.setattr(os, "fdopen", _failing_fdopen)
+    with pytest.raises(PolicyBundleError, match="injected fdopen failure"):
+        _load(path)
+    assert len(opened) == 1
+    assert closes == opened
+
+
 def test_unexpected_refresh_error_fails_strict_but_review_degrades(tmp_path, monkeypatch):
     # #866: only OSError/PolicyBundleError were caught around the bundle
     # reload, so any other exception class escaping it — here an internal
@@ -1684,23 +1858,30 @@ def test_gateway_commands_fail_cleanly_on_a_too_deep_env_value(tmp_path, monkeyp
 def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
     tmp_path, monkeypatch, action, argv
 ):
-    # ``_load`` reads the file first; the startup-shaped read is the second.
+    # ``_load`` reads the file first (``Path.read_text``); the startup-shaped
+    # read is the shared loader's, through ``read_regular_file`` (#1638).
     config, _ = _gateway_file(tmp_path)
     real_read_text = Path.read_text
-    reads = {"count": 0}
+    real_read_regular = proxy_config_mod.read_regular_file
+    reads = {"cli": 0, "loader": 0}
 
     def read_text(self, *args, **kwargs):
         if self == config.resolve():
-            reads["count"] += 1
-            if reads["count"] > 1:
-                raise PermissionError(13, "secret-1583 denied")
+            reads["cli"] += 1
         return real_read_text(self, *args, **kwargs)
 
+    def read_regular(path):
+        if path.resolve() == config.resolve():
+            reads["loader"] += 1
+            raise PermissionError(13, "secret-1583 denied")
+        return real_read_regular(path)
+
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file", read_regular)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert reads["count"] == 2
+    assert reads == {"cli": 1, "loader": 1}
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action
@@ -1716,24 +1897,24 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
 def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
     tmp_path, monkeypatch, action, argv
 ):
-    # The startup-shaped read probes the file with exists() before its own
-    # error handler; a failure there must still yield the one document.
+    # The startup-shaped read examines the path before reading it (#1638); a
+    # path that cannot be examined must still yield the one document.
     config, _ = _gateway_file(tmp_path)
-    real_exists = Path.exists
+    real_examine = proxy_config_mod._examine_config_path
     probes = {"count": 0}
 
-    def exists(self, *args, **kwargs):
-        if self == config.resolve():
+    def examine(expanded):
+        present, error = real_examine(expanded)
+        if present and expanded.resolve() == config.resolve():
             probes["count"] += 1
-            if probes["count"] > 1:
-                raise PermissionError(13, "secret-1583 denied")
-        return real_exists(self, *args, **kwargs)
+            return False, PermissionError(13, "secret-1583 denied")
+        return present, error
 
-    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(proxy_config_mod, "_examine_config_path", examine)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert probes["count"] == 2
+    assert probes["count"] == 1
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action
@@ -1768,6 +1949,17 @@ def test_gateway_env_overrides_name_declared_fields_only(tmp_path, monkeypatch):
     assert document["env_overrides"] == []
 
 
+def _first_lookup_after(read, lookups: list[str]):
+    """Run *read*, then forget the ``~user`` lookups it made (config validation's)."""
+
+    def wrapped(*args, **kwargs):
+        result = read(*args, **kwargs)
+        lookups.clear()
+        return result
+
+    return wrapped
+
+
 class TestGatewayModeUnderEnvironment:
     """``gateway mode --apply`` reports on the config the server would start (#1592)."""
 
@@ -1779,6 +1971,14 @@ class TestGatewayModeUnderEnvironment:
     DISABLED = "(once the proxy is enabled; `enabled` is false now)"
     PUBLISH = "publish a matching bundle to "
     APPLIED = "Applied gateway mode 'strict'.\n"
+    UNEXPANDABLE = "Warning: cannot resolve policy bundle path "
+    NOT_ADOPTED = (
+        "so the policy bundle is not adopted: a server starting with this config and environment"
+    )
+    RUNS_WITHOUT = (
+        " runs without a Toolgraph bundle policy, and a running one that reloads into the same "
+        "mismatch keeps its previous bundle snapshot only if it has one."
+    )
 
     @staticmethod
     def _run(config: Path, profile: str = "strict", *extra: str, apply: bool = True):
@@ -1965,26 +2165,24 @@ class TestGatewayModeUnderEnvironment:
             "query_profile": "strict",
         }
 
-    def test_preview_is_unchanged_under_an_override(self, tmp_path, monkeypatch):
+    def test_preview_stdout_is_unchanged_under_an_override(self, tmp_path, monkeypatch):
         config, _ = _gateway_file(tmp_path)
-        before = self._run(config, apply=False).output
+        before = self._run(config, apply=False)
         monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "review")
 
-        assert self._run(config, apply=False).output == before
+        after = self._run(config, apply=False)
 
-    @pytest.mark.parametrize(
-        ("name", "value"),
-        [
-            (_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592"),
-            ("MEMTOMEM_STM_PROXY", "[]"),
-        ],
-    )
+        assert after.stdout == before.stdout
+        assert before.stderr == ""
+        # The warning itself is pinned by TestGatewayModePreviewUnderEnvironment (#1614).
+        assert after.stderr.startswith(f"{self.OVERRIDE}exposure.profile, which this command")
+
     def test_an_env_the_server_cannot_start_with_is_reported_not_checked(
-        self, tmp_path, monkeypatch, name, value
+        self, tmp_path, monkeypatch
     ):
         config, bundle = _gateway_file(tmp_path)
         bundle.unlink()
-        monkeypatch.setenv(name, value)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1592")
 
         output = self._run(config, "review").output
 
@@ -1994,6 +2192,20 @@ class TestGatewayModeUnderEnvironment:
         assert self.REFUSE not in output
         assert self.PUBLISH not in output
         assert self._saved_profile(config) == "review"
+
+    def test_a_rejected_bare_block_refuses_the_apply(self, tmp_path, monkeypatch):
+        # A rejected bare block is refused before the write, even with --config
+        # (#1596); the command no longer writes and then reports it unchecked.
+        config, _ = _gateway_file(tmp_path)
+        before = config.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY", "[]")
+
+        argv = ["gateway", "mode", "review", "--config", str(config), "--apply"]
+        result = CliRunner().invoke(cli, argv)
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy block was rejected and nothing was written" in result.output
+        assert config.read_bytes() == before
 
     def test_a_failing_file_merge_is_reported_not_checked(self, tmp_path, monkeypatch):
         config, bundle = _gateway_file(tmp_path)
@@ -2042,8 +2254,24 @@ class TestGatewayModeUnderEnvironment:
         config, bundle = _gateway_file(tmp_path)
         bundle.unlink()
         self._store_review(config)
+        # A fallback the strict check refuses: if the command ran that check on
+        # it and printed the warnings, "no refusal" below would fail.
+        fallback_config = ProxyConfig.model_validate(
+            {
+                "enabled": True,
+                "exposure": {"profile": "strict"},
+                "toolgraph": {
+                    "enabled": True,
+                    "source": "bundle",
+                    "bundle_path": str(tmp_path / "fallback-missing.json"),
+                    "query_profile": "strict",
+                },
+            }
+        )
+        warnings = proxy_cli._gateway_mode_check(fallback_config).warnings
+        assert any(self.REFUSE in warning for warning in warnings)
         fallback = proxy_cli._RuntimeProxyRead(
-            ProxyConfig(), error, frozenset(), file_fallback=True, error_kind=kind
+            fallback_config, error, frozenset(), file_fallback=True, error_kind=kind
         )
         monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", lambda *_a, **_k: fallback)
 
@@ -2087,11 +2315,394 @@ class TestGatewayModeUnderEnvironment:
 
         output = self._run(config, "strict", *extra).output
 
+        # The refusal is the one line naming the path: no publish target that
+        # cannot exist, and no second warning about the same path (#1607).
         assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
-        if how == "env":
-            assert self.APPLIED in output
-        else:
-            assert f"{self.PUBLISH}{Path(raw)}." in output
+        assert self.APPLIED in output
+        assert self.PUBLISH not in output
+        assert self.UNEXPANDABLE not in output
+
+    @staticmethod
+    def _stat_spy(monkeypatch, target: Path) -> list[object]:
+        """Record every ``os.stat`` of *target* (``Path.stat``, ``isfile`` and ``isdir`` too)."""
+        calls: list[object] = []
+        real_stat = os.stat
+
+        def spy(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(target):
+                calls.append(path)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", spy)
+        return calls
+
+    @staticmethod
+    def _unexpandable(monkeypatch, prefix: str) -> None:
+        real_expanduser = Path.expanduser
+
+        def expanduser(self):
+            if str(self).startswith(prefix):
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+
+    @pytest.mark.parametrize(
+        ("profile", "name", "value"),
+        [
+            ("review", "EXPOSURE__PROFILE", "explore"),
+            ("explore", "EXPOSURE__PROFILE", "review"),
+            ("review", "TOOLGRAPH__QUERY_PROFILE", "explore"),
+        ],
+    )
+    def test_a_non_strict_mismatch_is_reported_without_a_stat(
+        self, tmp_path, monkeypatch, profile, name, value
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+        stats = self._stat_spy(monkeypatch, bundle)
+
+        output = self._run(config, profile).output
+
+        assert f"{self.OVERRIDE}{name.lower().replace('__', '.')}," in output
+        assert f"Warning: {self.MISMATCH}, {self.NOT_ADOPTED}{self.RUNS_WITHOUT}" in output
+        assert self.REFUSE not in output
+        # The mismatch alone decides the outcome; the file is never probed.
+        assert stats == []
+
+    def test_a_non_strict_mismatch_qualifies_only_its_startup_clause(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+
+        output = self._run(config, "review").output
+
+        assert (
+            f"{self.NOT_ADOPTED[: -len(' and environment')]} and environment "
+            f"{self.DISABLED}{self.RUNS_WITHOUT}"
+        ) in output
+
+    @pytest.mark.parametrize(
+        ("name", "value"), [("TOOLGRAPH__ENABLED", "false"), ("TOOLGRAPH__SOURCE", "stdio")]
+    )
+    def test_a_non_strict_mismatch_without_bundle_policy_is_not_reported(
+        self, tmp_path, monkeypatch, name, value
+    ):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        monkeypatch.setenv(_GATEWAY_ENV + name, value)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.OVERRIDE}exposure.profile," in output
+        assert self.MISMATCH not in output
+
+    def test_a_review_publish_target_is_shown_without_a_stat(self, tmp_path, monkeypatch):
+        config, bundle = _gateway_file(tmp_path)
+        stats = self._stat_spy(monkeypatch, bundle)
+
+        output = self._run(config, "review").output
+
+        assert f"{self.PUBLISH}{bundle}." in output
+        assert "Warning" not in output
+        assert stats == []
+
+    def test_a_review_bundle_path_that_cannot_expand_names_no_publish_target(
+        self, tmp_path, monkeypatch
+    ):
+        config, _ = _gateway_file(tmp_path)
+        raw = "~nosuchuser-1607/policy.json"
+        self._unexpandable(monkeypatch, "~nosuchuser-1607")
+
+        output = self._run(config, "review", "--bundle", raw).output
+
+        assert "Applied gateway mode 'review'.\n" in output
+        assert self.PUBLISH not in output
+        assert output.count(self.UNEXPANDABLE) == 1
+        assert f"{self.UNEXPANDABLE}{Path(raw)}: RuntimeError; no publish target is named." in (
+            output
+        )
+
+    def test_strict_probes_and_shows_one_expansion_of_the_path(self, tmp_path, monkeypatch):
+        """A ``~user`` lookup that fails once must not leave a publish target (#1607).
+
+        The probe and the ``Applied`` line share one expansion, so the
+        refusal and the publish target cannot name two different paths.
+        """
+        config, _ = _gateway_file(tmp_path)
+        raw = "~flaky-1607/policy.json"
+        real_expanduser = Path.expanduser
+        lookups: list[str] = []
+
+        def expanduser(self):
+            if str(self).startswith("~flaky-1607"):
+                lookups.append(str(self))
+                if len(lookups) == 1:
+                    raise RuntimeError("Could not determine home directory.")
+                return Path(str(tmp_path / "home") + str(self)[len("~flaky-1607") :])
+            return real_expanduser(self)
+
+        monkeypatch.setattr(Path, "expanduser", expanduser)
+        data = json.loads(config.read_text())
+        data["toolgraph"]["bundle_path"] = raw
+        config.write_text(json.dumps(data))
+        monkeypatch.setattr(
+            proxy_cli,
+            "_runtime_proxy_read",
+            _first_lookup_after(proxy_cli._runtime_proxy_read, lookups),
+        )
+
+        output = self._run(config).output
+
+        assert f"{self.NO_BUNDLE}{Path(raw)}; {self.REFUSE}" in output
+        assert self.PUBLISH not in output
+        assert len(lookups) == 1
+
+    def test_an_override_prints_before_the_strict_bundle_probe(self, tmp_path, monkeypatch):
+        """A slow strict probe must not hold back lines that do not depend on it (#1607)."""
+        config, _ = _gateway_file(tmp_path)
+        env_bundle = tmp_path / "env-bundle.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(env_bundle))
+        events: list[str] = []
+        real_stat, real_echo = os.stat, proxy_cli.click.echo
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(env_bundle):
+                events.append("probe")
+            return real_stat(path, *args, **kwargs)
+
+        def echo(message=None, *args, **kwargs):
+            # Styled when colour is on, so match by content, not prefix.
+            text = str(message)
+            events.append(
+                "Applied" if "Applied" in text else "Warning:" if "Warning:" in text else ""
+            )
+            return real_echo(message, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+        monkeypatch.setattr(proxy_cli.click, "echo", echo)
+
+        output = self._run(config).output
+
+        assert f"{self.NO_BUNDLE}{env_bundle}; {self.REFUSE}" in output
+        assert events.index("probe") > events.index("Applied")
+        assert events.index("probe") > events.index("Warning:")
+
+    def test_a_directory_at_the_strict_bundle_path_is_named_as_one(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        directory = tmp_path / "bundle-dir"
+        directory.mkdir()
+        # From the file, not ``--bundle``: Click's own ``Path`` conversion
+        # stats argv before the command runs, outside the write lock.
+        data = json.loads(config.read_text())
+        data["toolgraph"]["bundle_path"] = str(directory)
+        config.write_text(json.dumps(data))
+        stats = self._stat_spy(monkeypatch, directory)
+
+        output = self._run(config).output
+
+        assert (
+            f"Warning: {directory} is a directory; toolgraph.bundle_path must name a policy "
+            f"bundle file; {self.REFUSE}"
+        ) in output
+        assert self.NO_BUNDLE not in output
+        assert self.PUBLISH not in output
+        assert self.APPLIED in output
+        # One probe classifies the path; no second ``isfile``/``isdir`` stat.
+        assert len(stats) == 1
+
+
+class TestGatewayModePreviewUnderEnvironment:
+    """The ``gateway mode`` preview names the fields the environment sets (#1614)."""
+
+    OVERRIDE = re.compile(
+        r"^Warning: the environment sets (?P<fields>.+?), which this command shows or writes; "
+        r"the environment takes precedence over the config file for them, and this preview "
+        r"does not validate the result\. Run `mms gateway status` with the same --config to "
+        r"inspect the current configuration\.$",
+        re.MULTILINE,
+    )
+
+    @staticmethod
+    def _preview(config: Path | None, profile: str = "strict"):
+        argv = ["gateway", "mode", profile]
+        if config is not None:
+            argv += ["--config", str(config)]
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, result.output
+        return result
+
+    @staticmethod
+    def _previewed(result) -> dict:
+        document, footer, tail = result.stdout.rsplit("\n", 2)
+        assert (footer, tail) == ("Preview only. Re-run with --apply to write the config.", "")
+        return json.loads(document)
+
+    def _fields(self, result) -> list[str]:
+        matches = self.OVERRIDE.findall(result.stderr)
+        assert len(matches) == 1, result.stderr
+        return matches[0].split(", ")
+
+    def test_the_issue_case_names_both_fields_and_leaves_stdout_and_file_alone(
+        self, tmp_path, monkeypatch
+    ):
+        config, bundle = _gateway_file(tmp_path)
+        # File values unlike the proposed ones, so a preview echoing the file fails.
+        data = json.loads(config.read_text())
+        data["exposure"]["profile"] = "review"
+        data["toolgraph"].update({"enabled": False, "source": "stdio"})
+        config.write_text(json.dumps(data))
+        before_bytes = config.read_bytes()
+        baseline = self._preview(config).stdout
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", "/nonexistent/env.json")
+
+        result = self._preview(config)
+
+        assert self._fields(result) == ["exposure.profile", "toolgraph.bundle_path"]
+        assert result.stdout == baseline
+        assert self._previewed(result) == {
+            "enabled": True,
+            "source": "bundle",
+            "profile": "strict",
+            "agent": "stm-proxy",
+            "bundle_path": str(bundle),
+        }
+        assert config.read_bytes() == before_bytes
+
+    def test_without_env_nothing_is_added(self, tmp_path):
+        config, _ = _gateway_file(tmp_path)
+
+        result = self._preview(config)
+
+        assert result.stderr == ""
+        assert (
+            self._previewed(result)["bundle_path"]
+            == json.loads(config.read_text())["toolgraph"]["bundle_path"]
+        )
+
+    def test_every_field_mode_shows_or_writes_is_named(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        for name, value in (
+            ("EXPOSURE__PROFILE", "review"),
+            ("TOOLGRAPH__AGENT_ID", "someone-else"),
+            ("TOOLGRAPH__BUNDLE_PATH", str(tmp_path / "env.json")),
+            ("TOOLGRAPH__ENABLED", "false"),
+            ("TOOLGRAPH__QUERY_PROFILE", "review"),
+            ("TOOLGRAPH__SOURCE", "file"),
+        ):
+            monkeypatch.setenv(_GATEWAY_ENV + name, value)
+
+        assert self._fields(self._preview(config)) == [
+            "exposure.profile",
+            "toolgraph.agent_id",
+            "toolgraph.bundle_path",
+            "toolgraph.enabled",
+            "toolgraph.query_profile",
+            "toolgraph.source",
+        ]
+
+    def test_a_field_mode_neither_shows_nor_writes_is_not_named(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "ENABLED", "false")
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__SERVER_NAME_MAP", '{"a": "b"}')
+
+        assert self._preview(config).stderr == ""
+
+    def test_a_bare_payload_is_read_like_the_server_reads_it(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY", json.dumps({"exposure": {"profile": "explore"}}))
+
+        assert self._fields(self._preview(config)) == ["exposure.profile"]
+
+    def test_an_invalid_env_value_is_named_without_a_startup_claim(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "bogus-1614")
+
+        result = self._preview(config)
+
+        assert self._fields(result) == ["exposure.profile"]
+        assert "bogus-1614" not in result.output
+        for claim in ("refuse", "cannot start", "would use"):
+            assert claim not in result.stderr
+
+    def test_the_config_is_read_once_and_never_read_back(self, tmp_path, monkeypatch):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+        loads: list[Path] = []
+        real_load = proxy_cli._load
+
+        def counting_load(path, *args, **kwargs):
+            loads.append(path)
+            return real_load(path, *args, **kwargs)
+
+        def no_readback(*args, **kwargs):
+            raise AssertionError("the preview must not read the config back")
+
+        monkeypatch.setattr(proxy_cli, "_load", counting_load)
+        monkeypatch.setattr(proxy_cli, "_runtime_proxy_read", no_readback)
+
+        result = self._preview(config)
+
+        assert self._fields(result) == ["exposure.profile"]
+        assert loads == [config]
+
+    def test_a_missing_config_file_is_previewed_and_not_created(self, tmp_path, monkeypatch):
+        config = tmp_path / "absent.json"
+        monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__BUNDLE_PATH", str(tmp_path / "env.json"))
+
+        result = self._preview(config)
+
+        assert self._fields(result) == ["toolgraph.bundle_path"]
+        assert self._previewed(result)["agent"] == "stm-proxy"
+        assert not config.exists()
+
+    def test_an_env_selected_config_is_the_one_previewed(self, tmp_path, monkeypatch):
+        env_dir, flag_dir = tmp_path / "env", tmp_path / "flag"
+        env_dir.mkdir()
+        flag_dir.mkdir()
+        env_config, _ = _gateway_file(env_dir, agent="env-agent")
+        flag_config, _ = _gateway_file(flag_dir, agent="flag-agent")
+        monkeypatch.setenv(_GATEWAY_ENV + "CONFIG_PATH", str(env_config))
+        monkeypatch.setenv(_GATEWAY_ENV + "EXPOSURE__PROFILE", "explore")
+
+        from_env = self._preview(None)
+        from_flag = self._preview(flag_config)
+
+        assert self._previewed(from_env)["agent"] == "env-agent"
+        assert self._previewed(from_flag)["agent"] == "flag-agent"
+        assert self._fields(from_env) == self._fields(from_flag) == ["exposure.profile"]
+
+    @pytest.mark.parametrize(
+        ("value", "logged"),
+        [
+            ("[]", "Ignoring non-object MEMTOMEM_STM_PROXY payload"),
+            ("{bad", "Ignoring malformed MEMTOMEM_STM_PROXY payload"),
+        ],
+    )
+    @pytest.mark.parametrize("with_flag", [True, False])
+    def test_a_rejected_bare_payload_is_diagnosed_once(
+        self, tmp_path, monkeypatch, caplog, value, logged, with_flag
+    ):
+        config, _ = _gateway_file(tmp_path)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY", value)
+        if not with_flag:
+            default = tmp_path / "home" / ".memtomem" / "stm_proxy.json"
+            default.parent.mkdir(parents=True)
+            default.write_text(config.read_text())
+            monkeypatch.setenv("HOME", str(tmp_path / "home"))
+            monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+
+        with caplog.at_level(logging.WARNING, logger="memtomem_stm.proxy.config"):
+            result = self._preview(config if with_flag else None)
+
+        records = [r for r in caplog.records if r.getMessage().startswith(logged)]
+        stderr_rows = [row for row in result.stderr.splitlines() if row.startswith(logged)]
+        assert len(records) + len(stderr_rows) == 1, (caplog.text, result.stderr)
+        # Nothing of the preview's own: the collector's line is the only diagnostic,
+        # and stdout is the preview object and its footer alone.
+        assert [row for row in result.stderr.splitlines() if row not in stderr_rows] == []
+        assert self._previewed(result)["profile"] == "strict"
 
 
 class TestBindFailureDiagnostics:
@@ -3138,12 +3749,43 @@ async def test_live_exposure_profile_change_alone_rejects_the_bundle(tmp_path):
     assert await manager.call_tool("srv", "read", {}) == "ok"
     assert manager.get_toolgraph_status()["degraded"] is False
 
+    digest = manager.get_toolgraph_status()["bundle_digest"]
+    assert digest is not None
+
     # exposure moves to review; query_profile stays strict, so they disagree.
     _edit_config(manager, tmp_path, path, profile="review", query_profile="strict")
     assert await manager.call_tool("srv", "read", {}) == "ok"
     status = manager.get_toolgraph_status()
     assert status["degraded"] is True
     assert status["withholding_all"] is None
+    # What `gateway mode` tells a running server's operator (#1613): the
+    # previous bundle snapshot is kept.
+    assert status["using_last_known_good"] is True
+    assert status["bundle_digest"] == digest
+
+
+@pytest.mark.parametrize("profile", [ExposureProfile.REVIEW, ExposureProfile.EXPLORE])
+def test_a_non_strict_startup_with_mismatched_profiles_runs_without_the_bundle(
+    tmp_path, caplog, profile
+):
+    """`gateway mode`'s non-strict mismatch warning, pinned at the runtime (#1613).
+
+    The bundle on disk is otherwise valid, so the mismatch is what rejects it.
+    """
+    manager, path, tool = _manager(tmp_path, profile=profile)
+    manager._config.toolgraph.query_profile = "strict"
+    _write_bundle(path, _bundle(tool, profile=profile.value))
+
+    with caplog.at_level(logging.WARNING, logger=manager_mod.__name__):
+        manager._refresh_toolgraph_bundle(force=True, startup=True)
+
+    status = manager.get_toolgraph_status()
+    assert manager._toolgraph_policy_snapshot is None
+    assert status["degraded"] is True
+    assert status["withholding_all"] is None
+    assert status["using_last_known_good"] is False
+    assert "toolgraph.query_profile must match exposure.profile" in caplog.text
+    assert [item.original_name for item in manager.get_proxy_tools()] == ["read"]
 
 
 @pytest.mark.asyncio

@@ -381,14 +381,15 @@ def test_without_a_break_the_hook_view_and_the_flag_view_agree(ghost, monkeypatc
         (
             {"MEMTOMEM_STM_HOOK__USE_DAEMON": "0"},
             "needs a daemon route",
-            "MEMTOMEM_STM_SURFACING__USE_DAEMON=true",
+            "set surfacing.use_daemon to true in MEMTOMEM_STM_SURFACING__USE_DAEMON",
         ),
         # The nested opt-out leaves the flat variable unset, so the advice
-        # must name the payload too (#1495).
+        # must name the payload too (#1495), beside the flat name (#1565).
         (
             {"MEMTOMEM_STM_HOOK": '{"use_daemon": false}'},
             "needs a daemon route",
-            "use_daemon in MEMTOMEM_STM_HOOK",
+            "set hook.use_daemon to true in MEMTOMEM_STM_HOOK__USE_DAEMON and every "
+            "spelling of the use_daemon key in MEMTOMEM_STM_HOOK",
         ),
         ({}, "requires a running daemon", "mms daemon start"),
     ],
@@ -580,8 +581,8 @@ def test_direct_route_advice_asks_for_a_rerun_with_the_config(ghost, monkeypatch
     implicit = _doctor_cli(monkeypatch, second, "--measure-ltm")
 
     setting = (
-        "set hook.use_daemon back to true (MEMTOMEM_STM_HOOK__USE_DAEMON, or "
-        "use_daemon in MEMTOMEM_STM_HOOK) or export MEMTOMEM_STM_SURFACING__USE_DAEMON=true; "
+        "set hook.use_daemon to true in MEMTOMEM_STM_HOOK__USE_DAEMON or "
+        "set surfacing.use_daemon to true in MEMTOMEM_STM_SURFACING__USE_DAEMON; "
     )
     action = explicit["ltm_measurement"]["next_action"]
     argv = ["mms", "doctor", "--measure-ltm", "--config", str(ghost.resolve())]
@@ -592,7 +593,10 @@ def test_direct_route_advice_asks_for_a_rerun_with_the_config(ghost, monkeypatch
     )
     assert action == setting + rerun
     assert "mms daemon" not in action
-    assert implicit["ltm_measurement"]["next_action"] == setting + "mms daemon start"
+    # Without --config too: no single start command serves both routes (#1565).
+    assert implicit["ltm_measurement"]["next_action"] == (
+        setting + "then rerun `mms doctor --measure-ltm`"
+    )
 
 
 async def _no_probes(servers: Any, timeout: float) -> dict[str, Any]:

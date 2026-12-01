@@ -2194,7 +2194,9 @@ class TestAtomicSave:
 
         monkeypatch.setattr("memtomem_stm.utils.fileio.os.replace", boom)
         with pytest.raises(OSError, match="simulated rename"):
-            _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+            _write_mcp_json_for_stm(
+                tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+            )
 
         assert mcp_path.read_text(encoding="utf-8") == prior  # untouched
         assert list(tmp_path.glob(".mcp.json.*.tmp")) == []  # no temp litter
@@ -2209,7 +2211,9 @@ class TestAtomicSave:
         mcp_path = tmp_path / ".mcp.json"
         mcp_path.write_text("{}", encoding="utf-8")
         mcp_path.chmod(0o644)
-        _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        _write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
         assert (mcp_path.stat().st_mode & 0o777) == 0o644
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
@@ -2383,7 +2387,9 @@ class TestAtomicSave:
     def test_write_mcp_json_new_file_gets_project_mode(self, tmp_path: Path) -> None:
         from memtomem_stm.cli.proxy import _write_mcp_json_for_stm
 
-        _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        _write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
         assert ((tmp_path / ".mcp.json").stat().st_mode & 0o777) == 0o644
 
     def test_save_writes_payload_and_leaves_no_temp_file(self, tmp_path: Path) -> None:
@@ -2460,7 +2466,9 @@ class TestWriteMcpJsonParseSafety:
     def _write(target_dir: Path) -> Path:
         from memtomem_stm.cli.proxy import _write_mcp_json_for_stm
 
-        return _write_mcp_json_for_stm(target_dir, "memtomem-stm", [])[0]
+        return _write_mcp_json_for_stm(
+            target_dir, "memtomem-stm", [], proxy_config=target_dir / "stm_proxy.json"
+        )[0]
 
     def test_corrupt_json_aborts_and_leaves_bytes_untouched(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -2599,6 +2607,7 @@ class TestWriteMcpJsonParseSafety:
             "/new/python",
             ["-m", "memtomem_stm"],
             {"MEMTOMEM_STM_SURFACING__USE_DAEMON": "true"},
+            proxy_config=tmp_path / "stm_proxy.json",
         )
 
         assert mcp_path.read_bytes() == prior
@@ -2636,6 +2645,7 @@ class TestWriteMcpJsonParseSafety:
                 "MEMTOMEM_STM_SURFACING__USE_DAEMON": "true",
                 "MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS": "12",
             },
+            proxy_config=tmp_path / "stm_proxy.json",
             replace_existing=True,
         )
 
@@ -5627,6 +5637,131 @@ class TestInitMcpRegistration:
         assert payload["ok"] is True
         assert payload["servers"] == ["demo"]
         assert payload["client"] == "skip"
+
+    # #1604: the registration's runtime policy resolves before the config is
+    # written, so a broken MEMTOMEM_STM_* value leaves no half-done setup.
+    _BAD_POLICY_ENV = "MEMTOMEM_STM_PROXY__LOCK_TIMEOUT_SECONDS"
+    _DEMO_JSON = ["init", "--demo", "--no-validate", "--client", "json", "--lang", "en"]
+
+    def test_init_with_bad_policy_env_writes_nothing(self, runner, config, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in result.output
+        assert self._BAD_POLICY_ENV in result.output
+        assert not config.exists()
+        assert not (tmp_path / ".mcp.json").exists()
+
+    def test_init_json_with_bad_policy_env_writes_nothing(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False
+        assert payload["error"] == "setup_failed"
+        # First, so the wrapper's 1000-character cut drops the diagnostic, not this.
+        assert payload["message"].startswith("the proxy config was not saved;")
+        assert self._BAD_POLICY_ENV in payload["message"]
+        assert not config.exists()
+        assert not (tmp_path / ".mcp.json").exists()
+
+    def test_init_checks_policy_before_validating(self, runner, config, tmp_path, monkeypatch):
+        """A failed probe prints "Saving config anyway"; with a bad policy the
+        config is not saved, so the check runs before any probe."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        probed: list[object] = []
+
+        async def fake_probe(servers, timeout):  # noqa: ANN001, ANN202
+            probed.append(servers)
+            return {}
+
+        monkeypatch.setattr(proxy_mod, "_probe_servers", fake_probe)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        argv = [arg for arg in self._DEMO_JSON if arg != "--no-validate"]
+
+        result = runner.invoke(cli, [*argv, "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in json.loads(result.stdout)["message"]
+        assert probed == []
+
+    def test_init_rerun_after_bad_policy_env_succeeds(self, runner, config, tmp_path, monkeypatch):
+        """The failed run left no config, so a plain rerun is not refused as
+        "config already exists"."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        first = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+        assert first.exit_code == 1, first.output
+        monkeypatch.delenv(self._BAD_POLICY_ENV)
+
+        second = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert second.exit_code == 0, second.output
+        assert config.exists()
+        assert (tmp_path / ".mcp.json").exists()
+
+    def test_init_pre_write_check_completes_env_override_from_the_draft(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """A per-field env override of a server the new config declares works
+        today (the post-write resolution completes it from the file). The
+        pre-write check must complete it from the draft, or it would refuse a
+        setup that succeeds: before the write there is no file to read."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__demo__COMPRESSION", "none")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(config.read_text(encoding="utf-8"))["upstream_servers"]["demo"]
+        mcp = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+        server_env = mcp["mcpServers"]["memtomem-stm"]["env"]
+        assert server_env["MEMTOMEM_STM_PROXY__CONFIG_PATH"] == str(config.resolve())
+
+    def test_init_resume_on_absent_config_checks_before_writing(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """``--resume`` with no config yet takes the fresh-write branch."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+
+        result = runner.invoke(cli, [*self._DEMO_JSON, "--resume", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the proxy config was not saved" in result.output
+        assert not config.exists()
+
+    @pytest.mark.parametrize("command", ["register", "resume"])
+    def test_existing_config_keeps_the_original_policy_message(
+        self, runner, config, tmp_path, monkeypatch, command
+    ):
+        """``register`` and ``init --resume`` on an existing config write no
+        proxy config, so they say nothing about saving it."""
+        monkeypatch.chdir(tmp_path)
+        config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
+        monkeypatch.setenv(self._BAD_POLICY_ENV, "0")
+        argv = (
+            ["register", "--client", "json"]
+            if command == "register"
+            else [*self._DEMO_JSON, "--resume"]
+        )
+
+        result = runner.invoke(cli, [*argv, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "prevented resolving the registration's runtime policy" in result.output
+        assert "was not saved" not in result.output
+        assert json.loads(config.read_text(encoding="utf-8"))["upstream_servers"] == {}
 
     def test_choice_1_calls_claude_mcp_add_with_expected_args(
         self, runner, config, no_discovery, fake_claude
@@ -8898,7 +9033,9 @@ class TestUnmanagedSources:
         monkeypatch.setattr(proxy_mod, "_prune_from_source", fail_if_called)
 
         pruned, failed = proxy_mod._prune_imported_candidates(
-            [self._cursor_candidate()], pruned_at="2026-09-03T00:00:00Z"
+            [self._cursor_candidate()],
+            pruned_at="2026-09-03T00:00:00Z",
+            proxy_config=tmp_path / "stm_proxy.json",
         )
 
         assert (pruned, failed) == ([], [])
@@ -8930,6 +9067,7 @@ class TestUnmanagedSources:
         pruned, failed = proxy_mod._prune_imported_candidates(
             [self._cursor_candidate()],
             pruned_at="2026-09-03T00:00:00Z",
+            proxy_config=tmp_path / "stm_proxy.json",
             allowed_sources={("cursor-tool", "Cursor (user)")},
         )
 
@@ -8980,7 +9118,7 @@ class TestUnmanagedSources:
         )
 
         pruned, failed = proxy_mod._prune_imported_candidates(
-            [cand], pruned_at="2026-09-03T00:00:00Z"
+            [cand], pruned_at="2026-09-03T00:00:00Z", proxy_config=tmp_path / "stm_proxy.json"
         )
 
         assert failed == []
@@ -9752,7 +9890,7 @@ class TestAddFromClientsNonInteractive:
         monkeypatch.setattr(
             proxy_mod,
             "_prune_imported_candidates",
-            lambda cands, pruned_at, allowed_sources=None: (
+            lambda cands, pruned_at, proxy_config, allowed_sources=None: (
                 [("filesystem", "Claude Code (user)")],
                 [],
             ),

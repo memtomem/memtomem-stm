@@ -108,7 +108,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__EXTRACTION__MAX_INPUT_CHARS` | positive integer | `20000` | Maximum extractor input size. | Library |
 | `MEMTOMEM_STM_PROXY__METRICS__ENABLED` | boolean | `true` | Record proxy metrics. | Bundled |
 | `MEMTOMEM_STM_PROXY__METRICS__DB_PATH` | path | `~/.memtomem/proxy_metrics.db` | Proxy metrics SQLite file. | Bundled |
-| `MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY` | positive integer | `10000` | Retained metric rows to keep **per source** (`mcp`, `hook`), enforced approximately on write and exactly when a server or `mms tune` opens the store. | Bundled |
+| `MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY` | positive integer | `10000` | Retained metric rows to keep **per source** (`mcp`, `hook`), enforced approximately on write and exactly when a server or `mms tune` opens the store; each of those processes trims at the value it resolves itself, and `mms hook` reads it from its environment only. | Bundled |
 | `MEMTOMEM_STM_PROXY__COMPRESSION_FEEDBACK__ENABLED` | boolean | `true` | Record compression feedback. | Bundled |
 | `MEMTOMEM_STM_PROXY__COMPRESSION_FEEDBACK__DB_PATH` | path | `~/.memtomem/stm_feedback.db` | Compression-feedback SQLite file. | Bundled |
 | `MEMTOMEM_STM_PROXY__COMPRESSION_FEEDBACK__RETENTION_DAYS` | non-negative integer | `90` | Compression-feedback retention period. | Bundled |
@@ -122,6 +122,7 @@ Status meanings:
 | `MEMTOMEM_STM_PROXY__SELECTION_TELEMETRY__MAX_BACKUPS` | non-negative integer | `3` | Selection-log backup count. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__ENABLED` | boolean | `true` | Enable task-aware tool-candidate ranking. | Bundled |
 | `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__TOP_N` | positive integer | `20` | Candidate count retained by relevance ranking. | Bundled |
+| `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER` | `bm25` | `bm25` | Tool-relevance ranking implementation. | Bundled |
 | `MEMTOMEM_STM_PROXY__EXPOSURE__PROFILE` | `strict / review / full` | `strict` | Tool-exposure profile. | Bundled |
 | `MEMTOMEM_STM_PROXY__EXPOSURE__HEALTH_WINDOW_HOURS` | positive float | `24.0` | Health-history lookback. | Bundled |
 | `MEMTOMEM_STM_PROXY__EXPOSURE__HEALTH_MIN_CALLS` | non-negative integer | `5` | Calls required for health-based exposure evidence. | Bundled |

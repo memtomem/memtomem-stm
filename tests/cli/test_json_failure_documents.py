@@ -10,12 +10,17 @@ print its human line to stderr and exit with an empty stdout.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from memtomem_stm.cli.proxy import cli
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SCHEMA_INVALID = json.dumps({"default_max_result_chars": -1})
 """Parses and has the right shape, so ``_load`` accepts it; fails typed validation."""
@@ -108,23 +113,35 @@ def test_tune_json_typed_validation_failure_emits_config_invalid(tmp_path):
 
 
 def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypatch):
-    """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure."""
+    """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure.
+
+    ``tune`` reads the file twice itself (``Path.read_text``); the typed load
+    is the shared loader's read, through ``read_regular_file`` (#1638).
+    """
+    from memtomem_stm.proxy import config as proxy_config_mod
+
     path = tmp_path / "proxy.json"
     path.write_text("{}")
     real_read_text = Path.read_text
-    reads: list[Path] = []
+    real_read_regular = proxy_config_mod.read_regular_file
+    reads = {"cli": 0, "loader": 0}
 
-    def fail_third_read(self, *args, **kwargs):
+    def count_cli_read(self, *args, **kwargs):
         if self == path.resolve():
-            reads.append(self)
-            if len(reads) == 3:
-                raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
+            reads["cli"] += 1
         return real_read_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_third_read)
+    def fail_loader_read(target):
+        if target.resolve() == path.resolve():
+            reads["loader"] += 1
+            raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
+        return real_read_regular(target)
+
+    monkeypatch.setattr(Path, "read_text", count_cli_read)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file", fail_loader_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
-    assert len(reads) == 3
+    assert reads == {"cli": 2, "loader": 1}
     document = _failure_document(result, "tune", "config_unreadable")
     assert document["message"] == "config could not be read (PermissionError)"
     assert "cnry" not in result.stdout
@@ -261,6 +278,57 @@ def test_gateway_explain_json_malformed_bundle_is_invalid(tmp_path):
 
     document = _failure_document(result, "gateway-explain", "bundle_invalid")
     assert document["bundle_path"] == str(tmp_path / "bundle.json")
+
+
+def _run_gateway_in_subprocess(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``mms gateway`` in a child, so a read that blocks is killed, not leaked.
+
+    A blocked ``CliRunner`` call would keep Click's process-wide stdio swapped
+    for the rest of the session; a timed-out child takes nothing with it.
+    """
+    return subprocess.run(
+        [sys.executable, "-P", "-m", "memtomem_stm", "gateway", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        # This checkout's code, whatever PYTHONPATH the suite was started with.
+        env={**os.environ, "PYTHONPATH": str(_REPO_ROOT / "src")},
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_gateway_explain_json_fifo_bundle_is_unreadable(tmp_path):
+    # #1622: the loader opened a FIFO with no writer and blocked.
+    path = _bundle_config(tmp_path)
+    os.mkfifo(tmp_path / "bundle.json")
+
+    result = _run_gateway_in_subprocess(
+        "explain", "graph-srv::read", "--json", "--config", str(path)
+    )
+
+    assert result.returncode == 1, result.stderr
+    document = json.loads(result.stdout)
+    assert document["action"] == "gateway-explain"
+    assert document["ok"] is False
+    assert document["error"] == "bundle_unreadable"
+    assert document["bundle_path"] == str(tmp_path / "bundle.json")
+    # The reason, not only the prefix: any other read failure shares the prefix.
+    assert document["message"].startswith("cannot read policy bundle ")
+    assert document["message"].endswith(": [Errno 22] not a regular file")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_gateway_status_json_fifo_bundle_is_invalid(tmp_path):
+    path = _bundle_config(tmp_path)
+    os.mkfifo(tmp_path / "bundle.json")
+
+    result = _run_gateway_in_subprocess("status", "--json", "--config", str(path))
+
+    assert result.returncode == 0, result.stderr
+    document = json.loads(result.stdout)
+    assert document["valid"] is False
+    assert document["error"].startswith("cannot read policy bundle ")
+    assert document["error"].endswith(": [Errno 22] not a regular file")
 
 
 def test_gateway_explain_json_unknown_tool_key(tmp_path):

@@ -509,7 +509,9 @@ def test_mcp_json_registration_aborts_cleanly_on_an_unparsable_value(
         monkeypatch.setattr(json, "loads", too_deep)
 
     with pytest.raises(SystemExit) as excinfo:
-        proxy_mod._write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        proxy_mod._write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
 
     assert excinfo.value.code == 1
     assert mcp_path.read_bytes() == before
@@ -524,7 +526,9 @@ def test_mcp_json_registration_preserves_deep_malformed_json(tmp_path, capsys):
     payload = "[" * 100_000
     path.write_text(payload, encoding="utf-8")
     with pytest.raises(SystemExit) as info:
-        proxy_mod._write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        proxy_mod._write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
     assert info.value.code == 1
     assert path.read_text(encoding="utf-8") == payload
     assert "Registration aborted; the file was not modified" in capsys.readouterr().err

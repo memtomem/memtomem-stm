@@ -24,8 +24,10 @@ from pydantic_settings import (
 
 from memtomem_stm.cli.host_runtime import HOOK_FLAG_NAMES, active_hook_flags, hook_flags_scope
 from memtomem_stm.proxy.config import (
+    _PROXY_ENV_BARE,
     ProxyConfig,
     UpstreamServerCompletionSource,
+    drop_empty_env_config_path,
     guard_env_decode_depth,
 )
 from memtomem_stm.surfacing.config import SurfacingConfig
@@ -432,14 +434,18 @@ class HookConfig(BaseModel):
     """Built-in tool *output compression* (P1a — Bash). Independent of surfacing:
     see :class:`HookCompressionConfig`. Env: ``MEMTOMEM_STM_HOOK__COMPRESSION__*``."""
     metrics_enabled: bool = True
-    """Record one per-call row (sizes + timings only, never tool input) into the
-    shared ``proxy_metrics.db`` with ``source='hook'`` for every native built-in
-    tool call the hook sees. Default ``True`` makes otherwise-invisible
-    native-tool spend measurable (`mms stats --source hook`). Deliberately
-    independent of ``proxy.metrics.enabled`` so a hook-only deployment (proxy
-    disabled) still gets metrics; it reuses ``proxy.metrics.db_path`` /
-    ``max_history`` for storage. Opt out with
-    ``MEMTOMEM_STM_HOOK__METRICS_ENABLED=0``."""
+    """Record one per-call row (sizes + timings only, never tool input) with
+    ``source='hook'`` for every native built-in tool call the hook sees. Default
+    ``True`` makes otherwise-invisible native-tool spend measurable
+    (`mms stats --source hook`). Deliberately independent of
+    ``proxy.metrics.enabled`` so a hook-only deployment (proxy disabled) still
+    gets metrics. The hook writes into the file named by
+    ``proxy.metrics.db_path``, and when one of its writes triggers a trim, that
+    trim applies ``proxy.metrics.max_history`` to the ``hook`` source, both as
+    the hook's own environment-only settings resolve them (default
+    ``~/.memtomem/proxy_metrics.db`` and 10000), not the proxy JSON's values; it
+    shares metrics with the server when both open the same database file. Opt
+    out with ``MEMTOMEM_STM_HOOK__METRICS_ENABLED=0``."""
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -689,6 +695,9 @@ class STMConfig(BaseSettings):
         for source in (env_settings, dotenv_settings):
             if isinstance(source, EnvSettingsSource):
                 guard_env_decode_depth(source)
+        # Wrapped once, so the build and the completion source read the same
+        # environment: an empty ``config_path`` is unset in both (#1624).
+        env_settings = _EmptyEnvConfigPathAsUnset(settings_cls, env_settings)
         flags = active_hook_flags()
         env_source = _HookFlagsOverEnv(settings_cls, env_settings, flags) if flags else env_settings
         return (
@@ -848,6 +857,72 @@ def _flag_path(name: str) -> tuple[str, str]:
     """``MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS`` → ``("surfacing", "timeout_seconds")``."""
     block, _, field = name[len("MEMTOMEM_STM_") :].lower().partition("__")
     return block, field
+
+
+class _EmptyEnvConfigPathAsUnset(PydanticBaseSettingsSource):
+    """The environment source's data with an empty ``proxy.config_path`` dropped (#1624).
+
+    Settings coerced ``MEMTOMEM_STM_PROXY__CONFIG_PATH=`` to ``Path(".")``, the
+    working directory, while the CLI resolved the same environment to the
+    default file. Dropping the value here makes the build fall back to the
+    field default, as if the variable were unset — the rule
+    :func:`~memtomem_stm.proxy.config.drop_empty_env_config_path` states, which
+    the overlay applies too. Only the process environment is wrapped: no
+    shipped entry point builds ``STMConfig`` with ``_env_file=``, so the dotenv
+    source is left as it is.
+    """
+
+    def __init__(
+        self, settings_cls: type[BaseSettings], env_settings: PydanticBaseSettingsSource
+    ) -> None:
+        super().__init__(settings_cls)
+        self._env_settings = env_settings
+
+    def _set_current_state(self, state: dict[str, Any]) -> None:
+        super()._set_current_state(state)
+        self._env_settings._set_current_state(state)
+
+    def _set_settings_sources_data(self, states: dict[str, dict[str, Any]]) -> None:
+        super()._set_settings_sources_data(states)
+        self._env_settings._set_settings_sources_data(states)
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        data = self._env_settings()
+        proxy = data.get("proxy")
+        if not isinstance(proxy, dict):
+            return data
+        cleaned = drop_empty_env_config_path(proxy)
+        if cleaned is proxy:
+            return data
+        if not cleaned and not self._other_proxy_vars():
+            # The empty path was all the environment said about ``proxy``: no
+            # block at all, as with the variable unset (``model_fields_set``).
+            return {key: value for key, value in data.items() if key != "proxy"}
+        # Something else stated the block — a bare ``MEMTOMEM_STM_PROXY``
+        # payload, ``{}`` included, or another field — so it stays stated.
+        return {**data, "proxy": cleaned}
+
+    def _other_proxy_vars(self) -> bool:
+        """Whether a variable other than a ``CONFIG_PATH`` spelling addresses ``proxy``.
+
+        Read from the wrapped source's own variables, which settings has already
+        lower-cased, so every spelling it honors is seen. A source that does not
+        expose them answers ``True``: keeping a stated block is the safe side.
+        """
+        env_vars = getattr(self._env_settings, "env_vars", None)
+        if not isinstance(env_vars, Mapping):
+            return True
+        block = _PROXY_ENV_BARE.lower()
+        path_var = f"{block}__config_path"
+        return any(
+            isinstance(name, str)
+            and name != path_var
+            and (name == block or name.startswith(f"{block}__"))
+            for name in env_vars
+        )
 
 
 class _HookFlagsOverEnv(PydanticBaseSettingsSource):

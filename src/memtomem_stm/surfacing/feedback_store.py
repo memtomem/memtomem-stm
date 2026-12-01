@@ -16,6 +16,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TypedDict, TypeGuard, get_args
 
+from memtomem_stm.proxy.metrics_store import _decoded, _finite_float, _lost_count
+from memtomem_stm.proxy.progressive_reads_store import _finite_total_or_null, _null_aware
 from memtomem_stm.surfacing.grams import (
     KEY_BYTES,
     ancestor_keys,
@@ -282,6 +284,274 @@ _REQUIRED_TABLES = tuple(
     re.findall(r"CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", _SCHEMA)
 )
 
+# ── All-time rollup (#1650, after #1316) ───────────────────────────────────
+#
+# ``delete_events_older_than`` purges events, their feedback and the
+# opportunity log by age, in this version and in every older one since #584.
+# ``surfacing_rollup`` holds the rows that have LEFT those tables: one AFTER
+# DELETE trigger per table folds each deleted row into a ``(kind, tool_known,
+# tool, value)`` bucket, and an all-time figure is the buckets plus the rows
+# still retained. This is ``progressive_reads_store``'s rollup (#1328) keyed by
+# what ``read_surfacing_summary`` counts: every figure it reports is a count
+# grouped by tool and by one value (the event's arm, the gate decision, the
+# rating), so the buckets merge with the retained rows exactly. No day column:
+# the reader has no time filter.
+#
+# - ``event``: ``value`` is ``shown`` (arm NULL or ``shown``) or ``withheld``,
+#   the reader's two totals; an event with any other arm counts in neither and
+#   is not rolled up (the trigger's ``WHEN``).
+# - ``opportunity``: the raw ``gate_decision``; ``rating``: the raw rating,
+#   attributed to the tool of its event. Unrecognized values are folded to
+#   ``other`` at read time, after the merge.
+# - ``tool_known = 0`` (``tool = ''``) is a row with no tool: a NULL tool, or a
+#   rating whose event is already gone. It counts unfiltered and never matches
+#   a ``--tool`` filter nor counts as a distinct tool, which is what the
+#   retained queries do with a NULL tool or a failed join. STM's purge deletes
+#   feedback BEFORE its event in every version that purges events, so a rating
+#   is attributed when STM purges it; an outside delete of the event first
+#   leaves its ratings unattributed, as the retained join already does from
+#   that moment.
+#
+# The triggers live in the file, so a purge by an older STM build still feeds
+# the rollup, and they must be unable to fail (a failure fails the purge): the
+# rollup's key columns are always set (``COALESCE`` / ``CASE``), its counters
+# are nullable, and ``min_created_at`` takes a timestamp only when it is a
+# finite number. Contract: ANY delete from the three tables is rolled up, so
+# to reset the history delete from them first and then from
+# ``surfacing_rollup``, in one ``BEGIN IMMEDIATE`` transaction. Never ``DROP``
+# the rollup table while the triggers exist: every purge on every binary would
+# fail with "no such table".
+#
+# ``surfacing_rollup_meta`` holds the same three markers as #1328: when the
+# rollup was installed, how many rows had already been purged then, and from
+# when the history is known complete. Event and opportunity ids are not
+# AUTOINCREMENT, so the loss cannot be counted: it is ``0`` only when the file
+# carried no surfacing table at all before this installation (nothing can
+# have been purged), and ``unknown`` otherwise. The rollup is whole only when
+# the meta table, the rollup table and the three triggers — exactly as this
+# version creates them, compared by their stored SQL — and the markers are
+# present, valid and consistent. Anything less is repaired: the triggers are
+# re-created, a table carrying the name but not this version's SQL is renamed
+# aside, the loss becomes unknown and the "complete from" boundary moves to
+# now. Not detected: outside edits that leave the named objects' SQL intact
+# (an extra index or trigger on these tables, edited rows, markers rewritten
+# consistently), a view created under one of the table names, an unrelated
+# trigger or table that takes another rollup object's name (a trigger named
+# ``surfacing_rollup`` makes the repair fail and the store refuse to open),
+# a source table renamed to another case (the summary then reads it as
+# missing), and a pre-#352 file being upgraded by an older build racing this
+# one.
+#
+# Changing a trigger body later needs a new name (the ``_v1`` suffix) plus a
+# DROP of the old one: ``CREATE TRIGGER IF NOT EXISTS`` keeps an existing one.
+
+_ROLLUP_META_TABLE = "surfacing_rollup_meta"
+_ROLLUP_TABLE = "surfacing_rollup"
+_ROLLUP_EVENTS_TRIGGER = "surfacing_rollup_events_v1"
+_ROLLUP_OPPORTUNITIES_TRIGGER = "surfacing_rollup_opportunities_v1"
+_ROLLUP_FEEDBACK_TRIGGER = "surfacing_rollup_feedback_v1"
+_ROLLUP_TRIGGERS = (
+    _ROLLUP_EVENTS_TRIGGER,
+    _ROLLUP_OPPORTUNITIES_TRIGGER,
+    _ROLLUP_FEEDBACK_TRIGGER,
+)
+_ROLLUP_INSTALLED_KEY = "rollup_installed_at"
+_ROLLUP_LOST_KEY = "rollup_rows_lost_before_install"
+_ROLLUP_COMPLETE_FROM_KEY = "rollup_complete_from"
+_ROLLUP_LOST_UNKNOWN = "unknown"
+_ROLLUP_MARKER_KEYS = (_ROLLUP_INSTALLED_KEY, _ROLLUP_LOST_KEY, _ROLLUP_COMPLETE_FROM_KEY)
+
+_ROLLUP_META_CREATE = (
+    f"CREATE TABLE IF NOT EXISTS {_ROLLUP_META_TABLE} "
+    "(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID"
+)
+_ROLLUP_CREATE = (
+    f"CREATE TABLE IF NOT EXISTS {_ROLLUP_TABLE} (\n"
+    "    kind TEXT NOT NULL,\n"
+    "    tool_known INTEGER NOT NULL,\n"
+    "    tool TEXT NOT NULL,\n"
+    "    value TEXT NOT NULL,\n"
+    # Nullable on purpose — see the notes above.
+    "    count INTEGER DEFAULT 0,\n"
+    "    min_created_at REAL,\n"
+    "    PRIMARY KEY (kind, tool_known, tool, value)\n"
+    ") WITHOUT ROWID"
+)
+
+
+def _rollup_upsert(kind: str, tool_expr: str, value_expr: str, created_expr: str) -> str:
+    """The trigger statement folding one deleted row into its bucket."""
+    return (
+        f"INSERT INTO {_ROLLUP_TABLE} (kind, tool_known, tool, value, count, min_created_at) "
+        f"VALUES ('{kind}', CASE WHEN {tool_expr} IS NULL THEN 0 ELSE 1 END, "
+        f"COALESCE({tool_expr}, ''), {value_expr}, 1, {_finite_total_or_null(created_expr)}) "
+        "ON CONFLICT (kind, tool_known, tool, value) DO UPDATE SET "
+        f"count = COALESCE(count, 0) + 1, {_null_aware('min_created_at', 'min')};"
+    )
+
+
+def _rollup_trigger_ddls() -> dict[str, str]:
+    # The rating's tool is read from its event, which STM's purge still holds
+    # when the feedback row goes (see the notes above).
+    rating_tool = "(SELECT tool FROM surfacing_events WHERE id = OLD.surfacing_id)"
+    return {
+        _ROLLUP_EVENTS_TRIGGER: (
+            f"CREATE TRIGGER IF NOT EXISTS {_ROLLUP_EVENTS_TRIGGER} "
+            "AFTER DELETE ON surfacing_events FOR EACH ROW "
+            "WHEN OLD.arm IS NULL OR OLD.arm = 'shown' OR OLD.arm = 'withheld' BEGIN "
+            + _rollup_upsert(
+                "event",
+                "OLD.tool",
+                "CASE WHEN OLD.arm = 'withheld' THEN 'withheld' ELSE 'shown' END",
+                "OLD.created_at",
+            )
+            + " END"
+        ),
+        _ROLLUP_OPPORTUNITIES_TRIGGER: (
+            f"CREATE TRIGGER IF NOT EXISTS {_ROLLUP_OPPORTUNITIES_TRIGGER} "
+            "AFTER DELETE ON surfacing_opportunities FOR EACH ROW BEGIN "
+            + _rollup_upsert(
+                "opportunity", "OLD.tool", "COALESCE(OLD.gate_decision, '')", "OLD.created_at"
+            )
+            + " END"
+        ),
+        _ROLLUP_FEEDBACK_TRIGGER: (
+            f"CREATE TRIGGER IF NOT EXISTS {_ROLLUP_FEEDBACK_TRIGGER} "
+            "AFTER DELETE ON surfacing_feedback FOR EACH ROW BEGIN "
+            + _rollup_upsert("rating", rating_tool, "COALESCE(OLD.rating, '')", "OLD.created_at")
+            + " END"
+        ),
+    }
+
+
+_ROLLUP_TRIGGER_DDLS = _rollup_trigger_ddls()
+# What SQLite keeps in ``sqlite_master.sql``: the statement as written, minus
+# ``IF NOT EXISTS``.
+_ROLLUP_EXPECTED_SQL = {
+    _ROLLUP_META_TABLE: _ROLLUP_META_CREATE.replace(
+        "CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1
+    ),
+    _ROLLUP_TABLE: _ROLLUP_CREATE.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1),
+    **{
+        name: ddl.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+        for name, ddl in _ROLLUP_TRIGGER_DDLS.items()
+    },
+}
+
+
+def _rollup_marker_valid(key: str, value: object) -> bool:
+    if key == _ROLLUP_LOST_KEY:
+        # The only two values the installer writes: a count is never known.
+        return value in ("0", _ROLLUP_LOST_UNKNOWN)
+    return _finite_float(value) is not None
+
+
+def _surfacing_rollup_state(
+    db: sqlite3.Connection,
+) -> tuple[set[str], dict[str, object], set[str]]:
+    """``(objects, markers, foreign)`` for the rollup's tables, triggers and markers.
+
+    An object counts only when its stored SQL is exactly what
+    :func:`_install_surfacing_rollup` creates; ``foreign`` names the ones that
+    carry the name but are not this version's (renaming a source table also
+    rewrites its trigger, so that lands here too). Markers are read from this
+    version's meta table only, with ``text_factory = bytes`` so a value that is
+    not valid UTF-8 reads as invalid rather than failing the read.
+
+    SQLite matches these names without regard to ASCII case, so a table
+    renamed to ``SURFACING_ROLLUP`` still occupies the rollup's name: names
+    are compared lowercased, and renaming rewrites the stored SQL, so such an
+    object lands in ``foreign``.
+    """
+    names = tuple(_ROLLUP_EXPECTED_SQL)
+    placeholders = ", ".join("?" for _ in names)
+    objects: set[str] = set()
+    foreign: set[str] = set()
+    for name, sql in db.execute(
+        f"SELECT lower(name), sql FROM sqlite_master WHERE type IN ('table', 'trigger') "
+        f"AND lower(name) IN ({placeholders})",
+        names,
+    ):
+        name = str(name)
+        if sql == _ROLLUP_EXPECTED_SQL[name]:
+            objects.add(name)
+        else:
+            foreign.add(name)
+    markers: dict[str, object] = {}
+    if _ROLLUP_META_TABLE in objects:
+        previous = db.text_factory
+        db.text_factory = bytes
+        try:
+            rows = db.execute(
+                f"SELECT key, value FROM {_ROLLUP_META_TABLE} WHERE key IN (?, ?, ?)",
+                _ROLLUP_MARKER_KEYS,
+            ).fetchall()
+        finally:
+            db.text_factory = previous
+        markers = {str(_decoded(key)): _decoded(value) for key, value in rows}
+    return objects, markers, foreign
+
+
+def _surfacing_rollup_whole(objects: set[str], markers: dict[str, object]) -> bool:
+    """Whether every object and marker is there, valid and consistent.
+
+    A recorded loss count is written only by a first installation, which
+    writes one timestamp as both the installation time and the start of the
+    complete history; any other pairing was not written by STM.
+    """
+    if not set(_ROLLUP_EXPECTED_SQL) <= objects:
+        return False
+    if not all(_rollup_marker_valid(key, markers.get(key)) for key in _ROLLUP_MARKER_KEYS):
+        return False
+    if _lost_count(markers.get(_ROLLUP_LOST_KEY)) is not None:
+        return markers.get(_ROLLUP_INSTALLED_KEY) == markers.get(_ROLLUP_COMPLETE_FROM_KEY)
+    return True
+
+
+def _install_surfacing_rollup(db: sqlite3.Connection, *, fresh_file: bool) -> None:
+    """Create or repair the rollup inside :func:`_migrate`'s ``BEGIN IMMEDIATE``.
+
+    *fresh_file* is whether the file carried none of ``_SCHEMA``'s tables when
+    the migration began. Three cases, by what is already there:
+
+    - nothing of the rollup: a first installation. The loss is ``0`` on a fresh
+      file and unknown otherwise; the history is complete from now.
+    - everything, valid: nothing to do.
+    - anything in between: the loss becomes unknown and the history is
+      complete only from now; a valid installation time is kept. The triggers
+      are dropped first — renaming a table they write into would rewrite them —
+      and a table that is not this version's is renamed aside
+      (``<name>_replaced_<ms>``), its rows kept but no longer read.
+    """
+    objects, markers, foreign = _surfacing_rollup_state(db)
+    if _surfacing_rollup_whole(objects, markers):
+        return
+    now = str(time.time())
+    trace = bool(objects or markers or foreign)
+    for trigger in _ROLLUP_TRIGGERS:
+        db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    stamp = int(time.time() * 1000)
+    for table in (_ROLLUP_TABLE, _ROLLUP_META_TABLE):
+        if table in foreign:
+            db.execute(f"ALTER TABLE {table} RENAME TO {table}_replaced_{stamp}")
+    lost_value = "0" if fresh_file and not trace else _ROLLUP_LOST_UNKNOWN
+    db.execute(_ROLLUP_META_CREATE)
+    db.execute(_ROLLUP_CREATE)
+    for ddl in _ROLLUP_TRIGGER_DDLS.values():
+        db.execute(ddl)
+    installed = markers.get(_ROLLUP_INSTALLED_KEY)
+    values = {
+        _ROLLUP_INSTALLED_KEY: str(installed) if _finite_float(installed) is not None else now,
+        _ROLLUP_LOST_KEY: lost_value,
+        _ROLLUP_COMPLETE_FROM_KEY: now,
+    }
+    db.executemany(
+        f"INSERT INTO {_ROLLUP_META_TABLE} (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        list(values.items()),
+    )
+
+
 # Fault kinds accepted by ``record_fault``. Mirrors the degraded-dependency
 # subset of the in-memory observability taxonomy: ``FAULT_SKIP_REASONS``
 # (``memtomem_stm.surfacing.observability``) plus the two error outcomes.
@@ -348,6 +618,12 @@ def _relax_surfacing_events_query_notnull(db: sqlite3.Connection) -> None:
         # the table genuinely doesn't have a `query` column on some future
         # variant) — nothing to migrate.
         return
+    # The rollup's feedback trigger names ``surfacing_events``, so SQLite would
+    # refuse the rename below while the table is gone. A file mixing a legacy
+    # event table with rollup triggers dropped them here; the installer that
+    # runs next sees them missing and repairs with the loss unknown (#1650).
+    for trigger in _ROLLUP_TRIGGERS:
+        db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     for statement in (
         """
         CREATE TABLE surfacing_events__migrate_352 (
@@ -452,6 +728,18 @@ def _migrate(db: sqlite3.Connection) -> None:
     """
     db.execute("BEGIN IMMEDIATE")
     try:
+        # Probed before the schema creates anything: whether surfacing ever
+        # wrote to this file decides what the rollup can claim was lost.
+        # Lowercased, as SQLite resolves table names without regard to case.
+        placeholders = ", ".join("?" for _ in _REQUIRED_TABLES)
+        fresh_file = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                f"AND lower(name) IN ({placeholders})",
+                _REQUIRED_TABLES,
+            ).fetchone()
+            is None
+        )
         for statement in _schema_statements(_SCHEMA):
             db.execute(statement)
         _relax_surfacing_events_query_notnull(db)
@@ -459,6 +747,9 @@ def _migrate(db: sqlite3.Connection) -> None:
         # Must stay after the relax migration — see its docstring.
         _add_missing_columns(db, "surfacing_events", _EVENTS_ADDED_COLUMNS)
         _add_missing_columns(db, "surfacing_opportunities", _OPPORTUNITIES_ADDED_COLUMNS)
+        # After the column migrations (the event trigger reads ``arm``) and in
+        # the same transaction, before any purge can run (#1650).
+        _install_surfacing_rollup(db, fresh_file=fresh_file)
         db.execute(
             "INSERT OR IGNORE INTO stm_meta (name, value) VALUES (?, ?)",
             (_HMAC_KEY_NAME, secrets.token_bytes(KEY_BYTES)),
@@ -643,7 +934,160 @@ def load_hmac_key(db_path: Path) -> bytes:
         db.close()
 
 
-def read_surfacing_summary(db_path: Path, tool: str | None = None) -> dict[str, object]:
+def _grouped_counts(
+    db: sqlite3.Connection, sql: str, params: Sequence[object]
+) -> list[tuple[object, int]]:
+    """``(value, count)`` rows, with TEXT that is not valid UTF-8 read as ``None``.
+
+    ``text_factory`` applies to TEXT values only, so a BLOB still arrives as
+    ``bytes``. Neither ``None`` nor ``bytes`` is in a vocabulary, so both fold
+    to ``other`` instead of failing the fetch — the rollup keeps such a value
+    for good once it is purged.
+    """
+    previous = db.text_factory
+    db.text_factory = _decoded
+    try:
+        rows = db.execute(sql, params).fetchall()
+    finally:
+        db.text_factory = previous
+    return [(value, int(count)) for value, count in rows]
+
+
+def _read_surfacing_counts(
+    db: sqlite3.Connection,
+    summary: dict[str, object],
+    tables: set[str],
+    tool: str | None,
+    *,
+    all_time: bool,
+) -> None:
+    """Fill the event, opportunity and rating counts of *summary*.
+
+    Retained rows always; with *all_time*, plus the rollup's buckets (#1650),
+    which the caller has checked are whole. Buckets without a tool
+    (``tool_known = 0``) count unfiltered only, as a NULL tool or a failed
+    join does in the retained half.
+    """
+    params: list[object] = []
+    where = ""
+    if tool is not None:
+        where = " WHERE tool = ?"
+        params.append(tool)
+    rolled_where = " AND tool_known = 1 AND tool = ?" if tool is not None else ""
+    # Read-only opener, so a DB the running version has not migrated yet
+    # may lack the ``arm`` column; without it no row was ever withheld.
+    event_columns = {
+        str(row[1]) for row in db.execute("PRAGMA table_info('surfacing_events')").fetchall()
+    }
+    shown_where = where
+    withheld = 0
+    if "arm" in event_columns:
+        shown_where = f"{where} AND {_SHOWN_EVENT}" if where else f" WHERE {_SHOWN_EVENT}"
+        withheld_where = f"{where} AND arm = 'withheld'" if where else " WHERE arm = 'withheld'"
+        withheld = int(
+            db.execute(f"SELECT COUNT(*) FROM surfacing_events{withheld_where}", params).fetchone()[
+                0
+            ]
+        )
+    shown = int(
+        db.execute(f"SELECT COUNT(*) FROM surfacing_events{shown_where}", params).fetchone()[0]
+    )
+    if all_time:
+        rolled_events = dict(
+            _grouped_counts(
+                db,
+                f"SELECT value, TOTAL(count) FROM {_ROLLUP_TABLE} "
+                f"WHERE kind = 'event'{rolled_where} GROUP BY value",
+                params,
+            )
+        )
+        shown += rolled_events.get("shown", 0)
+        withheld += rolled_events.get("withheld", 0)
+    summary["events_total"] = shown
+    summary["withheld_total"] = withheld
+    if all_time:
+        # A tool counts once whether its shown events are retained, rolled up
+        # or both; ``COUNT(DISTINCT)`` and ``UNION`` both leave NULL out.
+        retained_tools = (
+            f"{shown_where} AND tool IS NOT NULL" if shown_where else " WHERE tool IS NOT NULL"
+        )
+        summary["distinct_tools"] = db.execute(
+            f"SELECT COUNT(*) FROM (SELECT tool FROM surfacing_events{retained_tools} "
+            f"UNION SELECT tool FROM {_ROLLUP_TABLE} WHERE kind = 'event' "
+            f"AND value = 'shown' AND count > 0{rolled_where} AND tool_known = 1)",
+            [*params, *params],
+        ).fetchone()[0]
+    else:
+        summary["distinct_tools"] = db.execute(
+            f"SELECT COUNT(DISTINCT tool) FROM surfacing_events{shown_where}", params
+        ).fetchone()[0]
+
+    rolled_opportunities: list[tuple[object, int]] = []
+    rolled_ratings: list[tuple[object, int]] = []
+    if all_time:
+        rolled_opportunities = _grouped_counts(
+            db,
+            f"SELECT value, TOTAL(count) FROM {_ROLLUP_TABLE} "
+            f"WHERE kind = 'opportunity'{rolled_where} GROUP BY value",
+            params,
+        )
+        rolled_ratings = _grouped_counts(
+            db,
+            f"SELECT value, TOTAL(count) FROM {_ROLLUP_TABLE} "
+            f"WHERE kind = 'rating'{rolled_where} GROUP BY value",
+            params,
+        )
+
+    if "surfacing_opportunities" in tables or rolled_opportunities:
+        decision_rows: list[tuple[object, int]] = []
+        if "surfacing_opportunities" in tables:
+            decision_rows = _grouped_counts(
+                db,
+                f"SELECT gate_decision, COUNT(*) FROM surfacing_opportunities{where} "
+                "GROUP BY gate_decision",
+                params,
+            )
+        decisions = _fold_unrecognized(
+            [*decision_rows, *rolled_opportunities], _known_gate_decision
+        )
+        summary["opportunity_decisions"] = decisions
+        summary["opportunities_total"] = sum(decisions.values())
+
+    if "surfacing_feedback" in tables or rolled_ratings:
+        rating_rows: list[tuple[object, int]] = []
+        if "surfacing_feedback" in tables:
+            if tool is not None:
+                rating_rows = _grouped_counts(
+                    db,
+                    "SELECT f.rating, COUNT(*) FROM surfacing_feedback f "
+                    "JOIN surfacing_events e ON f.surfacing_id = e.id "
+                    "WHERE e.tool = ? GROUP BY f.rating",
+                    (tool,),
+                )
+            else:
+                rating_rows = _grouped_counts(
+                    db, "SELECT rating, COUNT(*) FROM surfacing_feedback GROUP BY rating", ()
+                )
+        distribution = _fold_unrecognized([*rating_rows, *rolled_ratings], _known_rating)
+        summary["rating_distribution"] = distribution
+        summary["total_feedback"] = sum(distribution.values())
+
+    if all_time:
+        earliest = db.execute(
+            f"SELECT MIN(first_at) FROM (SELECT MIN({_finite_total_or_null('created_at')}) "
+            f"AS first_at FROM surfacing_events{shown_where} "
+            f"UNION ALL SELECT MIN(min_created_at) FROM {_ROLLUP_TABLE} "
+            f"WHERE kind = 'event' AND value = 'shown'{rolled_where})",
+            [*params, *params],
+        ).fetchone()[0]
+        rollup = summary.get("rollup")
+        if isinstance(rollup, dict):
+            rollup["earliest_created_at"] = float(earliest) if earliest is not None else None
+
+
+def read_surfacing_summary(
+    db_path: Path, tool: str | None = None, *, all_time: bool = False
+) -> dict[str, object]:
     """Read surfacing event + feedback aggregates read-only from disk.
 
     Like :func:`inspect_feedback_db`, opens the DB read-only via ``?mode=ro``
@@ -661,7 +1105,18 @@ def read_surfacing_summary(db_path: Path, tool: str | None = None) -> dict[str, 
     ``arm`` column existed is probed first and every row counts as shown.
     ``opportunities_total`` / ``opportunity_decisions`` read the opportunity
     log when the file has one. A gate decision or rating STM does not write is
-    counted under ``other`` (``_fold_unrecognized``).
+    counted under ``other`` (``_fold_unrecognized``), and so is one that is
+    not valid UTF-8.
+
+    ``scope`` is ``"retained"``, or ``"all_time"`` when *all_time* is set: then
+    the event, opportunity and rating counts are the retained rows plus
+    ``surfacing_rollup`` (#1650), and a ``rollup`` key describes coverage:
+    ``installed``, ``installed_at``, ``complete_from``, ``lost_before_install``
+    (``None`` when unknown), ``earliest_created_at`` (the earliest counted
+    shown event) and ``incomplete_before`` — set whenever the loss is not known
+    to be zero, whatever the filter. While the rollup is not installed whole,
+    those counts stay at zero (there is no fallback to the retained rows); the
+    fault and diagnostic signals keep their 7-day window in both scopes.
     """
     summary: dict[str, object] = {
         "path": str(db_path),
@@ -684,7 +1139,18 @@ def read_surfacing_summary(db_path: Path, tool: str | None = None) -> dict[str, 
         "diagnostics_recovery_supported": True,
         "diagnostics_window_days": _FAULT_SUMMARY_WINDOW_DAYS,
         "error": None,
+        "scope": "all_time" if all_time else "retained",
     }
+    rollup: dict[str, object] = {
+        "installed": False,
+        "installed_at": None,
+        "complete_from": None,
+        "lost_before_install": None,
+        "earliest_created_at": None,
+        "incomplete_before": None,
+    }
+    if all_time:
+        summary["rollup"] = rollup
     try:
         resolved, exists = _locate_db(db_path)
     except (OSError, RuntimeError) as exc:
@@ -701,6 +1167,11 @@ def read_surfacing_summary(db_path: Path, tool: str | None = None) -> dict[str, 
         return summary
 
     try:
+        if all_time:
+            # One read transaction from the rollup check to the last count, so a
+            # purge or an installation committed meanwhile is seen whole or not
+            # at all.
+            db.execute("BEGIN")
         tables = {
             row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -724,61 +1195,42 @@ def read_surfacing_summary(db_path: Path, tool: str | None = None) -> dict[str, 
             summary["diagnostics_recovery_supported"] = recovery_supported
             summary["faults_recovery_supported"] = recovery_supported
 
+        rollup_whole = False
+        if all_time:
+            # The installer's own test, so a state it would repair never reads
+            # as installed.
+            objects, markers, _ = _surfacing_rollup_state(db)
+            installed_at = _finite_float(markers.get(_ROLLUP_INSTALLED_KEY))
+            complete_from = _finite_float(markers.get(_ROLLUP_COMPLETE_FROM_KEY))
+            rollup_whole = (
+                _surfacing_rollup_whole(objects, markers)
+                and installed_at is not None
+                and complete_from is not None
+            )
+            if rollup_whole:
+                lost = _lost_count(markers.get(_ROLLUP_LOST_KEY))
+                rollup.update(
+                    {
+                        "installed": True,
+                        "installed_at": installed_at,
+                        "complete_from": complete_from,
+                        "lost_before_install": lost,
+                        # The lost rows' tools and dates are unknown, so
+                        # neither the filter nor the counted rows rule them out.
+                        "incomplete_before": complete_from if lost != 0 else None,
+                    }
+                )
+
         if tool is not None and has_lone_surrogate(tool):
             # Cannot be bound as a SQLite parameter and can never match a stored
             # row, so report empty-but-available rather than raising.
             summary["available"] = True
             return summary
 
-        params: list[object] = []
-        where = ""
-        if tool is not None:
-            where = " WHERE tool = ?"
-            params.append(tool)
-        # Read-only opener, so a DB the running version has not migrated yet
-        # may lack the ``arm`` column; without it no row was ever withheld.
-        event_columns = {
-            str(row[1]) for row in db.execute("PRAGMA table_info('surfacing_events')").fetchall()
-        }
-        shown_where = where
-        if "arm" in event_columns:
-            shown_where = f"{where} AND {_SHOWN_EVENT}" if where else f" WHERE {_SHOWN_EVENT}"
-            withheld_where = f"{where} AND arm = 'withheld'" if where else " WHERE arm = 'withheld'"
-            summary["withheld_total"] = db.execute(
-                f"SELECT COUNT(*) FROM surfacing_events{withheld_where}", params
-            ).fetchone()[0]
-        summary["events_total"] = db.execute(
-            f"SELECT COUNT(*) FROM surfacing_events{shown_where}", params
-        ).fetchone()[0]
-        summary["distinct_tools"] = db.execute(
-            f"SELECT COUNT(DISTINCT tool) FROM surfacing_events{shown_where}", params
-        ).fetchone()[0]
-
-        if "surfacing_opportunities" in tables:
-            decision_rows = db.execute(
-                "SELECT gate_decision, COUNT(*) FROM surfacing_opportunities"
-                f"{where} GROUP BY gate_decision",
-                params,
-            ).fetchall()
-            decisions = _fold_unrecognized(decision_rows, _known_gate_decision)
-            summary["opportunity_decisions"] = decisions
-            summary["opportunities_total"] = sum(decisions.values())
-
-        if "surfacing_feedback" in tables:
-            if tool is not None:
-                rating_rows = db.execute(
-                    "SELECT f.rating, COUNT(*) FROM surfacing_feedback f "
-                    "JOIN surfacing_events e ON f.surfacing_id = e.id "
-                    "WHERE e.tool = ? GROUP BY f.rating",
-                    (tool,),
-                ).fetchall()
-            else:
-                rating_rows = db.execute(
-                    "SELECT rating, COUNT(*) FROM surfacing_feedback GROUP BY rating"
-                ).fetchall()
-            distribution = _fold_unrecognized(rating_rows, _known_rating)
-            summary["rating_distribution"] = distribution
-            summary["total_feedback"] = sum(distribution.values())
+        # Without a whole rollup an all-time count would silently be a
+        # retained one, so none is reported; the 7-day signals below still are.
+        if not all_time or rollup_whole:
+            _read_surfacing_counts(db, summary, tables, tool, all_time=all_time)
 
         # Fault counters (durable degraded-dependency signal). Guarded on
         # table presence like ``surfacing_feedback`` above: a DB last written

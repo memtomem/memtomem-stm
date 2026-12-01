@@ -26,6 +26,7 @@ from memtomem_stm.config import STMConfig, stm_config_for_cli
 from memtomem_stm.proxy.config import (
     ProxyConfig,
     collect_proxy_env_overrides,
+    draft_upstream_servers,
     env_var_hint_for_validation_error,
 )
 from memtomem_stm.server import _apply_proxy_file_config
@@ -411,12 +412,9 @@ class TestCompletionSourceIsInert:
 
         assert config.proxy.upstream_servers["fake"].prefix == "init"
 
-    def test_an_empty_config_path_is_honored_not_replaced_by_the_default(
-        self, tmp_path, monkeypatch
-    ):
-        """``config_path=""`` resolves to ``Path(".")`` at runtime. Treating it
-        as absent would complete a server out of the default file, which the
-        running config does not name."""
+    def test_an_empty_env_config_path_completes_from_the_default_file(self, tmp_path, monkeypatch):
+        """An empty ``CONFIG_PATH`` reads as unset (#1624): the running config
+        names the default file, so completion reads that file too."""
         default_home = tmp_path / "home"
         (default_home / ".memtomem").mkdir(parents=True)
         (default_home / ".memtomem" / "stm_proxy.json").write_text(
@@ -426,8 +424,26 @@ class TestCompletionSourceIsInert:
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", "")
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__COMMAND", "env-server")
 
+        server = STMConfig().proxy.upstream_servers["fake"]
+
+        assert (server.prefix, server.command) == ("fk", "env-server")
+
+    def test_an_empty_init_config_path_is_honored_not_replaced_by_the_default(
+        self, tmp_path, monkeypatch
+    ):
+        """An init ``config_path=""`` resolves to ``Path(".")``. Treating it as
+        absent would complete a server out of the default file, which the
+        running config does not name."""
+        default_home = tmp_path / "home"
+        (default_home / ".memtomem").mkdir(parents=True)
+        (default_home / ".memtomem" / "stm_proxy.json").write_text(
+            json.dumps({"upstream_servers": {"fake": FILE_SERVER}}), encoding="utf-8"
+        )
+        set_home(monkeypatch, default_home)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__COMMAND", "env-server")
+
         with pytest.raises(ValidationError):
-            STMConfig()
+            STMConfig(proxy={"config_path": ""})  # type: ignore[arg-type]
 
     def test_the_default_path_is_used_when_no_config_path_is_set(self, tmp_path, monkeypatch):
         """The positive control for the case above — without it, that test
@@ -659,3 +675,39 @@ class TestLogStmConfigFailure:
         assert record.getMessage() == (
             "invalid MEMTOMEM_STM_* configuration while resolving hook runtime policy"
         )
+
+
+class TestDraftUpstreamServers:
+    """``draft_upstream_servers`` stands in for a config not yet written (#1604)."""
+
+    ENV = "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__COMMAND"
+
+    def test_a_draft_completes_an_override_for_its_own_absent_path(self, tmp_path, monkeypatch):
+        absent = tmp_path / "absent.json"
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with draft_upstream_servers(absent, {"fake": FILE_SERVER}):
+            server = stm_config_for_cli(absent).proxy.upstream_servers["fake"]
+
+        assert server.command == "env-server"
+        assert server.prefix == "fk"
+
+    def test_a_draft_does_not_replace_another_paths_file(self, tmp_path, monkeypatch):
+        other = write_config(tmp_path, {"fake": {**FILE_SERVER, "prefix": "fromfile"}})
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with draft_upstream_servers(tmp_path / "absent.json", {"fake": FILE_SERVER}):
+            server = stm_config_for_cli(other).proxy.upstream_servers["fake"]
+
+        assert server.prefix == "fromfile"
+
+    def test_the_draft_is_gone_after_the_block(self, tmp_path, monkeypatch):
+        absent = tmp_path / "absent.json"
+        monkeypatch.setenv(self.ENV, "env-server")
+
+        with pytest.raises(RuntimeError):
+            with draft_upstream_servers(absent, {"fake": FILE_SERVER}):
+                raise RuntimeError("leaves the block by an exception")
+
+        with pytest.raises(ValidationError, match="prefix"):
+            stm_config_for_cli(absent)

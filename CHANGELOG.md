@@ -13,6 +13,48 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `tool_relevance.ranker` (default `bm25`, the only implementation so far)
+  selects the tool-relevance ranking implementation from a registry. The proxy
+  constructs its ranker through that registry by the configured name;
+  `mms selection replay` goes through the same registry but always asks for
+  `bm25`. Each implementation stamps its own `ranker_version` values. With the
+  default, every selection record and stamp is unchanged. This is the seam a
+  learned ranker would plug into, so that going back to BM25 is a config edit,
+  unless the environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`,
+  or the JSON block variables), which overrides the file (part of #469).
+- `mms try` runs a local issue thread through direct MCP and through STM, verifies
+  its decision and evidence, and reports text sizes including follow-ups.
+- A single-server guided import previews the destination and prefix, asks for
+  confirmation in a terminal, then prints
+  client-specific registration, a first lookup, verification and rollback.
+- `mms stats --all-time` now covers the **Surfacing** counts too: surfaced and
+  withheld events, distinct tools, opportunities and feedback ratings include
+  the rows that `surfacing.stats_retention_days` purged, through a
+  never-pruned `surfacing_rollup` table fed by database triggers on
+  `surfacing_events`, `surfacing_opportunities` and `surfacing_feedback`. Fault
+  and diagnostic lines keep their 7-day window. Rows purged before the rollup
+  was installed cannot be counted; on a feedback DB surfacing had already
+  written to, a **Possibly incomplete before** line gives the installation
+  time. (#1650)
+  **Behavior change**: the first time this version's surfacing feedback store
+  opens `stm_feedback.db` (MCP server or daemon, when they persist surfacing
+  data) it adds `surfacing_rollup`, `surfacing_rollup_meta` and three
+  triggers; reverting does not remove them, and older versions keep feeding
+  the rollup through the triggers. To reset the history, delete from the
+  three tables before `surfacing_rollup` in one transaction (recipe in
+  `docs/cli.md`); never drop `surfacing_rollup` while the triggers exist.
+  `--json` gains `surfacing_scope` and `surfacing.scope`. A stored rating or
+  gate decision that is not valid UTF-8 now counts under `other` instead of
+  making the surfacing summary unreadable.
+- `mms stats --week` shows per-tool activity for the last seven UTC dates and
+  native hook observations. With read telemetry enabled, successful selective
+  follow-ups now increment a local daily per-tool count.
+- `mms init --help` and `mms register --help` now describe where `init` looks
+  for servers and mark `--mcp` as the older flag; `docs/cli.md` matches, and
+  its scripting examples use `--client`. (#1554)
+  **Behavior change**: the `--help` text changed; the command options,
+  defaults and behavior did not.
+
 - The Toolgraph policy gateway guide adds a section on giving each agent role
   its own tool set: one bundle, config file and STM registration per role. It
   says that the registration, not the caller, carries the role, and which STM
@@ -131,6 +173,122 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms selection replay` no longer blocks when `--dataset` or the telemetry log
+  (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
+  #1649). With a FIFO that had no writer, replay did not return;
+  `mms selection feedback` reads the log through the same reader.
+  **Behavior change**: such a path is now refused when the dataset or log
+  reader reaches it. Replay exits 1 with
+  `cannot read dataset: <name>: [Errno 22] not a regular file` or
+  `cannot read telemetry: <name>: [Errno 22] not a regular file`, and feedback
+  reports `log_unreadable`. A device used to be read; it is now refused without
+  being opened. A directory given as `--dataset` or `--log` is unchanged: Click
+  rejects it with exit 2 before either reader runs. These two readers now use
+  the same regular-file read as the Toolgraph bundle loader (#1622) and the
+  proxy config loader (#1638).
+- A proxy config path that the OS cannot examine now loads as unreadable
+  instead of stopping the server (issue #1638). A symlink loop in the path
+  (`RuntimeError`, Python 3.12) or a directory without search permission
+  (`PermissionError`, Python 3.12 and 3.13) escaped the loader, so the server
+  did not start. The failure is now reported like a file that cannot be read:
+  the server starts on env/default config and `stm_proxy_health` names the
+  exception class. The loader now asks the OS about the path as written and
+  resolves it only to name it in log lines, and reads only a regular file: a
+  FIFO or device at the config path is refused as unreadable instead of
+  blocking that read, as the policy bundle already was (#1622).
+  `mms config validate` reads the path the same way, so it no longer passes a
+  spelling the server treats as missing or unreadable.
+  **Behavior change**: where these layouts did not escape — the loop on Python
+  3.13, both on 3.14 — they used to read as a missing file, and now read as
+  unreadable, so commands that use the shared loader report a config error
+  instead of using defaults. A path like `loop/../proxy.json`,
+  `file/../proxy.json` or `missing/../proxy.json` used to load the `proxy.json`
+  next to it, and now reads as unreadable or missing, which is what the OS
+  reports for it; `mms config validate` now reports such a path as `missing` or
+  `invalid` (exit 1) instead of validating the sibling. A config path naming a
+  FIFO used to block the config load at startup and on reload, and
+  `mms config validate`; those now read it as unreadable, and a running server
+  keeps its last good config. A running server's config reload now follows the
+  configured path, so a symlink retargeted after startup is reloaded, where it
+  used to keep reading the file it resolved to at startup. The
+  `stm_proxy_health` warning now reads `proxy config file could not be loaded`.
+  Not changed: when a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*`
+  variable is set, the settings parse reads the file once more on its own, and a
+  FIFO there still blocks startup; and the checks `mms` commands make on the
+  path themselves (before the shared loader runs), so a looped path can still
+  stop such a command on Python 3.12.
+- Upstream connection setup no longer turns a `KeyboardInterrupt` or
+  `SystemExit` raised while a cancelled setup is unwound into a connection
+  error; it propagates, as it already does when a connection is closed
+  (#1643, issue #1617).
+  **Behavior change**: when an upstream's transport cancels the connection
+  setup before it completes and unwinding it raises a `KeyboardInterrupt` or
+  `SystemExit` (bare or inside an exception group), that error now propagates
+  out of `start()` or the reconnect instead of being handled as that server's
+  connection failure (recorded as a failed server by `start()`, a failed
+  reconnect otherwise). A setup that fails with its own error still raises
+  that error.
+- A Toolgraph policy bundle path that names a FIFO, a device or another
+  non-regular file is now refused instead of read (issue #1622). With a FIFO
+  that had no writer, strict startup, `mms gateway status` and
+  `mms gateway explain` blocked and did not return, while `gateway mode strict`
+  warned that strict mode would refuse to start.
+  **Behavior change**: such a path is now rejected like an unreadable bundle.
+  Strict refuses to start (and withholds every tool on a live reload), review
+  degrades, `gateway status` reports it invalid, and `gateway explain` fails
+  with `bundle_unreadable`. The message reads
+  `cannot read policy bundle <path>: [Errno 22] not a regular file`. A device
+  such as `/dev/null` used to be read and then rejected as malformed JSON; it is
+  now refused without being opened.
+- An empty `MEMTOMEM_STM_PROXY__CONFIG_PATH` now reads as unset in the server
+  too, as it already did in `mms` (issue #1624). Settings used to turn it into
+  the working directory, so the server never loaded the file that `mms add`,
+  `mms gateway mode --apply` and the other commands write. The same holds for
+  `"config_path": ""` in a `MEMTOMEM_STM_PROXY` payload. A `--config ""` flag
+  and a `config_path` stored in the config file are unchanged.
+  **Behavior change**: a server started with the empty value used to try the
+  working directory, log `IsADirectoryError` and start without a config file.
+  It now looks for `~/.memtomem/stm_proxy.json` instead. When that file is
+  missing or does not load, startup continues as it did before without a file.
+  A settings validation failure still stops startup before the main file load
+  (upstream-server completion may already have read the file by then).
+- Commands that write `stm_proxy.json` no longer write while the bare
+  `MEMTOMEM_STM_PROXY` variable is rejected (not valid JSON, a JSON value other
+  than an object or `null`, or nested too deeply), and `mms stats` reports
+  that state (issue #1596). A rejected block is dropped whole, with any
+  `config_path` it named, so `add` and `remove` wrote the default file and exited 0.
+  **Behavior change**: `add`, `init`, `remove`, `surfacing <name> on|off`,
+  `prune` and `eject` (except `--dry-run`), `tune` (preview and `--apply`),
+  `gateway mode --apply` and `project route --apply` exit 1 with
+  `config_env_rejected` (in the `--json` envelope where the command has one),
+  with or without `--config`, and write nothing. `init --resume` on an existing
+  file and `eject --keep`, which never write `stm_proxy.json`, still run when
+  `--config` names the file. `stats` reports `config_status: "env_rejected"`.
+- `mms doctor --measure-ltm` now names, when it finds no daemon route, every
+  variable in its environment that sets each `use_daemon` setting it offers
+  (`hook.use_daemon`, `surfacing.use_daemon`), and a `null` block that hides
+  them (issue #1565).
+  Following the old advice could change nothing: a `MEMTOMEM_STM_SURFACING=null`
+  hides the flat variable it asked to export, and a flat `false` outranks an
+  edited `MEMTOMEM_STM_HOOK` payload.
+  **Behavior change**: in the `ltm measurement` row's next action, each
+  `use_daemon` alternative reads `set <block>.use_daemon to true in <names>`,
+  on every platform. That replaces `export
+  MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
+  true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
+  It adds `remove <names> from the environment (its null hides every …__*
+  variable; removing it applies them), then` when a `null` block hides them
+  (with several case spellings of the block variable: `(together they resolve
+  to null, which hides every …__* variable; removing them all applies those
+  variables)`, issue #1640), and names the block's payload (`every spelling of
+  the use_daemon key in <name>`) only when the spelling of the block variable
+  that settings keeps holds the key. That payload clause is the last item of the
+  same list as the flat variable names, joined with one final `and` (issue
+  #1640). Without `--config` it ends in
+  ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
+  `docs/cli.md` says so. When doctor's build of the registered hook command fails,
+  the row names that build and the `env_overrides` row instead of offering
+  `hook.use_daemon`.
 - `mms gateway mode --apply` now says when the environment overrides what it
   wrote (issue #1592). It reads the configuration the way the server starts,
   with the command's own `MEMTOMEM_STM_*` values, and checks the strict bundle
@@ -145,6 +303,39 @@ changes inline only. See the deprecation policy in
   `mode` warns that overrides and the bundle were not checked, instead of
   checking the written path. A bundle path with an unknown `~user` no longer
   ends in a traceback after the write.
+- The `mms gateway mode` preview (without `--apply`) now says when the
+  environment sets a field it shows or writes (issue #1614): `exposure.profile`,
+  `toolgraph.query_profile`, `toolgraph.enabled`, `toolgraph.source`,
+  `toolgraph.bundle_path` or `toolgraph.agent_id`.
+  Those values take precedence over the file, so the preview could show a
+  profile or bundle path the server would not use. The names come from the
+  environment alone; the preview still does not read the config back or check
+  the bundle.
+  **Behavior change**: in that case stderr has one more line,
+  `Warning: the environment sets <fields>, which this command shows or writes; …`.
+  With `--config`, a `MEMTOMEM_STM_PROXY` payload that is malformed, or decodes
+  to a non-object value other than `null`, now also gets the existing
+  `Ignoring … MEMTOMEM_STM_PROXY payload` warning, which until now only a
+  preview without `--config` printed. Stdout and the exit
+  code are unchanged.
+- `mms gateway mode --apply` now warns about a `toolgraph.query_profile` /
+  `exposure.profile` mismatch under `review` and `explore` too, where
+  `gateway status` already reported the bundle invalid (issue #1613). The
+  warning says the bundle is not adopted: a server starting with that
+  configuration runs without a Toolgraph bundle policy (once the proxy is
+  enabled, when `enabled` is false), and a running one that reloads into the
+  same mismatch keeps its previous bundle snapshot only if it has one. Showing
+  the publish target no longer adds a `stat()` of the bundle path under the
+  config write lock; under `strict` the startup check makes at most one
+  (issue #1607).
+  **Behavior change**: under `strict`, a directory at the bundle path reads
+  `<path> is a directory; toolgraph.bundle_path must name a policy bundle
+  file; strict mode will refuse to start …` instead of `no usable policy bundle
+  file at <path>`, and the `Applied` line no longer asks to publish there. A
+  bundle path with an unknown `~user` is no longer named as a publish target.
+  Where the `Applied` line would otherwise name it, `strict`'s refusal names it
+  instead, and under `review` or `explore` a warning says the path cannot be
+  resolved and that no publish target is named.
 - Three JSON reads no longer let a `RecursionError` escape on input nested too
   deeply to decode (#1559, issue #1349): the `mms hook` payload, the tool-graph
   `eligible_tools` reply, and a tool-graph consult-cache row. Python's decoder
@@ -170,6 +361,30 @@ changes inline only. See the deprecation policy in
   calls after such an edit, as it fails startup. A live `server_name_map` or
   `risk_penalty_scale` edit now rebinds the loaded bundle too; while the bundle
   is unchanged and valid, that rebind does not re-read it (#1586).
+- An LTM adapter owner task cancelled while idle now closes its MCP client
+  contexts in its own task, as the upstream owners do. A SIGTERM or SIGINT
+  cancels every task the server started, this owner included, and with a warm
+  stdio LTM child the owner used to exit with the session still open: `stop()`
+  logged `LTM adapter owner task already gone — abandoning open MCP client
+  contexts` and the leaked-child sweep terminated the child. Measured with a
+  real stdio child before the fix, that is what ended it; after it, the log
+  shows the in-task close and the sweep, which still runs, terminates nothing
+  (issue #1571). The close runs with the owner's own cancellation cleared, so
+  anyio 4.16 does not re-raise it from the first cancel scope the close exits.
+  While the close runs, new searches get `no_session` and lifecycle ops are
+  refused at once; an RPC already in flight can fail as a transport error.
+  Once the owner is gone, and unless the adapter is stopping, the next search
+  can start a fresh session. Outside a shutdown the session also closes now:
+  before, an owner cancelled this way left its session serving until the next
+  lifecycle op abandoned it.
+- A proxy configuration that fails validation beside a very long
+  `MEMTOMEM_STM_PROXY__…` variable name no longer ends `mms tune` or
+  `mms stats` in a `RecursionError` traceback and, under `--json`, an empty
+  stdout (issue #1595). The hint that names the variable behind a failure
+  walks one level per `__` segment; where that runs out of stack, the failure
+  is now reported without the hint. Reproduced with names of 20,000 and
+  40,000 segments on Python 3.12. Other code that walks a name or a config
+  entry that deep is unchanged.
 - A `MEMTOMEM_STM_*` value whose JSON decodes to more than 100 levels of
   arrays and objects, or nests too deeply for the decoder, is now reported like any other
   value that cannot be decoded, instead of ending `mms` commands with a
@@ -179,9 +394,12 @@ changes inline only. See the deprecation policy in
   the gateway commands read the environment the way the server starts, and the
   first value settings fails on is the too-deep one, they say "nested too
   deeply to parse" and name the candidate variables, never a value.
-  Recursion while settings merges two values that each pass is still not
-  guarded (issue #1595); the pair that issue reports, two values each deeper
-  than the limit, is now refused value by value before any merge. A refused
+  The pair issue #1595 reports, two values each deeper than the limit, is
+  refused value by value before any merge. Recursion while settings merges
+  two sources is still not guarded. It has been reproduced with a very long
+  variable name in the environment that overlaps, level for level, an
+  `_env_file=` or a `proxy=` argument passed in code; the only `proxy=`
+  argument `mms` passes sets `config_path`. A refused
   bare `MEMTOMEM_STM_PROXY` block drops its `config_path` with the rest, so a
   writing command run without `--config` writes the default file, as for any
   other refused block (issue #1596).
@@ -527,9 +745,24 @@ changes inline only. See the deprecation policy in
   text, and a truncation warning in the log; the guard now fires only when
   a block with text loses some or all of it. **Behavior change**: such a
   reply is now delivered without that notice and no longer logs the
-  warning; a reply that really is cut is unchanged. Replies the response
+  warning; a reply that really is cut is unchanged, except that the next
+  entry adds a newline to its joined text, before cleaning, when an empty
+  block sits at the cap. Replies the response
   cache stored with that notice are purged on its first successful open
   after the upgrade (cache key schema v9, issue #1540).
+- An empty text block now shapes the same whether or not the text blocks
+  before it exactly filled `max_upstream_chars` (#1630, issue #1541). Below the
+  cap an empty block was kept and the `"\n"` join gave it a separator; with
+  the cap exactly full it was skipped, so `["abc", ""]` shaped to `abc\n`
+  under a cap of 10 and to `abc` under a cap of 3. It is now kept in both
+  cases; no notice or warning is added, and a block with text after the cap
+  is still cut as before. **Behavior change**: only for a reply whose text
+  blocks reach the cap exactly and continue with an empty block, the joined
+  text, before cleaning, gains one newline per such block, and the sizes
+  recorded and shown from it (`original_chars`, on an upstream error also
+  `compressed_chars`, and the auto-index footer) count them, as they
+  already did below the cap. Rows an unreleased build wrote at cache key
+  schema v9 before this change are not purged.
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`

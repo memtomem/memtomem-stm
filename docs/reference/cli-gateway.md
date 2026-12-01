@@ -14,6 +14,7 @@ server, which lets any entrypoint be registered with an MCP client.
 
 | Command | Purpose |
 |---|---|
+| `mms try` | Try selective compression on a bundled issue thread offline |
 | `mms init` | Guided first-time setup, optional probe, and client registration |
 | `mms register` | Register an existing STM configuration with a client |
 | `mms add` | Add one upstream; supports stdio, SSE, and Streamable HTTP |
@@ -61,18 +62,40 @@ mms gateway explain server::tool
 
 `mode` is preview-only unless `--apply` is present. It aligns
 `exposure.profile` and `toolgraph.query_profile`, enables `source: "bundle"`,
-and leaves bundle publication to `toolgraph policy compile`. `status --json`
-validates and identifies the exact artifact; `explain` shows one qualified
-tool decision without calling the upstream.
+and leaves bundle publication to `toolgraph policy compile`. The preview
+summarizes the proposed mode and bundle settings, with the agent from the file,
+and warns on stderr when `MEMTOMEM_STM_*` values in its environment set a field
+`mode` shows or writes (the two profile fields or `toolgraph.enabled`, `source`,
+`bundle_path`, `agent_id`), since those values take precedence over the file.
+It does not validate those values, the configuration or the bundle.
+`status --json` reports the policy source and switches. Only with
+`toolgraph.enabled` true and `toolgraph.source` `bundle` does it also check the
+bundle, even with the proxy disabled: `valid` is false, with an `error`, when
+the two profile fields differ (this error takes precedence over a path error,
+and the bundle's contents are not read), when the bundle path cannot be
+resolved or read, or when the bundle does not load for the configured agent and
+profile. A valid bundle is identified by `bundle_digest`, `graph_instance_id`
+and `graph_generation`, which appear only with `valid: true`; outside enabled
+bundle mode the report has no `valid` key. `explain` shows one qualified tool
+decision without calling the upstream.
 
 After `--apply`, `mode` reads the configuration the way the server starts and
 warns when `MEMTOMEM_STM_*` values override a field it wrote (the two profile
 fields or `toolgraph.enabled`, `source`, `bundle_path`). It then names no
 publish target. When the resulting configuration is `strict` bundle mode, it
-warns if it finds no usable file at the bundle path or if
-`toolgraph.query_profile` differs from `exposure.profile`, because a server
-would refuse to start; with the proxy disabled the warning says this applies
-once it is enabled. It does not validate the bundle's contents; `status` does.
+warns if it finds no usable file at the bundle path (naming a directory as
+one) or if `toolgraph.query_profile` differs from `exposure.profile`, because
+a server would refuse to start. Under `review` or `explore` bundle mode it
+warns about a profile mismatch too: the bundle is not adopted, so a server
+starting with that configuration runs without a Toolgraph bundle policy, and a
+running one that reloads into the same mismatch keeps its previous bundle
+snapshot only if it has one. With the
+proxy disabled, these warnings say the startup consequence applies once it is
+enabled. A bundle path whose `~user` cannot be resolved is not named as a
+publish target. Outside `strict` the path is only expanded for display, not
+checked. It does not validate the bundle's contents; `status` does when
+Toolgraph is enabled in bundle mode, the two profile fields match and the
+bundle path can be resolved and read.
 If the configuration cannot
 be read that way, `mode` says that overrides and the bundle were not checked.
 The write stands and the exit code is 0 in all of these cases. The answer is

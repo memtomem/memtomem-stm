@@ -451,10 +451,51 @@ class TestStatsBySource:
 
         result = runner.invoke(cli, ["stats"])
 
-        assert "this config caps each source at 10,000 rows" in result.output
-        assert "    (proxy.metrics.max_history). The oldest are trimmed in batches" in result.output
-        assert "MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY" in result.output
+        assert result.exit_code == 0, result.output
+        assert _window_block(result.output) == _expected_window_block("10,000")
+        # The hook also reads the cap from JSON-valued MEMTOMEM_STM_PROXY and
+        # MEMTOMEM_STM_PROXY__METRICS, so no single variable is its only source.
+        assert "only from" not in result.output
         assert "all-time" not in result.output
+
+    @pytest.mark.parametrize(
+        ("env_cap", "shown"),
+        [(None, "500"), ("700", "700")],
+        ids=["json", "env-over-json"],
+    )
+    def test_window_line_shows_the_resolved_cap_not_the_hook_cap(
+        self, runner, tmp_path, monkeypatch, env_cap, shown
+    ):
+        """The number is the value this config resolves (the file, with the
+        environment on top); the hook's own cap is not shown (#1631)."""
+        set_home(monkeypatch, tmp_path)
+        _seed_metrics(tmp_path)
+        (tmp_path / ".memtomem" / "stm_proxy.json").write_text(
+            json.dumps({"metrics": {"max_history": 500}})
+        )
+        if env_cap is not None:
+            monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", env_cap)
+
+        result = runner.invoke(cli, ["stats"])
+
+        assert result.exit_code == 0, result.output
+        assert _window_block(result.output) == _expected_window_block(shown)
+
+
+def _expected_window_block(shown: str) -> list[str]:
+    return [
+        "  Window: retained rows only. This config resolves proxy.metrics.max_history to",
+        f"    {shown}; rows are trimmed at the cap of the process doing the trimming, which",
+        "    can differ from it. `mms hook` uses the value from its environment (default",
+        "    10,000), not the proxy JSON's.",
+    ]
+
+
+def _window_block(output: str) -> list[str]:
+    lines = output.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("  Window:")]
+    assert len(starts) == 1, output
+    return lines[starts[0] : starts[0] + 4]
 
 
 def _seed_hook_rows(db: Path, rows: list[tuple[str, str, int, int]], **store_kwargs) -> None:
@@ -1393,6 +1434,140 @@ class TestStatsProgressiveAllTime:
         assert "  Possibly incomplete before " in output
         assert "an unknown number of reads\n    recorded before then may be missing." in output
         assert "before the\n    rollup was installed" not in output
+
+
+class TestStatsSurfacingAllTime:
+    """``--all-time`` covers the surfacing counts through their rollup (#1650)."""
+
+    OLD = 1_700_000_000.0
+
+    def _db(self, tmp_path: Path) -> Path:
+        return tmp_path / ".memtomem" / "stm_feedback.db"
+
+    def _seed(self, db: Path, *, purge: bool = True) -> None:
+        import time
+
+        from memtomem_stm.surfacing.feedback_store import FeedbackStore
+
+        db.parent.mkdir(parents=True, exist_ok=True)
+        store = FeedbackStore(db)
+        store.initialize()
+        store.close()
+        conn = sqlite3.connect(db)
+        for eid, tool, created in (
+            ("e1", "search", self.OLD),
+            ("e2", "grep", self.OLD),
+            ("e3", "grep", time.time()),
+        ):
+            conn.execute(
+                "INSERT INTO surfacing_events (id, server, tool, memory_ids, scores, "
+                "created_at) VALUES (?, 'srv', ?, '[]', '[]', ?)",
+                (eid, tool, created),
+            )
+        conn.execute(
+            "INSERT INTO surfacing_feedback (surfacing_id, memory_id, rating, created_at) "
+            "VALUES ('e1', 'm', 'helpful', ?)",
+            (self.OLD,),
+        )
+        conn.commit()
+        conn.close()
+        if purge:
+            store = FeedbackStore(db)
+            store.initialize()
+            store.delete_events_older_than(90 * 86400.0)
+            store.close()
+
+    def test_purged_rows_still_count(self, runner, tmp_path, monkeypatch):
+        set_home(monkeypatch, tmp_path)
+        self._seed(self._db(tmp_path))
+
+        retained = runner.invoke(cli, ["stats"]).output
+        result = runner.invoke(cli, ["stats", "--all-time"])
+
+        assert result.exit_code == 0, result.output
+        assert "  surfaced events: 1  (distinct tools: 1)" in retained
+        assert "  feedback ratings: 0" in retained
+        assert "Surfacing (all time)" in result.output
+        assert "  surfaced events: 3  (distinct tools: 2)" in result.output
+        assert "  feedback ratings: 1" in result.output
+        assert (
+            "  Window: all time — retained rows plus the rollup; "
+            "earliest surfaced event 2023-11-14 UTC." in result.output
+        )
+        assert "Possibly incomplete" not in result.output.split("Surfacing (all time)")[1]
+
+    def test_json_names_the_scope_and_the_coverage(self, runner, tmp_path, monkeypatch):
+        set_home(monkeypatch, tmp_path)
+        self._seed(self._db(tmp_path))
+
+        data = json.loads(runner.invoke(cli, ["stats", "--all-time", "--json"]).output)
+        default = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
+
+        assert data["surfacing_scope"] == "all_time"
+        assert data["surfacing"]["events_total"] == 3
+        rollup = data["surfacing"]["rollup"]
+        assert rollup["installed"] is True
+        assert rollup["lost_before_install"] == 0
+        assert rollup["incomplete_before"] is None
+        assert rollup["earliest_created_at"] == self.OLD
+        assert default["surfacing_scope"] == "retained"
+        assert default["surfacing"]["scope"] == "retained"
+        assert "rollup" not in default["surfacing"]
+
+    def test_a_file_surfacing_wrote_before_installation_is_possibly_incomplete(
+        self, runner, tmp_path, monkeypatch
+    ):
+        set_home(monkeypatch, tmp_path)
+        db = self._db(tmp_path)
+        self._seed(db, purge=False)
+        conn = sqlite3.connect(db)
+        conn.execute("DROP TRIGGER surfacing_rollup_events_v1")
+        conn.execute("DROP TRIGGER surfacing_rollup_opportunities_v1")
+        conn.execute("DROP TRIGGER surfacing_rollup_feedback_v1")
+        conn.execute("DROP TABLE surfacing_rollup")
+        conn.execute("DROP TABLE surfacing_rollup_meta")
+        conn.commit()
+        conn.close()
+        from memtomem_stm.surfacing.feedback_store import FeedbackStore
+
+        store = FeedbackStore(db)  # reopened: installed on a file with history
+        store.initialize()
+        store.delete_events_older_than(90 * 86400.0)
+        store.close()
+
+        output = runner.invoke(cli, ["stats", "--all-time"]).output
+
+        assert "  Possibly incomplete before " in output
+        assert "an unknown number of surfacing\n    rows recorded before then may be missing." in (
+            output
+        )
+
+    def test_without_the_rollup_counts_are_unavailable_but_faults_still_show(
+        self, runner, tmp_path, monkeypatch
+    ):
+        import time
+
+        set_home(monkeypatch, tmp_path)
+        db = self._db(tmp_path)
+        self._seed(db, purge=False)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        conn = sqlite3.connect(db)
+        conn.execute("DROP TRIGGER surfacing_rollup_feedback_v1")
+        conn.execute(
+            "INSERT INTO surfacing_faults (day, server, tool, kind, count, last_at) "
+            "VALUES (?, 'srv', 'grep', 'error_timeout', 2, ?)",
+            (today, time.time()),
+        )
+        conn.commit()
+        conn.close()
+
+        output = runner.invoke(cli, ["stats", "--all-time"]).output
+        block = output.split("Surfacing (all time)")[1]
+
+        assert "All-time totals unavailable: this feedback DB has no usable surfacing" in block
+        assert "surfaced events:" not in block
+        assert "pipeline faults (last 7 UTC days):" in block
+        assert "error_timeout" in block
 
 
 class TestReadProgressiveSummary:

@@ -315,6 +315,14 @@ CREATE TABLE IF NOT EXISTS progressive_reads (
     created_at  REAL    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS selective_reads_daily (
+    day TEXT NOT NULL,
+    server TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    reads INTEGER NOT NULL,
+    PRIMARY KEY (day, server, tool)
+) WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS idx_pr_key     ON progressive_reads(key);
 CREATE INDEX IF NOT EXISTS idx_pr_trace   ON progressive_reads(trace_id);
 CREATE INDEX IF NOT EXISTS idx_pr_tool    ON progressive_reads(tool);
@@ -373,6 +381,9 @@ class ProgressiveReadsStore:
                 deleted = db.execute(
                     "DELETE FROM progressive_reads WHERE created_at < ?", (cutoff,)
                 ).rowcount
+                db.execute(
+                    "DELETE FROM selective_reads_daily WHERE day < date(?, 'unixepoch')", (cutoff,)
+                )
                 if deleted:
                     logger.info(
                         "Purged %d progressive_reads rows older than %d days (#584)",
@@ -449,6 +460,19 @@ class ProgressiveReadsStore:
                 ),
             )
             self._db.commit()
+
+    def record_selection(self, server: str, tool: str) -> None:
+        """Count one successful select_chunks call without storing keys or content."""
+        if self._db is None:
+            return
+        require_utf8_identifier(server, "server")
+        require_utf8_identifier(tool, "tool")
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO selective_reads_daily VALUES(date('now'), ?, ?, 1) "
+                "ON CONFLICT(day, server, tool) DO UPDATE SET reads = reads + 1",
+                (server, tool),
+            )
 
     def record_wire(self, key: str, wire_bytes: int, *, initial: bool, offset: int = 0) -> None:
         if self._db is None:

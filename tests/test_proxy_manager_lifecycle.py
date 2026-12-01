@@ -1707,6 +1707,90 @@ class TestTransportCancelsOwner:
         assert transport.exited
         assert "srv" not in mgr._connections
 
+    @staticmethod
+    async def _connect_with_failed_unwind(
+        error: BaseException,
+    ) -> tuple[ProxyManager, _TaskGroupTransport, BaseException]:
+        """Cancel the owner before ``ready`` resolves, then fail its unwind with *error*."""
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+
+        class FailingExit(_TaskGroupTransport):
+            async def __aexit__(self, *exc_info):
+                try:
+                    return await super().__aexit__(*exc_info)
+                finally:
+                    raise error
+
+        transport = FailingExit()
+
+        async def cancel_owner():
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+
+        with (
+            patch.object(mgr, "_open_transport", return_value=transport),
+            patch(
+                "memtomem_stm.proxy.manager.ClientSession",
+                side_effect=lambda *_a, **_k: _ParkedSession(cancel_owner),
+            ),
+        ):
+            try:
+                await mgr._connect_server("srv", cfg)
+            except BaseException as exc:  # noqa: BLE001 - the test inspects what escaped
+                raised = exc
+            else:
+                raise AssertionError("setup did not fail")
+        return mgr, transport, raised
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RuntimeError("close failed"),
+            KeyboardInterrupt(),
+            SystemExit(1),
+            BaseExceptionGroup("g", [asyncio.CancelledError(), KeyboardInterrupt()]),
+            BaseExceptionGroup(
+                "outer", [ValueError("boom"), BaseExceptionGroup("inner", [SystemExit(1)])]
+            ),
+        ],
+        ids=[
+            "exception",
+            "keyboard-interrupt",
+            "system-exit",
+            "group-with-keyboard-interrupt",
+            "nested-group-with-system-exit",
+        ],
+    )
+    async def test_process_exit_cleanup_error_is_raised_as_is(self, error):
+        # ``close()`` raises a ``KeyboardInterrupt`` / ``SystemExit`` as is;
+        # setup's rollback must classify the same error the same way rather
+        # than record it as one failed server (#1617).
+        mgr, transport, raised = await self._connect_with_failed_unwind(error)
+
+        assert raised is error
+        assert transport.exited
+        assert "srv" not in mgr._connections
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            BaseExceptionGroup("g", [asyncio.CancelledError(), ValueError("boom")]),
+            GeneratorExit(),
+        ],
+        ids=["mixed-group", "generator-exit"],
+    )
+    async def test_other_non_exception_cleanup_error_is_a_connection_error(self, error):
+        mgr, transport, raised = await self._connect_with_failed_unwind(error)
+
+        assert isinstance(raised, ConnectionError)
+        assert str(raised) == "upstream 'srv' transport cancelled the connection setup"
+        assert raised.__cause__ is error
+        assert transport.exited
+        assert "srv" not in mgr._connections
+
     async def test_stop_closes_everything_after_a_transport_dropped_mid_session(self):
         a = UpstreamServerConfig(prefix="a", connect_timeout_seconds=5.0)
         b = UpstreamServerConfig(prefix="b", connect_timeout_seconds=5.0)
@@ -1859,6 +1943,22 @@ class _CancelledUnwindSession(_LiveSession):
         return None
 
 
+class _MixedUnwindSession(_LiveSession):
+    """A session whose exit fails with a synthetic group mixing a cancellation
+    and a real error (#1572). No transport has been seen to raise one; this
+    injects the shape directly."""
+
+    async def __aexit__(self, *_exc_info):
+        raise BaseExceptionGroup("unwind", [asyncio.CancelledError(), OSError("pipe broke")])
+
+
+class _FailedUnwindSession(_LiveSession):
+    """A session whose exit fails with an ordinary error."""
+
+    async def __aexit__(self, *_exc_info):
+        raise OSError("pipe broke")
+
+
 class TestOwnerCancelledDuringUnwind:
     """The owner task's own cancellation, stored as its cleanup error, is a
     failed close for the caller, never the caller's cancellation (#1568)."""
@@ -1878,16 +1978,52 @@ class TestOwnerCancelledDuringUnwind:
         with pytest.raises(ConnectionError) as raised:
             await owner.close()
 
+        assert str(raised.value) == "upstream connection unwind was cancelled"
+        assert raised.value.__cause__ is error
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            BaseExceptionGroup("g", [asyncio.CancelledError(), ValueError("boom")]),
+            BaseExceptionGroup(
+                "outer",
+                [BaseExceptionGroup("inner", [asyncio.CancelledError()]), ValueError("boom")],
+            ),
+            GeneratorExit(),
+        ],
+        ids=["mixed-group", "nested-mixed-group", "generator-exit"],
+    )
+    async def test_any_other_non_exception_cleanup_error_is_a_connection_error(self, error):
+        # Not an ``Exception``, so raised as is it would pass every
+        # ``except Exception`` in the caller's teardown (#1572).
+        owner = await _finished_owner(error)
+
+        with pytest.raises(ConnectionError) as raised:
+            await owner.close()
+
+        assert str(raised.value) == "upstream connection unwind failed"
         assert raised.value.__cause__ is error
 
     @pytest.mark.parametrize(
         "error",
         [
             RuntimeError("close failed"),
+            ExceptionGroup("g", [ValueError("boom")]),
             KeyboardInterrupt(),
-            BaseExceptionGroup("g", [asyncio.CancelledError(), ValueError("boom")]),
+            SystemExit(1),
+            BaseExceptionGroup("g", [asyncio.CancelledError(), KeyboardInterrupt()]),
+            BaseExceptionGroup(
+                "outer", [ValueError("boom"), BaseExceptionGroup("inner", [SystemExit(1)])]
+            ),
         ],
-        ids=["exception", "keyboard-interrupt", "mixed-group"],
+        ids=[
+            "exception",
+            "exception-group",
+            "keyboard-interrupt",
+            "system-exit",
+            "group-with-keyboard-interrupt",
+            "nested-group-with-system-exit",
+        ],
     )
     async def test_any_other_cleanup_error_is_raised_as_is(self, error):
         owner = await _finished_owner(error)
@@ -1924,6 +2060,47 @@ class TestOwnerCancelledDuringUnwind:
 
             await mgr.stop()
 
+        assert mgr._connections == {}
+        assert transport.exited
+
+    @pytest.mark.parametrize(
+        "session_cls",
+        [_MixedUnwindSession, _FailedUnwindSession],
+        ids=["mixed-group", "exception"],
+    )
+    async def test_stop_runs_to_the_end_after_a_failed_owner_unwind(self, session_cls):
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        transport = _TaskGroupTransport()
+        with (
+            patch.object(mgr, "_open_transport", return_value=transport),
+            patch(
+                "memtomem_stm.proxy.manager.ClientSession",
+                side_effect=lambda *_a, **_k: session_cls(),
+            ),
+        ):
+            await mgr._connect_server("srv", cfg)
+            owner = mgr._connections["srv"].owner
+            assert owner is not None and owner.task is not None
+            owner.task.cancel()
+            await asyncio.wait({owner.task})
+            # The session's failure reached the owner (anyio may wrap it in an
+            # outer group when the transport's task group exits with it).
+            failure = owner.cleanup_error
+            assert failure is not None
+            if isinstance(failure, BaseExceptionGroup):
+                assert failure.subgroup(OSError) is not None
+            else:
+                assert isinstance(failure, OSError)
+            assert isinstance(failure, Exception) is (session_cls is _FailedUnwindSession)
+            # The transport already exited in the owner's unwind; this is what
+            # shows ``stop()`` itself reached ``owner.close()``.
+            assert not owner.close_requested.is_set()
+
+            await mgr.stop()
+
+        assert owner.close_requested.is_set()
         assert mgr._connections == {}
         assert transport.exited
 

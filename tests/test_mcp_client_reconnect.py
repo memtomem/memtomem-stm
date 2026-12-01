@@ -1225,6 +1225,9 @@ class _TrackingTransport:
         # exercise stop()'s bounded join racing a caller-cancel rollback.
         exit_gate = self._record.get("exit_gate")
         if exit_gate is not None:
+            entered = self._record.get("exit_entered")
+            if entered is not None:
+                entered.set()
             await exit_gate.wait()
         self._record["exit_task"] = asyncio.current_task()
         self._record.setdefault("exited_ids", []).append(self._id)
@@ -1834,48 +1837,392 @@ class TestOwnerTaskLifecycle:
         assert owner is not None and not owner.done()
         await adapter.stop()
 
-    @pytest.mark.asyncio
-    async def test_owner_crash_recovers_without_hanging(self, monkeypatch):
-        """If the owner task is lost to an external cancellation, in-flight
-        RPCs on the existing session keep working and the next lifecycle op
-        recreates the owner instead of hanging on a dead queue.
+    @staticmethod
+    async def _lazy_started_owner(adapter) -> asyncio.Task[None]:
+        """Warm the adapter through a lazy RPC, so ``_start_attempted`` is set
+        the way production leaves it, and return the live owner task."""
+        _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "ok"
+        assert adapter._start_attempted is True
+        owner = adapter._owner_task
+        assert owner is not None and not owner.done()
+        return owner
 
-        Regression for the crash-recovery half of #663: the replacement
-        owner must NOT aclose the contexts entered by the dead owner (their
-        anyio cancel scopes are affine to that gone task — acloseing them
-        cross-task re-raises the very RuntimeError being fixed). It abandons
-        the stale stack unclosed instead.
-        """
+    @pytest.mark.asyncio
+    async def test_owner_cancelled_between_ops_closes_contexts_in_task(self, monkeypatch, caplog):
+        """An owner cancelled from outside while idle — what a signalled
+        shutdown does to every task (#1571) — exits the contexts it entered,
+        in its own task, instead of leaving them for ``stop()`` to abandon."""
         record: dict = {}
         adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        entered_id = record["last_entered_id"]
 
-        await adapter.start()
-        owner = adapter._owner_task
-        assert owner is not None
-        stale_id = record["last_entered_id"]  # transport entered by the dead owner
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        # call_tool is task-agnostic — the surviving session still serves.
+        assert record.get("exited_ids") == [entered_id]
+        assert record["exit_task"] is owner
+        assert adapter._stack is None and adapter._session is None
+
+        with caplog.at_level("WARNING", logger="memtomem_stm.surfacing.mcp_client"):
+            await asyncio.wait_for(adapter.stop(), timeout=1.0)
+        assert not [r for r in caplog.records if "abandoning" in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_in_task_close_runs_past_a_counted_cancellation(self, monkeypatch):
+        """anyio (since 4.16) re-raises a native cancellation still counted on
+        the task from the first cancel scope a close exits (#1568). The close
+        the owner runs after its own cancellation must not be cut short by
+        that one: this fake exit raises exactly when the count is non-zero."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        original_aexit = _TrackingTransport.__aexit__
+
+        async def anyio_like_aexit(self, *args):
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            return await original_aexit(self, *args)
+
+        # Before the start: the exit stack binds ``__aexit__`` at enter time.
+        monkeypatch.setattr(_TrackingTransport, "__aexit__", anyio_like_aexit)
+        owner = await self._lazy_started_owner(adapter)
+        entered_id = record["last_entered_id"]
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert record.get("exited_ids") == [entered_id]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_start_rollback_is_not_reported_as_an_in_task_close(
+        self, monkeypatch, caplog
+    ):
+        """A cancel mid-start rolls the start back. When that rollback is itself
+        cut short by the counted cancellation (anyio 4.16), the start must still
+        drop its stack, or the owner's cancellation path takes the emptied
+        stack and logs a close that did not run to its end."""
+        record: dict = {"init_gate": asyncio.Event()}  # never set: start parks
+        adapter = self._adapter(monkeypatch, record)
+        original_aexit = _TrackingTransport.__aexit__
+
+        async def anyio_like_aexit(self, *args):
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            return await original_aexit(self, *args)
+
+        monkeypatch.setattr(_TrackingTransport, "__aexit__", anyio_like_aexit)
+        starter = asyncio.create_task(adapter.start())
+        for _ in range(50):
+            if record.get("enters"):
+                break
+            await asyncio.sleep(0)
+        owner = adapter._owner_task
+        assert owner is not None and record.get("enters") == 1
+
+        with caplog.at_level("INFO", logger="memtomem_stm.surfacing.mcp_client"):
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(owner, timeout=1.0)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(starter, timeout=1.0)
+        assert adapter._stack is None
+        assert not [r for r in caplog.records if "in-task" in r.getMessage()]
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_owner_crash_recovers_without_hanging(self, monkeypatch):
+        """An owner lost to an outside cancellation closes its own contexts
+        (#1571), and the next RPC brings surfacing back on a fresh owner and
+        transport without anyone calling ``_reconnect()``.
+
+        The closed session must not leave the adapter stuck: the lazy start
+        already ran once, so without being re-armed every later call would
+        return ``no_session`` for the adapter's lifetime.
+        """
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        stale_id = record["last_entered_id"]
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert stale_id in record.get("exited_ids", [])
+        assert record["exit_task"] is owner, "closed in the task that entered it"
+
         _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
         assert outcome == "ok"
-
-        # A lifecycle op recreates the owner rather than hanging. The stale
-        # contexts are abandoned (not aclosed cross-task), so a fresh
-        # transport is entered.
-        await asyncio.wait_for(adapter._reconnect(), timeout=1.0)
         assert adapter._owner_task is not owner
-        assert adapter._session is not None
-        assert record["last_entered_id"] != stale_id, "reconnect must enter a fresh transport"
-        assert stale_id not in record.get("exited_ids", []), (
-            "the dead owner's contexts must be abandoned, not aclosed cross-task"
-        )
+        assert record["last_entered_id"] != stale_id, "recovery must enter a fresh transport"
 
         await adapter.stop()
-        # Final stop closes only the live (post-reconnect) transport; the
-        # stale one stays leaked for the process/daemon sweep to reap.
-        assert stale_id not in record.get("exited_ids", [])
+        assert sorted(record["exited_ids"]) == [stale_id, record["last_entered_id"]]
+
+    @pytest.mark.asyncio
+    async def test_stop_during_in_task_close_returns_normally(self, monkeypatch):
+        """``stop()`` arriving while a cancelled owner is still closing joins
+        that close. The owner was cancelled from outside, so it would end
+        cancelled, and ``stop()``'s join must not hand that ``CancelledError``
+        to its own caller — teardown guards catch only ``Exception``."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        record["exit_gate"] = gate = asyncio.Event()
+        record["exit_entered"] = entered = asyncio.Event()
+
+        owner.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        stopper = asyncio.create_task(adapter.stop())
+        await asyncio.sleep(0.01)
+        assert not stopper.done()
+        gate.set()
+
+        await asyncio.wait_for(stopper, timeout=1.0)  # raises if stop() leaked the cancel
+        assert owner.done()
+        assert record["exited_ids"] == [record["last_entered_id"]]
+
+    @pytest.mark.asyncio
+    async def test_cancelling_stop_during_the_in_task_close_is_not_lost(self, monkeypatch):
+        """A caller of ``stop()`` cancelled while it joins a closing owner must
+        see its cancellation. ``wait_for`` hands it to the owner, which returns
+        normally once ``_stopped`` is set — so without a check at the join the
+        cancellation would be swallowed and ``stop()`` would report success."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        record["exit_gate"] = asyncio.Event()  # held: the close does not finish
+        record["exit_entered"] = entered = asyncio.Event()
+
+        owner.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        stopper = asyncio.create_task(adapter.stop())
+        await asyncio.sleep(0.01)
+        assert not stopper.done()
+        stopper.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopper, timeout=1.0)
+        assert owner.done()
+        assert adapter._stack is None and adapter._session is None
+
+    @pytest.mark.asyncio
+    async def test_compose_reconnect_during_the_close_is_a_transport_failure(self, monkeypatch):
+        """A ``mem_do`` RPC that fails just as the owner starts closing reaches
+        the reconnect while the owner is retiring. That refusal is a closed
+        connection, so the caller's transport-error handling sees it as one."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        session = adapter._session
+        assert session is not None
+        record["exit_gate"] = gate = asyncio.Event()
+        record["exit_entered"] = entered = asyncio.Event()
+
+        async def fail_as_owner_retires(_name, _args):
+            # No await after the cancel: the caller marks this generation dirty
+            # while the session is still published, and the owner starts
+            # retiring before the reconnect flight reaches ``_submit``.
+            owner.cancel()
+            raise OSError("pipe closed")
+
+        session.call_tool = fail_as_owner_retires  # type: ignore[method-assign]
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(adapter._call_mem_do("version", {}), timeout=1.0)
+        assert entered.is_set(), "the owner was closing when the reconnect ran"
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_rpc_during_in_task_close_degrades_then_recovers(self, monkeypatch):
+        """While the cancelled owner is still closing, a caller gets a prompt
+        ``no_session`` and spends nothing; once the owner is gone, the next
+        call recovers on a fresh owner."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        stale_id = record["last_entered_id"]
+        record["exit_gate"] = gate = asyncio.Event()
+        record["exit_entered"] = entered = asyncio.Event()
+
+        owner.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "no_session"
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(adapter.start(), timeout=1.0)
+
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        record["exit_gate"] = None
+        _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "ok"
+        assert record["last_entered_id"] != stale_id
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_rpc_during_close_of_a_warmed_up_session_spends_no_lazy_start(
+        self, monkeypatch, caplog
+    ):
+        """A session warmed by ``warm_up()`` leaves the lazy start unspent. A
+        caller arriving while the cancelled owner closes it must not spend it
+        on that owner — that start would be refused and logged as surfacing
+        disabled, though nothing failed but timing."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        await asyncio.wait_for(adapter.warm_up(), timeout=1.0)
+        assert adapter._start_attempted is False
+        owner = adapter._owner_task
+        assert owner is not None
+        record["exit_gate"] = gate = asyncio.Event()
+        record["exit_entered"] = entered = asyncio.Event()
+
+        owner.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        with caplog.at_level("WARNING", logger="memtomem_stm.surfacing.mcp_client"):
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "no_session"
+        assert adapter._start_attempted is False
+        assert not [r for r in caplog.records if "surfacing disabled" in r.getMessage()]
+
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        record["exit_gate"] = None
+        _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "ok"
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_arriving_with_the_first_still_cuts_the_close_short(self, monkeypatch):
+        """Two ``cancel()`` calls before the idle owner resumes deliver one
+        ``CancelledError`` counted twice. The close clears only the one it is
+        handling; the other is a second cancellation and must still interrupt,
+        or a deadline cancel from ``stop()`` would be lost. The fake exit raises
+        while any cancellation is counted, the way anyio 4.16 does."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        original_aexit = _TrackingTransport.__aexit__
+
+        async def anyio_like_aexit(self, *args):
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            return await original_aexit(self, *args)
+
+        monkeypatch.setattr(_TrackingTransport, "__aexit__", anyio_like_aexit)
+        owner = await self._lazy_started_owner(adapter)
+        owner.cancel()
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, timeout=1.0)
+        assert record.get("exited_ids") is None, "the second cancel must cut the close short"
+        assert adapter._stack is None and adapter._session is None
+        await asyncio.wait_for(adapter.stop(), timeout=1.0)
+
+    @pytest.mark.asyncio
+    async def test_a_lazy_caller_waiting_on_the_lock_spends_nothing_on_a_retiring_owner(
+        self, monkeypatch, caplog
+    ):
+        """A caller already waiting for ``_start_lock`` when the owner began
+        retiring gets ``no_session`` and leaves the lazy start unspent."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        async with adapter._start_lock:
+            waiter = asyncio.create_task(adapter.search("q"))
+            await asyncio.sleep(0.01)  # past the top-of-heal check, parked on the lock
+            assert not waiter.done()
+            adapter._owner_retiring = True  # what a cancelled owner sets first
+        with caplog.at_level("WARNING", logger="memtomem_stm.surfacing.mcp_client"):
+            _, _, outcome = await asyncio.wait_for(waiter, timeout=1.0)
+        assert outcome == "no_session"
+        assert adapter._start_attempted is False
+        assert not [r for r in caplog.records if "surfacing disabled" in r.getMessage()]
+        adapter._owner_retiring = False
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_second_cancel_during_in_task_close_still_ends_the_owner(self, monkeypatch):
+        """A second cancellation cuts the in-task close short: the owner still
+        ends, keeps no stack, and fails what was queued instead of leaving a
+        caller waiting."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        owner = await self._lazy_started_owner(adapter)
+        record["exit_gate"] = asyncio.Event()  # never set
+        record["exit_entered"] = entered = asyncio.Event()
+
+        owner.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        # Queued behind the close: put directly, since ``_submit`` refuses
+        # new work while the owner is closing.
+        from memtomem_stm.surfacing.mcp_client import _OwnerRequest
+
+        queued = _OwnerRequest("start", asyncio.get_running_loop().create_future())
+        adapter._requests.put_nowait(queued)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, timeout=1.0)
+
+        assert adapter._stack is None and adapter._session is None
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(queued.fut, timeout=1.0)
+        await asyncio.wait_for(adapter.stop(), timeout=1.0)
+
+    @pytest.mark.asyncio
+    async def test_rpc_overlapping_the_in_task_close_fails_as_a_closed_connection(
+        self, monkeypatch
+    ):
+        """An RPC already on the session when a cancelled owner unpublishes it
+        gets a transport error. ``_mark_dirty`` ignores the unpublished session,
+        so the reconnect returns with nothing published; the retry must fail
+        as a closed connection, not trip the live-session assert."""
+        from memtomem_stm.surfacing.mcp_client import _LtmConnectionClosed
+
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        await self._lazy_started_owner(adapter)
+        session = adapter._session
+        assert session is not None
+
+        async def fail_after_unpublish(_name, _args):
+            adapter._session = None  # what the retiring owner does first
+            raise OSError("pipe closed")
+
+        session.call_tool = fail_after_unpublish  # type: ignore[method-assign]
+        with pytest.raises(_LtmConnectionClosed):
+            await asyncio.wait_for(adapter._call_mem_do("version", {}), timeout=1.0)
+        await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_session_unpublished_before_the_lazy_caller_resumes(self, monkeypatch):
+        """The owner can publish a session, resolve the lazy start, and be
+        cancelled (unpublishing it) before the waiting caller runs again. The
+        caller must see ``no_session``, not trip the live-session assert."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        original_do_start = adapter._do_start
+
+        async def start_then_lose_owner() -> None:
+            await original_do_start()
+            task = asyncio.current_task()
+            assert task is not None
+            task.get_loop().call_soon(task.cancel)
+
+        adapter._do_start = start_then_lose_owner  # type: ignore[method-assign]
+        _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+        assert outcome == "no_session"
+        owner = adapter._owner_task
+        assert owner is not None
+        for _ in range(50):
+            if owner.done():
+                break
+            await asyncio.sleep(0)
+        assert owner.done()
+        await adapter.stop()
 
     @pytest.mark.asyncio
     async def test_stop_unblocks_stuck_start_caller(self, monkeypatch):

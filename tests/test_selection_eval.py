@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1257,3 +1260,99 @@ def test_cli_stops_when_the_bare_env_block_cannot_be_decoded(
     ) in result.output
     assert "not json" not in result.output
     assert calls == []
+
+
+# ── A non-regular file at an input path is refused, not read (#1649) ─────────
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _bounded(call):
+    """Run *call* in a daemon thread; a call that blocks fails instead of hanging."""
+    outcome: list[BaseException | object] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular input path"
+    assert len(outcome) == 1
+    return outcome[0]
+
+
+@_needs_fifo
+def test_a_fifo_dataset_is_refused_instead_of_blocking(tmp_path: Path) -> None:
+    path = tmp_path / "dataset.json"
+    os.mkfifo(path)
+    outcome = _bounded(lambda: load_selection_dataset(path))
+    assert isinstance(outcome, SelectionEvaluationError), outcome
+    assert str(outcome).startswith("cannot read dataset: dataset.json: ")
+    # A read failure, not an empty document: an empty read fails JSON parsing too.
+    assert isinstance(outcome.__cause__, OSError)
+    assert outcome.__cause__.errno == errno.EINVAL
+
+
+def _replay_subprocess(tmp_path: Path, *args: str) -> tuple[int, str, str]:
+    """Run ``selection replay --json`` as a child that is killed if it blocks.
+
+    A subprocess, not ``CliRunner`` in a thread: a hung CliRunner call would
+    leave Click's stream and environment isolation installed in this process.
+    """
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MEMTOMEM_STM_")}
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    argv = [sys.executable, "-P", "-m", "memtomem_stm", "selection", "replay", "--json"]
+    argv += ["--config", str(tmp_path / "absent.json"), *args]
+    try:
+        proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"replay blocked: {args}")
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+@_needs_fifo
+def test_replay_cli_refuses_a_fifo_dataset(tmp_path: Path) -> None:
+    fifo = tmp_path / "dataset.json"
+    os.mkfifo(fifo)
+    rc, _, err = _replay_subprocess(tmp_path, "--dataset", str(fifo), "--no-telemetry")
+    assert rc == 1, err
+    assert "cannot read dataset: dataset.json: " in err
+    assert "not a regular file" in err
+
+
+def test_replay_cli_reads_an_explicit_regular_dataset(tmp_path: Path) -> None:
+    # Control for the FIFO case, same arguments: an explicit regular dataset loads.
+    rc, out, err = _replay_subprocess(
+        tmp_path, "--dataset", str(builtin_dataset_path()), "--no-telemetry"
+    )
+    assert rc == 0, err
+    assert json.loads(out)["inputs"]["dataset"]["cases"] > 0
+
+
+@_needs_fifo
+def test_replay_cli_refuses_a_fifo_telemetry_log(tmp_path: Path) -> None:
+    fifo = tmp_path / "selection.jsonl"
+    os.mkfifo(fifo)
+    rc, _, err = _replay_subprocess(tmp_path, "--log", str(fifo))
+    assert rc == 1, err
+    assert "cannot read telemetry: selection.jsonl: " in err
+    assert "not a regular file" in err
+
+
+def test_replay_cli_reads_a_regular_telemetry_log(tmp_path: Path) -> None:
+    # Control for the FIFO case: the seeded log is opened and consumed.
+    log = tmp_path / "selection.jsonl"
+    _write_jsonl(log, [_selection(), _execution()])
+    rc, out, err = _replay_subprocess(tmp_path, "--log", str(log))
+    assert rc == 0, err
+    report = json.loads(out)
+    files = report["inputs"]["telemetry_files"]
+    assert [(row["name"], row["lines"]) for row in files] == [("selection.jsonl", 2)]
+    assert report["production"]["coverage"]["paired_selections"] == 1

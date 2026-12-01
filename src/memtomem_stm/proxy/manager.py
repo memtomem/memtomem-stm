@@ -180,15 +180,10 @@ from memtomem_stm.proxy.tool_metadata import (
     truncate_description,
 )
 from memtomem_stm.proxy.tool_relevance import (
-    PENALTY_SOURCE_BOTH,
-    PENALTY_SOURCE_GRAPH,
-    RANKER_VERSION_BM25,
-    RANKER_VERSION_BM25_GRAPH_RISK,
-    RANKER_VERSION_BM25_RISK,
-    ToolRelevanceRanker,
     build_candidate_features,
     compose_risk_penalty,
     derive_query,
+    make_ranker,
     penalty_source,
 )
 from memtomem_stm.proxy.toolgraph_bundle import (
@@ -583,15 +578,31 @@ class _UpstreamConnectionOwner:
         failure = self.cleanup_error
         if failure is None:
             return
+        if isinstance(failure, Exception) or _carries_process_exit(failure):
+            raise failure
+        # Any other ``BaseException`` — the owner's own cancellation, raised out
+        # of its unwind when a signalled shutdown cancels the owner tasks
+        # (#1568), or a group mixing that cancellation with a real error
+        # (#1572) — is not the caller's: re-raised here it would pass every
+        # ``except Exception`` in the caller's teardown and cut it short.
+        # Report it as the failed close it is, as the cancelled-``ready``
+        # branch of ``_establish_connection`` does with a cleanup error.
         if is_only_cancellation(failure):
-            # The owner's own cancellation, raised out of its unwind (a
-            # signalled shutdown cancels the owner tasks), is not the caller's:
-            # re-raised here it would pass every ``except Exception`` in the
-            # caller's teardown and cut it short (#1568). Report it as the
-            # failed close it is, as the setup path in ``_establish_connection``
-            # does.
             raise ConnectionError("upstream connection unwind was cancelled") from failure
-        raise failure
+        raise ConnectionError("upstream connection unwind failed") from failure
+
+
+def _carries_process_exit(exc: BaseException) -> bool:
+    """True when *exc* is, or groups, a ``KeyboardInterrupt`` or ``SystemExit``.
+
+    Those ask the process to stop, so a teardown must not absorb them as a
+    failed close, even inside a group.
+    """
+    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return exc.subgroup((KeyboardInterrupt, SystemExit)) is not None
+    return False
 
 
 @dataclass
@@ -2638,9 +2649,12 @@ class ProxyManager:
                 # group cancels the owner when a request fails, and the failure
                 # itself surfaces from the owner's unwind. Once the unwind finishes,
                 # raise that failure as the setup failure it is, so ``start()``
-                # records this server and keeps going (#1132). The owner always
-                # ends cancelled here, so whether this caller was cancelled too,
-                # before or during the wait, is read from its own count.
+                # records this server and keeps going (#1132) — except a
+                # ``KeyboardInterrupt`` / ``SystemExit``, bare or in a group,
+                # which is raised as is, as ``_UpstreamConnectionOwner.close()``
+                # does (#1617). The owner always ends cancelled here, so whether
+                # this caller was cancelled too, before or during the wait, is
+                # read from its own count.
                 current = asyncio.current_task()
                 try:
                     await asyncio.shield(owner.task)
@@ -2649,7 +2663,9 @@ class ProxyManager:
                         raise
                 failure = owner.cleanup_error
                 owner.cleanup_error = None
-                if isinstance(failure, Exception):
+                if failure is not None and (
+                    isinstance(failure, Exception) or _carries_process_exit(failure)
+                ):
                     raise failure
                 raise ConnectionError(
                     f"upstream '{name}' transport cancelled the connection setup"
@@ -4268,6 +4284,7 @@ class ProxyManager:
         route = (server, tool)
         view = owner.with_policy(
             **policy,
+            read_origin=route if self._progressive_reads_tracker is not None else None,
             scorer=self._relevance_scorer_for(cfg),
             live_provider=lambda: self._selective_routes.get(route),
             publish_lock=self._selective_publish_mu,
@@ -5408,10 +5425,20 @@ class ProxyManager:
         fmt: dict[str, Any] = (
             {"response_format": response_format} if response_format is not None else {}
         )
+
+        def observed(result: str) -> str:
+            if (
+                isinstance(result, DeliveryText)
+                and result.read_origin is not None
+                and self._progressive_reads_tracker is not None
+            ):
+                self._progressive_reads_tracker.record_selection(*result.read_origin)
+            return result
+
         for owner in list(self._selective_owners.values()):
             result = owner.select_if_present(key, sections, **fmt)
             if result is not None:
-                return result
+                return observed(result)
         # After stop() has begun (#1128) — including the window before it
         # clears the owners — a miss opens nothing.
         if not self._stopped:
@@ -5427,7 +5454,7 @@ class ProxyManager:
                     self._drop_selective_owner(recovered)
                     raise
                 if result is not None:
-                    return result
+                    return observed(result)
         if not self._selective_owners:
             return inactive()
         return f"Selection key '{key}' not found or expired."
@@ -6109,7 +6136,8 @@ class ProxyManager:
             query, source = derived
             penalties = self._advertised_risk_penalties
             penalty_sources = self._advertised_risk_penalty_sources
-            ranked = ToolRelevanceRanker(top_n=trc.top_n).rank(
+            ranker = make_ranker(trc.ranker, top_n=trc.top_n)
+            ranked = ranker.rank(
                 query,
                 self._advertised_infos,
                 penalties,
@@ -6118,19 +6146,9 @@ class ProxyManager:
             )
             if not ranked:
                 return None, None
-            # The risk-penalty pathway changes the scoring function, so the
-            # cohort stamp must change with it — but only when a penalty
-            # actually shaped the scores (an all-zero map is v1 math). A
-            # graph-derived component (#493) splits a finer cohort than a
-            # native-review-only penalty, since it reaches every profile.
-            if any(
-                s in (PENALTY_SOURCE_GRAPH, PENALTY_SOURCE_BOTH) for s in penalty_sources.values()
-            ):
-                version = RANKER_VERSION_BM25_GRAPH_RISK
-            elif any(p > 0.0 for p in penalties.values()):
-                version = RANKER_VERSION_BM25_RISK
-            else:
-                version = RANKER_VERSION_BM25
+            # The implementation owns its cohort stamp: the scoring function
+            # (and so the cohort) can change with the penalty maps.
+            version = ranker.cohort_version(penalties, penalty_sources)
             return build_candidate_features(query, source, ranked), version
         except Exception:
             logger.debug("Tool-relevance ranking failed", exc_info=True)
@@ -6938,10 +6956,14 @@ class ProxyManager:
                 remaining = max_upstream - total_chars
                 if remaining <= 0:
                     # A block that exactly filled the cap leaves no room, but
-                    # only a block with text loses anything; an empty one is
-                    # skipped without claiming an oversized payload.
+                    # only a block with text loses anything. An empty one is
+                    # kept, as it is below the cap: it adds no characters, and
+                    # the separator it brings must not depend on whether the
+                    # earlier blocks landed exactly on the cap.
                     if text:
                         oversize = True
+                    else:
+                        text_parts.append(text)
                     continue
                 if len(text) > remaining:
                     text_parts.append(text[:remaining])
