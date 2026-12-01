@@ -939,6 +939,24 @@ def _safe_error_text(exc: BaseException) -> str:
     return text[:MAX_ERROR_MESSAGE_CHARS]
 
 
+async def _await_shared[T](task: asyncio.Future[T]) -> T:
+    """The outcome of *task*, which other callers share; never cancels it.
+
+    What ``asyncio.shield`` is used for, without what it leaves behind: a
+    shield's outer future that is never awaited (a deadline that has already
+    passed) hands the task's later failure to the loop's exception handler,
+    and so, on Python versions whose ``shield`` logs a failure after its outer
+    future is cancelled (3.14), does a deadline reached during the wait. The
+    handler can log the exception's text (#1644). A waiter
+    cancelled inside ``asyncio.wait`` leaves *task* running and attaches
+    nothing to it. A task already done is read without yielding, so a result
+    that is there is not lost to a deadline.
+    """
+    if not task.done():
+        await asyncio.wait((task,))
+    return task.result()
+
+
 # ``ClientSession.call_tool`` validates the ``tools/call`` reply twice: against
 # the negotiated version's wire schema (the error is titled after the result
 # model) and then through its result adapter (titled after the union it tries).
@@ -6600,7 +6618,7 @@ class ProxyManager:
                 # the one-task-per-server invariant: drain that task first,
                 # then schedule the current generation below if it is still
                 # unavailable.
-                await await_before_deadline(asyncio.shield(task), 0)
+                await await_before_deadline(_await_shared(task), 0)
                 if conn.reconnect_generation != failed_generation:
                     conn.unavailable_generation = None
                     return
@@ -6613,7 +6631,7 @@ class ProxyManager:
                     failed_generation=failed_generation,
                 )
             recovered = (
-                await await_before_deadline(asyncio.shield(task), 0) if task is not None else False
+                await await_before_deadline(_await_shared(task), 0) if task is not None else False
             )
             if recovered and conn.reconnect_generation != failed_generation:
                 conn.unavailable_generation = None
