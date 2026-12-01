@@ -27,6 +27,25 @@ changes inline only. See the deprecation policy in
 - A single-server guided import previews the destination and prefix, asks for
   confirmation in a terminal, then prints
   client-specific registration, a first lookup, verification and rollback.
+- `mms stats --all-time` now covers the **Surfacing** counts too: surfaced and
+  withheld events, distinct tools, opportunities and feedback ratings include
+  the rows that `surfacing.stats_retention_days` purged, through a
+  never-pruned `surfacing_rollup` table fed by database triggers on
+  `surfacing_events`, `surfacing_opportunities` and `surfacing_feedback`. Fault
+  and diagnostic lines keep their 7-day window. Rows purged before the rollup
+  was installed cannot be counted; on a feedback DB surfacing had already
+  written to, a **Possibly incomplete before** line gives the installation
+  time. (#1650)
+  **Behavior change**: the first time this version's surfacing feedback store
+  opens `stm_feedback.db` (MCP server or daemon, when they persist surfacing
+  data) it adds `surfacing_rollup`, `surfacing_rollup_meta` and three
+  triggers; reverting does not remove them, and older versions keep feeding
+  the rollup through the triggers. To reset the history, delete from the
+  three tables before `surfacing_rollup` in one transaction (recipe in
+  `docs/cli.md`); never drop `surfacing_rollup` while the triggers exist.
+  `--json` gains `surfacing_scope` and `surfacing.scope`. A stored rating or
+  gate decision that is not valid UTF-8 now counts under `other` instead of
+  making the surfacing summary unreadable.
 - `mms stats --week` shows per-tool activity for the last seven UTC dates and
   native hook observations. With read telemetry enabled, successful selective
   follow-ups now increment a local daily per-tool count.
