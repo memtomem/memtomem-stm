@@ -2223,7 +2223,7 @@ def test_reviewed_memory_resume_guide_matches_core_contract_smoke() -> None:
     # passing over a recipe that no longer installs anything.
     for command in (
         "uv tool install 'memtomem[all]>=0.4,<0.7'",
-        "uv tool install 'memtomem-stm>=0.2,<0.8'",
+        "uv tool install 'memtomem-stm>=0.2,<0.9'",
         "uv tool install --reinstall 'memtomem[all]>=0.4,<0.7'",
         "export MEMTOMEM_STM_SURFACING__LTM_MCP_ARGS="
         '\'["--from","memtomem>=0.4,<0.7","memtomem-server"]\'',

@@ -23,11 +23,15 @@ If memtomem-stm is already installed, `uv tool install` keeps a version the
 range below admits and replaces one it does not, with the newest admitted
 release. Before a replacement that crosses 0.7.0, whose daemon protocol
 changed, quit your MCP hosts and stop the old daemon with the old build, as
-the [Upgrading](operations.md#upgrading) runbook describes.
+the [Upgrading](operations.md#upgrading) runbook describes. Before one that
+crosses 0.8.0, also stop every proxy of the older release: 0.8.0 empties the
+response cache when it first opens it, and an older proxy still running can
+write rows the new one does not read (the 0.8.0 Upgrade notes in
+[CHANGELOG.md](../../CHANGELOG.md)).
 
 ```bash
 uv tool install 'memtomem[all]>=0.4,<0.7'
-uv tool install 'memtomem-stm>=0.2,<0.8'
+uv tool install 'memtomem-stm>=0.2,<0.9'
 
 mm status
 mm mem init
@@ -47,9 +51,10 @@ recipe admits, not a claim that every release in them was run: this walkthrough
 was exercised with core 0.4.0 and 0.5.0 alongside memtomem-stm 0.2.x and
 0.3.x, again with core 0.6.5 and memtomem-stm 0.6.1, and with core 0.6.12
 (both the installed tool and the server STM launches) and memtomem-stm 0.7.1
-on its default legacy delivery. The 0.7.1 run covered steps 1–3 and the
-cleanup, with an MCP stdio client standing in for the AI client that made the
-read 5 seconds after its session started; step 4 was not rerun. They are still
+and 0.8.0 on its default legacy delivery. The 0.7.1 and 0.8.0 runs covered
+steps 1–3 and the cleanup, with an MCP stdio client standing in for the AI
+client that made the read 5 seconds after its session started; step 4 was not
+rerun. They are still
 two separate `uv tool install` environments — the SDK major matters per
 environment, not across the MCP connection between them. Upgrading an existing
 tool from the older stack takes a reinstall:
