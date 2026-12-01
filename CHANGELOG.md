@@ -20,11 +20,15 @@ changes inline only. See the deprecation policy in
   `inf`, `infinity` and spellings that read back as infinity are refused
   (#1564, #1601). A settings value decoded from JSON that nests more than 100
   levels is refused, even under a key inside it that the config ignores
-  (#1598). With
-  `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS=inf`, the MCP server and
-  `mms daemon run` exit 1 and the hook passes the tool output through. A new `mms register` / `mms init`
-  registration carries `MEMTOMEM_STM_SERVER_FLAGS`, which outranks the plain
-  variables beside it; a malformed one stops the server (#1545).
+  (#1598). The timeout check applies to the value in effect after the flags
+  a hook command or an MCP registration pins: with
+  `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS=inf` and no pinned finite value,
+  the MCP server and `mms daemon run` exit 1 and the hook passes the tool
+  output through. A new `mms register` / `mms init` registration carries
+  `MEMTOMEM_STM_SERVER_FLAGS`, which outranks the plain variables beside it,
+  and a malformed one stops the server (#1545); an existing registration keeps
+  only the plain variables until it is rewritten, for example with
+  `mms register --replace-registration`.
 - **Several commands now refuse where 0.7.11 wrote.** Commands that write
   `stm_proxy.json` exit 1 with `config_env_rejected` while the bare
   `MEMTOMEM_STM_PROXY` variable is rejected (#1635). `mms init` writes nothing
@@ -76,7 +80,10 @@ changes inline only. See the deprecation policy in
   the bundle path change; under `strict` a bundle that no longer matches
   denies proxied calls without a restart (#1609). An `eligible_tools` reply
   nested too deeply is a protocol error (#1559). `mms gateway status` and
-  `explain` describe the config with the environment applied (#1587), and
+  `explain` describe the config with the environment applied; a runtime
+  configuration the server cannot start from, a too-deep `MEMTOMEM_STM_PROXY`
+  value included, is now `config_invalid`, and a file that becomes unreadable
+  between their reads `config_unreadable`, in `--json` too (#1587, #1598); and
   `gateway mode` warns about environment overrides, profile mismatches and a
   directory at the bundle path (#1599, #1620, #1632).
 - **Some delivered responses change.** When the upstream text block carries
@@ -84,7 +91,10 @@ changes inline only. See the deprecation policy in
   the auto-index notice arrive as separate text blocks without it (#1667).
   `read_more` / `select_chunks` continuations carry the block's annotations
   and `_meta` where they fit, so a structured continuation can hold less
-  content (#1539). Cleaning no longer pairs markup across blocks (#1538). A reply that
+  content and a selection that fit before can return `budget_exceeded`; with
+  a SQLite pending store, a credential in that metadata refuses the
+  persistent write, so progressive delivery falls back to passthrough (or a
+  fitted truncation) and selective and hybrid to truncation (#1539). Cleaning no longer pairs markup across blocks (#1538). A reply that
   exactly fills `max_upstream_chars` no longer gets the truncation notice
   (#1536) and keeps a following empty block's separator (#1630). A reply the
   SDK rejects is recorded as a `protocol` error and counts in tool health
