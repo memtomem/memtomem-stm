@@ -1769,7 +1769,8 @@ one, as the Codex scanner does an unreadable `config.toml`.
 
 A host entry whose name, `command`, `args` or `env` holds a value that is not
 valid UTF-8 (a lone surrogate such as the JSON escape `\ud800`) cannot be
-hashed or stored. `status` and `sync` print `Note: skipping '<name>' from
+hashed or stored. When they scan host configs (`status` does not when the
+registry is empty), `status` and `sync` print `Note: skipping '<name>' from
 <source> — <field> is not valid UTF-8 (value withheld).` on stderr, as
 [`mms import`](#mms-import--populate-the-registry-from-host-configs) does, and
 leave that entry out of every printed bucket. A registry entry the scan matches

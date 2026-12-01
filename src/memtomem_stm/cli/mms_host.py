@@ -1278,9 +1278,11 @@ def sync_cmd(
     removed_at_host_rows = [r for r in classified if r["state"] == "removed_at_host"]
     changed_rows_classified = [r for r in classified if r["state"] == "changed"]
     no_baseline_rows = [r for r in classified if r["state"] == "no_baseline"]
-    # Never mutated: their host config was skipped, so the scan says nothing
-    # about their host — neither a missing candidate (#1271) nor a same-name
-    # one at another host (#1403).
+    # Never removed, re-stamped or backfilled: either their host config was
+    # skipped, so the scan says nothing about their host — neither a missing
+    # candidate (#1271) nor a same-name one at another host (#1403) — or the
+    # entry the scan bound them to could not be hashed (#1349). A version 1
+    # baseline among them is still re-keyed from its stored digest (rekey below).
     not_inspected_rows = [r for r in classified if r["state"] == "not_inspected"]
     n_unchanged = sum(1 for r in classified if r["state"] == "unchanged")
 
