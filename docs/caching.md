@@ -116,7 +116,11 @@ There is no switch to merge annotated blocks. Raise `max_result_chars` (or
 the upstream return a single annotated block when compression and surfacing are
 desired.
 Single annotated blocks retain their metadata through compression and cache
-replay, and unannotated multi-block responses retain the existing merge
+replay. In a plain-text response, surfaced memories (cold or on a hit) and an
+index notice are kept out of the upstream block and carry none of that
+metadata; the layout per `injection_mode` is in
+[What the Agent Sees](surfacing.md#what-the-agent-sees). Unannotated
+multi-block responses retain the existing merge
 behavior, unless the tool is on `delivery_format: "structured"` and the
 response also carries upstream `structuredContent` or non-text blocks: that
 response takes the preservation path above instead.

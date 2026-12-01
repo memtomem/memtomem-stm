@@ -6025,16 +6025,22 @@ class ProxyManager:
             if structured_content is not None or result_meta is not None or block_metadata:
                 from mcp.types import TextContent
 
+                template = TextContent.model_validate(
+                    {**(block_metadata or {}), "type": "text", "text": ""}
+                )
                 return mcp_types.CallToolResult(
-                    content=[
-                        TextContent.model_validate(
-                            {**(block_metadata or {}), "type": "text", "text": surfaced}
-                        )
-                    ],
+                    content=_text_blocks_for(
+                        template, surfaced, surfaced, cached, self._surfacing_injection_mode()
+                    ),
                     structured_content=structured_content,
                     _meta=result_meta,
                 )
             return surfaced
+
+    def _surfacing_injection_mode(self) -> str | None:
+        """Where the surfacing engine puts its memory block, or ``None`` without one."""
+        mode = getattr(self._surfacing_engine, "injection_mode", None)
+        return mode if isinstance(mode, str) else None
 
     async def call_tool(
         self,
@@ -8872,7 +8878,13 @@ class ProxyManager:
                 )
         else:
             prepared_output = _assemble_result(
-                final_result, shaped, structured_content, result_meta
+                final_result,
+                shaped,
+                structured_content,
+                result_meta,
+                surfaced=surfaced,
+                base=comp.compressed,
+                mode=self._surfacing_injection_mode(),
             )
         from memtomem_stm.proxy._fastmcp_compat import to_call_tool_result
 
@@ -8993,24 +9005,102 @@ class ProxyManager:
         return prepared_output
 
 
+_STM_TEXT_JOINER = "\n\n"
+
+
+def _split_stm_text(
+    final: str, surfaced: str, base: str, mode: str | None
+) -> tuple[str, str, str] | None:
+    """``final`` as ``(before, middle, after)``: STM-added text around the upstream text.
+
+    Reads the two composition contracts and nothing else: the index stage puts
+    its notice in front of the surfaced text (``compose_index_footer``), and the
+    surfacing formatter puts the memory block before (``prepend``) or after
+    (``append``/``section``) the text it was given, leaving that text as it is
+    (``SurfacingFormatter.render``). Only the end that ``mode`` names is read:
+    a text such as ``"<"`` or ``""`` matches both ends of an injected block, so
+    accepting whichever end matches can cut inside the memory block. ``mode``
+    is ``None`` when there is no surfacing engine; it is needed only when
+    ``surfaced`` differs from ``base``.
+
+    When the memory text does not have the shape ``mode`` describes, the
+    notice is still split off and ``middle`` is the whole surfaced text. When
+    ``final`` does not end with ``surfaced``, nothing is recognised: ``None``.
+    The joiners between the parts are dropped.
+    """
+    if not final.endswith(surfaced):
+        return None
+    notice = final[: len(final) - len(surfaced)]
+    if notice.endswith(_STM_TEXT_JOINER):
+        notice = notice[: -len(_STM_TEXT_JOINER)]
+    before = after = ""
+    middle = surfaced
+    if surfaced != base:
+        if mode == "prepend" and surfaced.endswith(base):
+            before = surfaced[: len(surfaced) - len(base)]
+            if before.endswith(_STM_TEXT_JOINER):
+                before = before[: -len(_STM_TEXT_JOINER)]
+            middle = base
+        elif mode in ("append", "section") and surfaced.startswith(base):
+            after = surfaced[len(base) :]
+            if after.startswith(_STM_TEXT_JOINER):
+                after = after[len(_STM_TEXT_JOINER) :]
+            middle = base
+    if notice and before:
+        before = f"{notice}{_STM_TEXT_JOINER}{before}"
+    else:
+        before = notice or before
+    return before, middle, after
+
+
+def _text_blocks_for(template: Any, final: str, surfaced: str, base: str, mode: str | None) -> list:
+    """The text blocks for ``final`` under the upstream text block ``template``.
+
+    When the upstream block carries ``annotations`` or block ``_meta``, the
+    text STM added — the index notice and surfaced memories — goes into plain
+    blocks of its own, so the upstream ``audience``/``priority`` and ``_meta``
+    stay on the upstream text only (#1666).
+    """
+    split = _split_stm_text(final, surfaced, base, mode) if _text_block_metadata(template) else None
+    if split is None:
+        if template is not None and hasattr(template, "model_copy"):
+            return [template.model_copy(update={"text": final})]
+        return [mcp_types.TextContent(type="text", text=final)]
+    before, middle, after = split
+    blocks: list = []
+    if before:
+        blocks.append(mcp_types.TextContent(type="text", text=before))
+    blocks.append(template.model_copy(update={"text": middle}))
+    if after:
+        blocks.append(mcp_types.TextContent(type="text", text=after))
+    return blocks
+
+
 def _assemble_result(
     final_result: str,
     shaped: ShapedResponse,
     structured_content: dict[str, Any] | None,
     result_meta: dict[str, Any] | None,
+    *,
+    surfaced: str | None = None,
+    base: str | None = None,
+    mode: str | None = None,
 ) -> str | list | mcp_types.CallToolResult:
     non_text_content = shaped.non_text_content
     has_result_envelope = structured_content is not None or result_meta is not None
     template = shaped.first_text_content
-    if template is not None and hasattr(template, "model_copy"):
-        processed_text = template.model_copy(update={"text": final_result})
-    else:
-        processed_text = mcp_types.TextContent(type="text", text=final_result)
+    text_blocks = _text_blocks_for(
+        template,
+        final_result,
+        final_result if surfaced is None else surfaced,
+        final_result if base is None else base,
+        mode,
+    )
     if non_text_content:
         k = shaped.non_text_before_first_text
         content_blocks: list = [
             *non_text_content[:k],
-            processed_text,
+            *text_blocks,
             *non_text_content[k:],
         ]
         if has_result_envelope:
@@ -9023,7 +9113,7 @@ def _assemble_result(
 
     if has_result_envelope or _text_block_metadata(template):
         return mcp_types.CallToolResult(
-            content=[processed_text],
+            content=text_blocks,
             structured_content=structured_content,
             _meta=result_meta,
         )
