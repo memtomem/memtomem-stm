@@ -465,6 +465,28 @@ def test_control_missing_stays_missing(tmp_path, monkeypatch, exc, missing_ok):
     assert (result.config is None) is (not missing_ok)
 
 
+def _windows_invalid_name() -> OSError:
+    # What Windows raises for a name no file may have (ERROR_INVALID_NAME): a
+    # plain OSError, EINVAL, with ``winerror`` 123. Built by hand so the case
+    # runs on every platform.
+    exc = OSError(errno.EINVAL, "The filename, directory name, or volume label syntax is incorrect")
+    setattr(exc, "winerror", 123)
+    return exc
+
+
+@pytest.mark.parametrize("missing_ok", [True, False])
+def test_a_name_windows_cannot_hold_is_missing_not_unreadable(tmp_path, monkeypatch, missing_ok):
+    """A control character makes the name invalid on Windows; no such file can
+    exist, so it reads as missing, as ``exists()`` reported it before #1638."""
+    path = _write(tmp_path / "proxy.json")
+    _refuse_stat(monkeypatch, path, _windows_invalid_name())
+
+    result = ProxyConfig.load_from_file_with_status(path, missing_ok=missing_ok)
+
+    assert (result.error, result.error_kind) == (None, None)
+    assert (result.config is None) is (not missing_ok)
+
+
 @posix_only
 def test_control_dangling_symlink_is_missing(tmp_path):
     os.symlink(tmp_path / "nowhere.json", tmp_path / "proxy.json")

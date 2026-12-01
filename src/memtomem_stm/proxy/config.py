@@ -563,21 +563,31 @@ def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, An
 # a symlink loop under 3.12's ``resolve()``), ValueError for an embedded NUL.
 _PATH_ERRORS = (OSError, RuntimeError, ValueError)
 
+# Windows' ERROR_INVALID_NAME: the path holds a character no Windows file name
+# may contain (a control character, ``:`` past the drive, ...). Raised as a
+# plain OSError (EINVAL), but it means no such file can exist.
+_WINERROR_INVALID_NAME = 123
+
 
 def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
     """``(present, error)`` for an expanded config path, asked of the OS as written.
 
     ``present`` is whether ``os.stat`` reached a file; "no such entry"
     (``FileNotFoundError`` / ``NotADirectoryError``, which a dangling symlink and
-    a file ancestor raise) is absence, not an error. Anything else that stops
-    the path being examined is the ``error``, for the caller to report as
-    unreadable. Nothing here normalizes the path (#1638).
+    a file ancestor raise, and on Windows a name no file may have) is absence,
+    not an error. Anything else that stops the path being examined is the
+    ``error``, for the caller to report as unreadable. Nothing here normalizes
+    the path (#1638).
     """
     try:
         os.stat(expanded)
     except (FileNotFoundError, NotADirectoryError):
         return False, None
-    except _PATH_ERRORS as exc:
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _WINERROR_INVALID_NAME:
+            return False, None
+        return False, exc
+    except (RuntimeError, ValueError) as exc:
         return False, exc
     return True, None
 
