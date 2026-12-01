@@ -89,11 +89,11 @@ annotated block only when all of these hold:
 - the result carries neither `structuredContent` nor result-level `_meta`, of
   any type: either may refer to a block position the join would remove;
 - every text block carries `annotations` with only `audience`, `priority` and
-  `lastModified`, no block `_meta`, and the values are equal as JSON, so
-  `audience: ["user", "assistant"]` and `["assistant", "user"]` differ, and so
-  do a block with annotations and one without. Equal block `_meta` always keeps
-  the boundaries, since it may describe the block's position (offsets, spans,
-  chunk ids).
+  `lastModified`, no block `_meta`, and the values are equal in type as well
+  as value, so `audience: ["user", "assistant"]` and `["assistant", "user"]`
+  differ, and so do a block with annotations and one without. Equal block
+  `_meta` always keeps the boundaries, since it may describe the block's
+  position (offsets, spans, chunk ids).
 
 The comparison reads the blocks after the MCP SDK has validated them, not the
 upstream's bytes: the SDK has already dropped annotation fields it does not

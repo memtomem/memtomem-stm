@@ -744,6 +744,40 @@ class TestSharedMetadataPredicate:
 
         assert _shared_block_independent_metadata(metas()) is False
 
+    def test_compares_without_serializing(self, monkeypatch):
+        # Large annotations that end in the bypass cost a walk over the
+        # values, not a JSON encoding of every block (#1675 review).
+        import json as json_module
+
+        from memtomem_stm.proxy.manager import _shared_block_independent_metadata
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("serialized to compare")
+
+        monkeypatch.setattr(json_module, "dumps", refuse)
+        big = "é" * 100_000
+        metas = [
+            {"annotations": {"audience": ["user"], "lastModified": big}},
+            {"annotations": {"audience": ["assistant"], "lastModified": big}},
+        ]
+        assert _shared_block_independent_metadata(metas) is False
+        assert _shared_block_independent_metadata([metas[0], dict(metas[0])]) is True
+
+    @pytest.mark.parametrize(
+        ("a", "b", "shared"),
+        [
+            ({"priority": float("nan")}, {"priority": float("nan")}, False),
+            ({"audience": ["user", 1]}, {"audience": ["user", 1.0]}, False),
+            ({"audience": ["user"]}, {"audience": ("user",)}, False),
+            ({"audience": [], "priority": 0.5}, {"priority": 0.5, "audience": []}, True),
+        ],
+    )
+    def test_type_strict_cases(self, a, b, shared):
+        from memtomem_stm.proxy.manager import _shared_block_independent_metadata
+
+        metas = [{"annotations": a}, {"annotations": b}]
+        assert _shared_block_independent_metadata(metas) is shared
+
     def test_blocks_without_metadata_count_as_shared(self):
         # The caller takes the bypass only when this is False, so plain
         # blocks keep taking the normal path.
@@ -1025,6 +1059,22 @@ class TestIdenticalAnnotationMerge:
         assert res.content == blocks
         assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
         assert not [b for b in dumped if b.meta is not None]
+
+    async def test_large_differing_annotations_keep_the_boundaries(self, make_mgr):
+        mgr, store, _ = make_mgr()
+        big = "z" * 200_000
+        blocks = [
+            TextContent(
+                type="text",
+                text=f"block {aud}",
+                annotations=Annotations(audience=[aud], lastModified=big),
+            )
+            for aud in ("user", "assistant")
+        ]
+        _set_upstream(mgr, CallToolResult(content=blocks))
+        res = await mgr.call_tool("srv", "tool", {})
+        assert res.content == blocks
+        assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
 
 
 class TestMaxUpstreamBytes:

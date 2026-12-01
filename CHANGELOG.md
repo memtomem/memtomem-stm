@@ -125,8 +125,8 @@ changes inline only. See the deprecation policy in
   annotated block (issue #1120), when the response is text-only, the tool is
   on `delivery_format: "legacy"`, and the result has no `structuredContent`
   or result-level `_meta`. Only `audience`, `priority` and `lastModified` may
-  be present, equal as JSON after MCP SDK validation (the order of `audience`
-  entries counts; the order of keys does not). The
+  be present, equal in type and value after MCP SDK validation (the order of
+  `audience` entries counts; the order of keys does not). The
   merged block keeps the shared annotations through compression and cache
   replay, and continuations repeat them within the metadata size limit that
   applies to a single annotated block; surfaced memories and the index notice

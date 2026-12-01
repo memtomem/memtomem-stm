@@ -740,19 +740,37 @@ def _text_block_metadata(block: Any) -> dict[str, Any]:
 _BLOCK_INDEPENDENT_ANNOTATIONS = frozenset({"audience", "priority", "lastModified"})
 
 
+def _strictly_equal(a: Any, b: Any) -> bool:
+    """``a == b`` that also requires the same type at every level.
+
+    Python ``==`` conflates ``True`` and ``1``, ``1`` and ``1.0``, and
+    ``[False]`` and ``[0]``; this does not. Lists compare in order, dicts by
+    key regardless of order. Nothing is serialized or copied, and the first
+    difference ends the walk.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_strictly_equal, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strictly_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
 def _shared_block_independent_metadata(metas: Iterable[dict[str, Any]]) -> bool:
     """Whether every dumped text-block metadata is the same annotations-only value.
 
-    Equality is on the JSON text, so values Python ``==`` conflates (``True``
-    and ``1``, ``1`` and ``1.0``) stay distinct; list order counts. The values
-    are the SDK's dump, not the upstream's bytes: the SDK has already dropped
-    annotation keys it does not model and coerced the ones it does.
+    Values must be equal in type as well as value (``_strictly_equal``), so
+    ``True`` and ``1``, or ``1`` and ``1.0``, stay distinct; list order counts.
+    The values are the SDK's dump, not the upstream's bytes: the SDK has
+    already dropped annotation keys it does not model and coerced the ones it
+    does.
 
     ``metas`` is read one item at a time and the first mismatch ends the
     check, so a lazy iterable leaves the blocks after it undumped. Blocks with
     no metadata at all compare equal (``{}``) and count as shared.
     """
-    first: str | None = None
+    first: dict[str, Any] | None = None
     for meta in metas:
         if not meta.keys() <= {"annotations"}:
             return False
@@ -761,10 +779,9 @@ def _shared_block_independent_metadata(metas: Iterable[dict[str, Any]]) -> bool:
             return False
         if not annotations.keys() <= _BLOCK_INDEPENDENT_ANNOTATIONS:
             return False
-        canonical = json.dumps(meta, sort_keys=True)
         if first is None:
-            first = canonical
-        elif canonical != first:
+            first = meta
+        elif not _strictly_equal(meta, first):
             return False
     return first is not None
 
