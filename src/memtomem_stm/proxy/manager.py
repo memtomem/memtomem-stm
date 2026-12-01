@@ -2752,14 +2752,15 @@ class ProxyManager:
             raise ConnectionError("upstream connection unwind was cancelled") from cancelled
         except BaseException as caught:
             # Classify only the very failure the finished unwind stored, never
-            # an exception thrown into this caller while it waited (the
-            # ``GeneratorExit`` of ``coroutine.close()``), even after the
-            # unwind has failed: ``shield`` does not say which it raised, and
-            # it delivers the unwind's own failure as that same object. (A
-            # ``GeneratorExit`` from the unwind arrives as a fresh object, so
-            # it passes through as before.)
+            # an exception thrown into this caller while it waited, even after
+            # the unwind has failed: ``shield`` does not say which it raised.
+            # A ``GeneratorExit`` is never classified: the one
+            # ``coroutine.close()`` throws in and one from the unwind cannot be
+            # told apart, and ``shield`` delivers the latter as the stored
+            # object or as a fresh one depending on how the close is awaited.
+            # It passes through as before.
             failure = task.exception() if task.done() and not task.cancelled() else None
-            if failure is None or failure is not caught:
+            if failure is None or failure is not caught or isinstance(caught, GeneratorExit):
                 raise
             wrapper = _unwind_failure_wrapper(failure)
             if wrapper is None:

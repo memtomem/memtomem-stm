@@ -2108,18 +2108,55 @@ class TestInjectedStackUnwindFailure:
         # Chained from the failure the unwind stored, the very object it raised.
         assert raised.value.__cause__ is callback.raised[0]
 
-    async def test_a_generator_exit_from_the_unwind_passes_through_as_before(self):
-        """``shield`` delivers an unwind's ``GeneratorExit`` as a fresh object,
-        indistinguishable from one thrown into the caller, so it is left as
-        is — what the close did before #1618."""
+    async def test_a_generator_exit_from_the_unwind_passes_through_however_it_is_awaited(
+        self,
+    ):
+        """A ``GeneratorExit`` is never classified: one from the unwind cannot
+        be told apart from one thrown into the caller, and whether ``shield``
+        delivers it as the stored object depends on how the close is awaited.
+        So it leaves as ``GeneratorExit`` on a direct await, on a retry, and
+        inside a task — what the close did before #1618."""
         callback = _raising(lambda: GeneratorExit("from the stack"))
         resources = _injected_resources(callback)
 
         with pytest.raises(GeneratorExit):
             await ProxyManager._close_connection_resources(resources)
+        with pytest.raises(GeneratorExit):
+            await ProxyManager._close_connection_resources(resources)
+
+        fresh = _injected_resources(_raising(lambda: GeneratorExit("from the stack")))
+        in_task = asyncio.create_task(ProxyManager._close_connection_resources(fresh))
+        await asyncio.wait({in_task})
+        assert isinstance(in_task.exception(), GeneratorExit)
 
         assert resources.stack_close is not None
         assert resources.stack_close.exception() is callback.raised[0]
+        assert len(callback.raised) == 1
+
+    async def test_a_caller_cancelled_after_its_unwind_ended_cancelled_gets_its_cancellation(
+        self,
+    ):
+        """The unwind ends cancelled, then the caller is cancelled before it
+        resumes: the caller's ``cancelling()`` count says the cancellation is
+        its own, so it gets ``CancelledError``, not a failed close."""
+        gate = asyncio.Event()
+
+        async def cancelled_close() -> None:
+            await gate.wait()
+            raise asyncio.CancelledError
+
+        resources = _injected_resources(cancelled_close)
+        caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+        await asyncio.sleep(0.05)
+        unwind = resources.stack_close
+        assert unwind is not None
+        unwind.add_done_callback(lambda _t: caller.cancel())
+        gate.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert unwind.cancelled()
+        assert caller.cancelled()
 
     async def test_closing_a_suspended_caller_is_not_read_as_a_failed_unwind(self):
         """``coroutine.close()`` throws ``GeneratorExit`` into a caller parked on
