@@ -13,11 +13,39 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `tool_relevance.ranker` (default `bm25`, the only implementation so far)
+  selects the tool-relevance ranking implementation from a registry. The proxy
+  constructs its ranker through that registry by the configured name;
+  `mms selection replay` goes through the same registry but always asks for
+  `bm25`. Each implementation stamps its own `ranker_version` values. With the
+  default, every selection record and stamp is unchanged. This is the seam a
+  learned ranker would plug into, so that going back to BM25 is a config edit,
+  unless the environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`,
+  or the JSON block variables), which overrides the file (part of #469).
 - `mms try` runs a local issue thread through direct MCP and through STM, verifies
   its decision and evidence, and reports text sizes including follow-ups.
 - A single-server guided import previews the destination and prefix, asks for
   confirmation in a terminal, then prints
   client-specific registration, a first lookup, verification and rollback.
+- `mms stats --all-time` now covers the **Surfacing** counts too: surfaced and
+  withheld events, distinct tools, opportunities and feedback ratings include
+  the rows that `surfacing.stats_retention_days` purged, through a
+  never-pruned `surfacing_rollup` table fed by database triggers on
+  `surfacing_events`, `surfacing_opportunities` and `surfacing_feedback`. Fault
+  and diagnostic lines keep their 7-day window. Rows purged before the rollup
+  was installed cannot be counted; on a feedback DB surfacing had already
+  written to, a **Possibly incomplete before** line gives the installation
+  time. (#1650)
+  **Behavior change**: the first time this version's surfacing feedback store
+  opens `stm_feedback.db` (MCP server or daemon, when they persist surfacing
+  data) it adds `surfacing_rollup`, `surfacing_rollup_meta` and three
+  triggers; reverting does not remove them, and older versions keep feeding
+  the rollup through the triggers. To reset the history, delete from the
+  three tables before `surfacing_rollup` in one transaction (recipe in
+  `docs/cli.md`); never drop `surfacing_rollup` while the triggers exist.
+  `--json` gains `surfacing_scope` and `surfacing.scope`. A stored rating or
+  gate decision that is not valid UTF-8 now counts under `other` instead of
+  making the surfacing summary unreadable.
 - `mms stats --week` shows per-tool activity for the last seven UTC dates and
   native hook observations. With read telemetry enabled, successful selective
   follow-ups now increment a local daily per-tool count.
@@ -166,6 +194,19 @@ changes inline only. See the deprecation policy in
   As on the owner path, a caller whose
   `cancelling()` count is still set from an earlier cancellation it caught
   without `uncancel()` gets an unwind's own cancellation as `CancelledError`.
+- `mms selection replay` no longer blocks when `--dataset` or the telemetry log
+  (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
+  #1649). With a FIFO that had no writer, replay did not return;
+  `mms selection feedback` reads the log through the same reader.
+  **Behavior change**: such a path is now refused when the dataset or log
+  reader reaches it. Replay exits 1 with
+  `cannot read dataset: <name>: [Errno 22] not a regular file` or
+  `cannot read telemetry: <name>: [Errno 22] not a regular file`, and feedback
+  reports `log_unreadable`. A device used to be read; it is now refused without
+  being opened. A directory given as `--dataset` or `--log` is unchanged: Click
+  rejects it with exit 2 before either reader runs. These two readers now use
+  the same regular-file read as the Toolgraph bundle loader (#1622) and the
+  proxy config loader (#1638).
 - A proxy config path that the OS cannot examine now loads as unreadable
   instead of stopping the server (issue #1638). A symlink loop in the path
   (`RuntimeError`, Python 3.12) or a directory without search permission

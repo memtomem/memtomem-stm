@@ -9,6 +9,7 @@ counter snapshots.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -1527,13 +1528,6 @@ class TestResolverAgreesWithReplay:
                 self._target = target
                 self._grown = False
 
-            def __enter__(self):
-                self._wrapped.__enter__()
-                return self
-
-            def __exit__(self, *exc):
-                return self._wrapped.__exit__(*exc)
-
             def fileno(self):
                 return self._wrapped.fileno()
 
@@ -1549,13 +1543,14 @@ class TestResolverAgreesWithReplay:
                         )
                 return next(self._wrapped)
 
-        def appending_open(self, *args, **kwargs):
-            handle = real_open(self, *args, **kwargs)
-            if self == log_path and args and args[0] == "rb":
-                return AppendsWhileRead(handle, self)
-            return handle
+        real_open_regular = selection_log_module.open_regular_file
 
-        monkeypatch.setattr(Path, "open", appending_open)
+        @contextlib.contextmanager
+        def appending_open(path):
+            with real_open_regular(path) as handle:
+                yield AppendsWhileRead(handle, path) if path == log_path else handle
+
+        monkeypatch.setattr(selection_log_module, "open_regular_file", appending_open)
         record, defect = selection_log_module.resolve_selection(log_path)
         monkeypatch.undo()
 
@@ -1843,7 +1838,7 @@ class TestUnreadableSegmentIsNotAnAbsentOne:
         _write_lines(tmp_path / "log.jsonl.1", [_sel(selection_id="older")])
         _write_lines(log_path, [_sel(selection_id="newest")])
 
-        real_open = Path.open
+        real_open_regular = selection_log_module.open_regular_file
 
         class FailsMidRead:
             """Opens fine, fails on the first read — the case the command's
@@ -1852,11 +1847,8 @@ class TestUnreadableSegmentIsNotAnAbsentOne:
             def __init__(self, wrapped):
                 self._wrapped = wrapped
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return self._wrapped.__exit__(*exc)
+            def fileno(self):
+                return self._wrapped.fileno()
 
             def __iter__(self):
                 raise OSError(5, "I/O error")
@@ -1864,13 +1856,12 @@ class TestUnreadableSegmentIsNotAnAbsentOne:
             def read(self, *args):
                 raise OSError(5, "I/O error")
 
-        def failing_open(self, *args, **kwargs):
-            handle = real_open(self, *args, **kwargs)
-            if self == log_path and args and args[0] == "rb":
-                return FailsMidRead(handle)
-            return handle
+        @contextlib.contextmanager
+        def failing_open(path):
+            with real_open_regular(path) as handle:
+                yield FailsMidRead(handle) if path == log_path else handle
 
-        monkeypatch.setattr(Path, "open", failing_open)
+        monkeypatch.setattr(selection_log_module, "open_regular_file", failing_open)
         result = _run_feedback(tmp_path, log_path, "--last", "--user-corrected", "--json")
         monkeypatch.undo()
 
@@ -1900,14 +1891,16 @@ class TestUnreadableSegmentIsNotAnAbsentOne:
         log_path = tmp_path / "log.jsonl"
         _write_lines(log_path, [_sel(selection_id="other")])
 
-        real_open = Path.open
+        real_open_regular = selection_log_module.open_regular_file
 
-        def failing_open(self, *args, **kwargs):
-            if self == log_path and args and args[0] == "rb":
+        @contextlib.contextmanager
+        def failing_open(path):
+            if path == log_path:
                 raise OSError(5, "I/O error")
-            return real_open(self, *args, **kwargs)
+            with real_open_regular(path) as handle:
+                yield handle
 
-        monkeypatch.setattr(Path, "open", failing_open)
+        monkeypatch.setattr(selection_log_module, "open_regular_file", failing_open)
         with pytest.raises(selection_log_module.SelectionLogUnreadable):
             selection_log_module.resolve_selection(log_path, selection_id="dup")
         monkeypatch.undo()
@@ -2830,14 +2823,16 @@ class TestSelectionFeedbackRobustness:
         log_path = tmp_path / "log.jsonl"
         _seed_log(tmp_path / "log.jsonl.1", rows=[{"server": "gh", "tool": "gh__rot"}])
         _seed_log(log_path, rows=[{"server": "gh", "tool": "gh__a"}])
-        real_open = Path.open
+        real_open_regular = selection_log_module.open_regular_file
 
-        def refuse_backup(self, *args, **kwargs):
-            if self.name.endswith(".1"):
+        @contextlib.contextmanager
+        def refuse_backup(path):
+            if path.name.endswith(".1"):
                 raise PermissionError(13, "Permission denied")
-            return real_open(self, *args, **kwargs)
+            with real_open_regular(path) as handle:
+                yield handle
 
-        monkeypatch.setattr(Path, "open", refuse_backup)
+        monkeypatch.setattr(selection_log_module, "open_regular_file", refuse_backup)
         result = _run_feedback(tmp_path, log_path, "--last", "--user-corrected", "--json")
         assert result.exit_code == 1
         assert json.loads(result.output)["error"] == "log_unreadable"
@@ -3643,3 +3638,30 @@ def test_replay_escapes_an_evaluation_error(tmp_path, monkeypatch):
     monkeypatch.setattr(selection_cmd, "evaluate_selection", failing)
     result = _run_replay(tmp_path, "--no-telemetry")
     _assert_value_escaped(result, False)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_reader_refuses_a_fifo_segment_instead_of_blocking(tmp_path: Path) -> None:
+    # #1649: discovery admits the active path on exists(), which a FIFO passes;
+    # opening it with no writer blocked the reader (replay --log, feedback).
+    import errno
+
+    path = tmp_path / "selection.jsonl"
+    os.mkfifo(path)
+    reader = selection_log_module.TelemetryReader(path)
+    outcome: list[BaseException | object] = []
+
+    def _consume() -> None:
+        try:
+            outcome.append(list(reader.records()))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_consume, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a FIFO segment"
+    (result,) = outcome
+    assert isinstance(result, selection_log_module.SelectionLogUnreadable), result
+    assert result.segment == "selection.jsonl"
+    assert isinstance(result.error, OSError) and result.error.errno == errno.EINVAL
