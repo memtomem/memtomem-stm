@@ -156,9 +156,7 @@ changes inline only. See the deprecation policy in
   when a tool call stops waiting for that reconnect at its deadline (or reaches
   the wait with its deadline already spent): the call used to wait through
   `asyncio.shield`, which could hand the reconnect's later failure to that
-  handler, and the handler could log the transport error's text (an
-  abandoned wait on every supported Python, one cut short at the deadline on
-  3.14).
+  handler, and the handler could log the transport error's text.
   **Behavior change**: that warning no longer carries a traceback (#498 added
   one), and its message now shows the failure as the awaited paths' messages
   do: the text of an error STM wrote itself (a policy denial, a lock timeout)

@@ -593,8 +593,6 @@ async def test_recovery_wait_past_deadline_reports_nothing(tmp_path, caplog, dea
     ``deadline_clock`` keeps the call's deadline from moving on its own, so
     the real ``asyncio.timeout`` expires inside the wait.
     """
-    from memtomem_stm.proxy.manager import _await_shared
-
     mgr, cfg, conn, entered, gate, group, reconnect_server = _recovery_wait_setup(tmp_path)
     loop = asyncio.get_running_loop()
     handled: list[dict[str, Any]] = []
@@ -618,46 +616,66 @@ async def test_recovery_wait_past_deadline_reports_nothing(tmp_path, caplog, dea
             patch.object(mgr, "_schedule_reconnect_for_next_call", side_effect=record_schedule),
             caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"),
         ):
-            if case == "older-generation":
-                # A recovery for generation 0 is still running when generation
-                # 1, published since, fails too: the dispatch drains the older
-                # task before it may schedule one for generation 1.
-                older = mgr._schedule_reconnect_for_next_call("s", cfg, "terminal failure")
-                assert older is not None
-                async with asyncio.timeout(5):
-                    await entered.wait()
-                conn.reconnect_generation += 1
-                conn.unavailable_generation = conn.reconnect_generation
-            await _fetch_until_deadline(mgr)
-            # Positive control: the dispatch reached the wait it is meant to
-            # exercise, not an earlier deadline check.
-            reasons = [reason for reason, _ in scheduled]
-            if case == "older-generation":
-                assert _REQUIRED not in reasons, reasons
-                task = older
-            else:
-                assert reasons and reasons[0] == _REQUIRED, reasons
-                task = scheduled[0][1]
-            assert task is not None
-            # The recovery the waiter gave up on is still the shared one and
-            # still running: a waiter that cancelled it would leave a new task
-            # in its place.
-            assert conn.recovery_task is task
-            assert not task.done()
-            # The next caller that waits on the shared task gets the failure.
-            survivor = asyncio.ensure_future(_await_shared(task))
-            await asyncio.sleep(0)
-            assert not survivor.done()
-            gate.set()
-            (outcome,) = await asyncio.gather(survivor, return_exceptions=True)
-            await _settle(task)
+            async with asyncio.timeout(5):
+                outcome = await _drive_recovery_wait(mgr, cfg, conn, entered, gate, case, scheduled)
     finally:
+        # Never leave the recovery blocked: a failed assertion above would
+        # otherwise carry a pending task into the loop's teardown.
+        gate.set()
+        await asyncio.gather(*mgr._background_tasks, return_exceptions=True)
         loop.set_exception_handler(previous)
 
     assert handled == [], [repr(c) for c in handled]
     assert outcome is group
     _assert_clean(_rendered(caplog), "Background upstream_reconnect task failed for s/*")
     assert conn.unavailable_generation is not None
+
+
+async def _drive_recovery_wait(
+    mgr: Any,
+    cfg: Any,
+    conn: Any,
+    entered: asyncio.Event,
+    gate: asyncio.Event,
+    case: str,
+    scheduled: list[tuple[str, Any]],
+) -> Any:
+    """Make one dispatch give up on the shared recovery; return what a later waiter gets."""
+    from memtomem_stm.proxy.manager import _await_shared
+
+    if case == "older-generation":
+        # A recovery for generation 0 is still running when generation
+        # 1, published since, fails too: the dispatch drains the older
+        # task before it may schedule one for generation 1.
+        older = mgr._schedule_reconnect_for_next_call("s", cfg, "terminal failure")
+        assert older is not None
+        await entered.wait()
+        conn.reconnect_generation += 1
+        conn.unavailable_generation = conn.reconnect_generation
+    await _fetch_until_deadline(mgr)
+    # Positive control: the dispatch reached the wait it is meant to
+    # exercise, not an earlier deadline check.
+    reasons = [reason for reason, _ in scheduled]
+    if case == "older-generation":
+        assert _REQUIRED not in reasons, reasons
+        task = older
+    else:
+        assert reasons and reasons[0] == _REQUIRED, reasons
+        task = scheduled[0][1]
+    assert task is not None
+    # The recovery the waiter gave up on is still the shared one and
+    # still running: a waiter that cancelled it would leave a new task
+    # in its place.
+    assert conn.recovery_task is task
+    assert not task.done()
+    # The next caller that waits on the shared task gets the failure.
+    survivor = asyncio.ensure_future(_await_shared(task))
+    await asyncio.sleep(0)
+    assert not survivor.done()
+    gate.set()
+    (outcome,) = await asyncio.gather(survivor, return_exceptions=True)
+    await _settle(task)
+    return outcome
 
 
 async def test_extractor_unavailable_line(tmp_path, caplog):
