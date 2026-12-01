@@ -20,12 +20,15 @@ Categories, so a new site has a place to go:
   extractor unavailable;
 * LLM compression / extraction, auto-index / fact indexing, embedding scorer.
 
-Tracebacks (``exc_info``) are out of scope here (#1086): only the message.
+Tracebacks (``exc_info``) are out of scope here (#1086): only the message —
+except for the detached background-task callbacks, whose whole rendered record,
+traceback included, is checked (#1644).
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import sys
 from pathlib import Path
@@ -397,6 +400,282 @@ async def test_background_task_failure_line(tmp_path, caplog):
     text = _messages(caplog)
     assert "Background auto_index task failed for srv/tool" in text
     _assert_clean(text, "HTTP 401 (HTTPStatusError)")
+    # A detached task has no caller to hand the exception to, so this line is
+    # its only report — and a traceback would repeat the message (#1644).
+    _assert_clean(_rendered(caplog), "HTTP 401 (HTTPStatusError)")
+
+
+async def test_background_task_failure_keeps_stm_text(tmp_path, caplog):
+    """The line shows a failure as the awaited paths do: STM's own text, capped.
+
+    ``exception_summary`` alone would reduce it to ``RuntimeError`` (#1644).
+    """
+    from memtomem_stm.proxy.manager import MAX_ERROR_MESSAGE_CHARS, _mark_safe_upstream_error
+
+    mgr = _manager(tmp_path)
+    pinned = "Upstream 'srv' deadline reached " + "x" * MAX_ERROR_MESSAGE_CHARS
+    error = RuntimeError(_URL)
+    _mark_safe_upstream_error(error, pinned)
+
+    async def _fail() -> None:
+        raise error
+
+    task = asyncio.ensure_future(_fail())
+    await asyncio.gather(task, return_exceptions=True)
+    with caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"):
+        mgr._on_background_task_done("auto_index", "srv", "tool", task)
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert message == (
+        f"Background auto_index task failed for srv/tool: {pinned[:MAX_ERROR_MESSAGE_CHARS]}"
+    )
+    _assert_clean(_rendered(caplog), "deadline reached")
+
+
+def _rendered(caplog: pytest.LogCaptureFixture) -> str:
+    """Every record as a handler prints it: message plus any traceback."""
+    formatter = logging.Formatter()
+    return "\n".join(formatter.format(r) for r in caplog.records)
+
+
+def _exit_group() -> BaseExceptionGroup:
+    """A process exit beside a transport error that quotes the canaries.
+
+    The shape ``_UpstreamConnectionOwner.close()`` lets through: a group that
+    carries a ``KeyboardInterrupt`` passes every ``except Exception`` (#1617).
+    """
+    return BaseExceptionGroup("unwind", [KeyboardInterrupt(), _http_error()])
+
+
+async def test_detached_reconnect_exit_group_is_redacted(tmp_path, caplog):
+    """A recovery task ending in a process-exit group is reported once, redacted.
+
+    Both done-callbacks see the task: the background one logs it, the recovery
+    one must not raise it into the loop's exception handler, whose default
+    logs the whole group with its traceback (#1644).
+    """
+    from memtomem_stm.proxy.config import UpstreamServerConfig
+    from memtomem_stm.proxy.manager import UpstreamConnection
+
+    cfg = UpstreamServerConfig(prefix="s")
+    mgr = _manager(tmp_path, upstream_servers={"s": cfg})
+    conn = UpstreamConnection(name="s", config=cfg, session=AsyncMock(), tools=[])
+    mgr._connections["s"] = conn
+    failed_generation = conn.reconnect_generation
+    conn.unavailable_generation = failed_generation
+    group = _exit_group()
+
+    loop = asyncio.get_running_loop()
+    handled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: handled.append(context))
+    try:
+        with (
+            patch.object(mgr, "_reconnect_server", AsyncMock(side_effect=group)),
+            caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"),
+        ):
+            task = mgr._schedule_reconnect_for_next_call("s", cfg, "terminal failure")
+            assert task is not None
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert handled == [], [c.get("message") for c in handled]
+    # An awaiting caller still receives the failure itself.
+    assert outcome is group
+    reports = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Background ")]
+    assert reports == ["Background upstream_reconnect task failed for s/*: KeyboardInterrupt"]
+    _assert_clean(_rendered(caplog), "KeyboardInterrupt")
+    assert conn.recovery_task is None
+    assert conn.recovery_generation is None
+    assert conn.unavailable_generation == failed_generation
+
+
+async def test_recovery_callback_does_not_redeliver_a_bare_exit():
+    """A bare exit left the loop from the task's own step; the callback is quiet.
+
+    Raising it again from the callback would deliver it a second time when the
+    loop resumes for shutdown, and its context chain carries the transport
+    error. The stored exception stays on the task for awaiting callers (#1644).
+    """
+    from memtomem_stm.proxy.config import UpstreamServerConfig
+    from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
+
+    cfg = UpstreamServerConfig(prefix="s")
+    conn = UpstreamConnection(name="s", config=cfg, session=AsyncMock(), tools=[])
+    try:
+        try:
+            raise _http_error()
+        except httpx.HTTPStatusError:
+            raise KeyboardInterrupt  # noqa: B904 - the implicit context is the point
+    except KeyboardInterrupt as caught:
+        exit_exc = caught
+    assert isinstance(exit_exc.__context__, httpx.HTTPStatusError)
+
+    future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    future.set_exception(exit_exc)
+    conn.recovery_task = future  # type: ignore[assignment]
+    conn.recovery_generation = 0
+    conn.unavailable_generation = 0
+
+    try:
+        ProxyManager._on_recovery_task_done(conn, 0, future)  # type: ignore[arg-type]
+    except KeyboardInterrupt:
+        # Fail as an assertion: an escaping KeyboardInterrupt would stop pytest.
+        pytest.fail("the recovery callback re-raised the stored exit")
+
+    assert conn.recovery_task is None
+    assert conn.recovery_generation is None
+    assert conn.unavailable_generation == 0
+    assert future.exception() is exit_exc
+
+
+def _recovery_wait_setup(tmp_path: Path):
+    """A manager whose next dispatch must first wait on a recovery that fails late.
+
+    The recovery sets ``entered`` once it runs, blocks on ``gate`` and then
+    raises ``_exit_group()``.
+    """
+    from memtomem_stm.proxy.config import UpstreamServerConfig
+    from memtomem_stm.proxy.manager import UpstreamConnection
+
+    cfg = UpstreamServerConfig(prefix="s", call_timeout_seconds=0.05, overall_deadline_seconds=0.05)
+    mgr = _manager(tmp_path, upstream_servers={"s": cfg})
+    conn = UpstreamConnection(name="s", config=cfg, session=AsyncMock(), tools=[])
+    mgr._connections["s"] = conn
+    conn.unavailable_generation = conn.reconnect_generation
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    group = _exit_group()
+
+    async def reconnect_server(name: str, reconnect_cfg: Any) -> None:
+        entered.set()
+        await gate.wait()
+        raise group
+
+    return mgr, cfg, conn, entered, gate, group, reconnect_server
+
+
+async def _fetch_until_deadline(mgr: Any) -> None:
+    """Run the real dispatch path until it fails on its deadline.
+
+    Nothing of the failure is kept: its traceback holds the frames, and with
+    them whatever the wait left behind, which ``gc`` must be free to collect.
+    """
+    try:
+        await mgr._fetch_upstream("s", "t", {}, trace_id=None, cfg_snap=mgr._config)
+    except TimeoutError:
+        return
+    pytest.fail("the dispatch did not fail on its deadline")
+
+
+async def _settle(task: asyncio.Task[Any]) -> None:
+    await asyncio.gather(task, return_exceptions=True)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    gc.collect()
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+_REQUIRED = "required before next dispatch"
+
+
+@pytest.mark.parametrize("case", ["during-wait", "on-entry", "older-generation"])
+async def test_recovery_wait_past_deadline_reports_nothing(tmp_path, caplog, deadline_clock, case):
+    """A dispatch that gives up on a shared recovery leaves nothing to report it.
+
+    The recovery keeps running for the next caller and later fails with a
+    process-exit group. No wait that the deadline cut short, that began with
+    the deadline already spent, or that drained an older generation's
+    recovery may leave a future or callback that hands the group to the loop's
+    exception handler, which logs it with the transport error's text (#1644).
+    ``deadline_clock`` keeps the call's deadline from moving on its own, so
+    the real ``asyncio.timeout`` expires inside the wait.
+    """
+    mgr, cfg, conn, entered, gate, group, reconnect_server = _recovery_wait_setup(tmp_path)
+    loop = asyncio.get_running_loop()
+    handled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: handled.append(context))
+    schedule = mgr._schedule_reconnect_for_next_call
+    scheduled: list[tuple[str, Any]] = []
+
+    def record_schedule(*args: Any, **kwargs: Any) -> Any:
+        task = schedule(*args, **kwargs)
+        scheduled.append((args[2], task))
+        if case == "on-entry" and args[2] == _REQUIRED:
+            # Spend the deadline while the recovery is scheduled, so it has
+            # already passed when the dispatch reaches the wait for it.
+            deadline_clock.advance(1_000.0)
+        return task
+
+    try:
+        with (
+            patch.object(mgr, "_reconnect_server", side_effect=reconnect_server),
+            patch.object(mgr, "_schedule_reconnect_for_next_call", side_effect=record_schedule),
+            caplog.at_level(logging.DEBUG, logger="memtomem_stm.proxy.manager"),
+        ):
+            async with asyncio.timeout(5):
+                outcome = await _drive_recovery_wait(mgr, cfg, conn, entered, gate, case, scheduled)
+    finally:
+        # Never leave the recovery blocked: a failed assertion above would
+        # otherwise carry a pending task into the loop's teardown.
+        gate.set()
+        await asyncio.gather(*mgr._background_tasks, return_exceptions=True)
+        loop.set_exception_handler(previous)
+
+    assert handled == [], [repr(c) for c in handled]
+    assert outcome is group
+    _assert_clean(_rendered(caplog), "Background upstream_reconnect task failed for s/*")
+    assert conn.unavailable_generation is not None
+
+
+async def _drive_recovery_wait(
+    mgr: Any,
+    cfg: Any,
+    conn: Any,
+    entered: asyncio.Event,
+    gate: asyncio.Event,
+    case: str,
+    scheduled: list[tuple[str, Any]],
+) -> Any:
+    """Make one dispatch give up on the shared recovery; return what a later waiter gets."""
+    from memtomem_stm.proxy.manager import _await_shared
+
+    if case == "older-generation":
+        # A recovery for generation 0 is still running when generation
+        # 1, published since, fails too: the dispatch drains the older
+        # task before it may schedule one for generation 1.
+        older = mgr._schedule_reconnect_for_next_call("s", cfg, "terminal failure")
+        assert older is not None
+        await entered.wait()
+        conn.reconnect_generation += 1
+        conn.unavailable_generation = conn.reconnect_generation
+    await _fetch_until_deadline(mgr)
+    # Positive control: the dispatch reached the wait it is meant to
+    # exercise, not an earlier deadline check.
+    reasons = [reason for reason, _ in scheduled]
+    if case == "older-generation":
+        assert _REQUIRED not in reasons, reasons
+        task = older
+    else:
+        assert reasons and reasons[0] == _REQUIRED, reasons
+        task = scheduled[0][1]
+    assert task is not None
+    # The recovery the waiter gave up on is still the shared one and
+    # still running: a waiter that cancelled it would leave a new task
+    # in its place.
+    assert conn.recovery_task is task
+    assert not task.done()
+    # The next caller that waits on the shared task gets the failure.
+    survivor = asyncio.ensure_future(_await_shared(task))
+    await asyncio.sleep(0)
+    assert not survivor.done()
+    gate.set()
+    (outcome,) = await asyncio.gather(survivor, return_exceptions=True)
+    await _settle(task)
+    return outcome
 
 
 async def test_extractor_unavailable_line(tmp_path, caplog):

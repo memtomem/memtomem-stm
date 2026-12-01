@@ -2194,7 +2194,9 @@ class TestAtomicSave:
 
         monkeypatch.setattr("memtomem_stm.utils.fileio.os.replace", boom)
         with pytest.raises(OSError, match="simulated rename"):
-            _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+            _write_mcp_json_for_stm(
+                tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+            )
 
         assert mcp_path.read_text(encoding="utf-8") == prior  # untouched
         assert list(tmp_path.glob(".mcp.json.*.tmp")) == []  # no temp litter
@@ -2209,7 +2211,9 @@ class TestAtomicSave:
         mcp_path = tmp_path / ".mcp.json"
         mcp_path.write_text("{}", encoding="utf-8")
         mcp_path.chmod(0o644)
-        _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        _write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
         assert (mcp_path.stat().st_mode & 0o777) == 0o644
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
@@ -2383,7 +2387,9 @@ class TestAtomicSave:
     def test_write_mcp_json_new_file_gets_project_mode(self, tmp_path: Path) -> None:
         from memtomem_stm.cli.proxy import _write_mcp_json_for_stm
 
-        _write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+        _write_mcp_json_for_stm(
+            tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+        )
         assert ((tmp_path / ".mcp.json").stat().st_mode & 0o777) == 0o644
 
     def test_save_writes_payload_and_leaves_no_temp_file(self, tmp_path: Path) -> None:
@@ -2460,7 +2466,9 @@ class TestWriteMcpJsonParseSafety:
     def _write(target_dir: Path) -> Path:
         from memtomem_stm.cli.proxy import _write_mcp_json_for_stm
 
-        return _write_mcp_json_for_stm(target_dir, "memtomem-stm", [])[0]
+        return _write_mcp_json_for_stm(
+            target_dir, "memtomem-stm", [], proxy_config=target_dir / "stm_proxy.json"
+        )[0]
 
     def test_corrupt_json_aborts_and_leaves_bytes_untouched(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -2599,6 +2607,7 @@ class TestWriteMcpJsonParseSafety:
             "/new/python",
             ["-m", "memtomem_stm"],
             {"MEMTOMEM_STM_SURFACING__USE_DAEMON": "true"},
+            proxy_config=tmp_path / "stm_proxy.json",
         )
 
         assert mcp_path.read_bytes() == prior
@@ -2636,6 +2645,7 @@ class TestWriteMcpJsonParseSafety:
                 "MEMTOMEM_STM_SURFACING__USE_DAEMON": "true",
                 "MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS": "12",
             },
+            proxy_config=tmp_path / "stm_proxy.json",
             replace_existing=True,
         )
 
@@ -9023,7 +9033,9 @@ class TestUnmanagedSources:
         monkeypatch.setattr(proxy_mod, "_prune_from_source", fail_if_called)
 
         pruned, failed = proxy_mod._prune_imported_candidates(
-            [self._cursor_candidate()], pruned_at="2026-09-03T00:00:00Z"
+            [self._cursor_candidate()],
+            pruned_at="2026-09-03T00:00:00Z",
+            proxy_config=tmp_path / "stm_proxy.json",
         )
 
         assert (pruned, failed) == ([], [])
@@ -9055,6 +9067,7 @@ class TestUnmanagedSources:
         pruned, failed = proxy_mod._prune_imported_candidates(
             [self._cursor_candidate()],
             pruned_at="2026-09-03T00:00:00Z",
+            proxy_config=tmp_path / "stm_proxy.json",
             allowed_sources={("cursor-tool", "Cursor (user)")},
         )
 
@@ -9105,7 +9118,7 @@ class TestUnmanagedSources:
         )
 
         pruned, failed = proxy_mod._prune_imported_candidates(
-            [cand], pruned_at="2026-09-03T00:00:00Z"
+            [cand], pruned_at="2026-09-03T00:00:00Z", proxy_config=tmp_path / "stm_proxy.json"
         )
 
         assert failed == []
@@ -9877,7 +9890,7 @@ class TestAddFromClientsNonInteractive:
         monkeypatch.setattr(
             proxy_mod,
             "_prune_imported_candidates",
-            lambda cands, pruned_at, allowed_sources=None: (
+            lambda cands, pruned_at, proxy_config, allowed_sources=None: (
                 [("filesystem", "Claude Code (user)")],
                 [],
             ),
