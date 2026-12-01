@@ -1414,12 +1414,121 @@ def _echo_kept_registration(mcp_path: Path) -> None:
         click.echo(f"    {_disp(refresh)}")
 
 
+def _stat_unless_absent(path: Path) -> os.stat_result | None:
+    """``os.stat`` of ``path``; ``None`` only when the path does not exist.
+
+    Unlike ``Path.exists`` (which answers ``False`` for every ``OSError``),
+    a permission error or a symlink loop propagates, so the caller can tell
+    "absent" from "could not look".
+    """
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _proxy_config_alias(dest: Path, proxy_config: Path) -> tuple[str, str | None]:
+    """Whether a host-config destination is the proxy config (#1636).
+
+    Returns ``("yes", None)``, ``("no", None)`` or ``("unknown", <exception
+    type name>)``. Both paths are resolved as :func:`atomic_write_text`
+    resolves its target (``expanduser().resolve()``), so a symlink, a
+    symlinked parent, a dangling symlink or a ``~`` reaches the same file
+    here as in the writer. Then, with every probe classified as present,
+    absent or failed:
+
+    * resolved paths equal as strings → yes (``Path`` equality is
+      case-insensitive on Windows and would equate distinct files);
+    * both files present → yes exactly when they are the same file
+      (``samestat``; a hard link counts, conservatively);
+    * exactly one present → no: a case variant of an existing file would
+      have stat-ed as that file on a case-insensitive filesystem;
+    * both absent → they can only become one entry under names equal up to
+      case in the same directory; names that differ → no, else compare the
+      parent directories: both present → ``samestat``, exactly one present
+      → no, neither present → unknown;
+    * any probe that fails for a reason other than absence (a permission
+      error, a symlink loop, an unexpandable ``~user``, a NUL byte) → unknown.
+    """
+    try:
+        target = dest.expanduser().resolve()
+        config = proxy_config.expanduser().resolve()
+        if str(target) == str(config):
+            return ("yes", None)
+        target_st = _stat_unless_absent(target)
+        config_st = _stat_unless_absent(config)
+        if target_st is not None and config_st is not None:
+            return ("yes" if os.path.samestat(target_st, config_st) else "no", None)
+        if target_st is not None or config_st is not None:
+            # One name resolves to a file and the other to nothing, so they
+            # are different entries: on a case-insensitive filesystem a case
+            # variant of an existing file would have stat-ed as that file.
+            return ("no", None)
+        # Neither exists yet: only names equal up to case in one directory
+        # can become one entry.
+        if target.name.casefold() != config.name.casefold():
+            return ("no", None)
+        target_parent = _stat_unless_absent(target.parent)
+        config_parent = _stat_unless_absent(config.parent)
+        if target_parent is not None and config_parent is not None:
+            return ("yes" if os.path.samestat(target_parent, config_parent) else "no", None)
+        if target_parent is not None or config_parent is not None:
+            # An existing directory and an absent one are not one directory.
+            return ("no", None)
+        return ("unknown", "both parent directories are absent")
+    except (OSError, RuntimeError, ValueError) as exc:
+        # RuntimeError: a symlink loop before Python 3.13.
+        return ("unknown", type(exc).__name__)
+
+
+def _proxy_config_alias_error(dest: Path, proxy_config: Path) -> str | None:
+    """The refusal for a host-config write into the proxy config, or ``None``.
+
+    Fails closed: an ``unknown`` answer from :func:`_proxy_config_alias` is a
+    refusal too. The text is raw (it also lands in ``--json`` output);
+    terminal callers apply ``_disp``.
+    """
+    verdict, reason = _proxy_config_alias(dest, proxy_config)
+    if verdict == "no":
+        return None
+    if verdict == "unknown":
+        return (
+            f"cannot tell whether the host config {dest} is the proxy config "
+            f"{proxy_config} ({reason}); refusing to modify it, nothing was written"
+        )
+    return (
+        f"the host config {dest} is the proxy config {proxy_config}; "
+        "refusing to modify it, nothing was written"
+    )
+
+
+def _proxy_config_alias_hint(host_config: Path, proxy_config: Path, retry: str) -> str | None:
+    """Manual step for a row refused by :func:`_proxy_config_alias_error`.
+
+    ``None`` when the row was not refused for that reason, so the caller
+    prints its usual hint. A confirmed alias and an undecidable one are
+    worded apart: only the first is stated as fact.
+    """
+    verdict, _ = _proxy_config_alias(host_config, proxy_config)
+    if verdict == "no":
+        return None
+    if verdict == "yes":
+        head = f"# {_disp(str(host_config))} is the proxy config {_disp(str(proxy_config))}"
+    else:
+        head = (
+            f"# STM cannot tell whether {_disp(str(host_config))} is the proxy config "
+            f"{_disp(str(proxy_config))}; check that the path can be read"
+        )
+    return f"{head}: {retry}"
+
+
 def _write_mcp_json_for_stm(
     target_dir: Path,
     server_cmd: str,
     server_args: list[str],
     env: dict[str, str] | None = None,
     *,
+    proxy_config: Path,
     replace_existing: bool = False,
 ) -> tuple[Path, bool]:
     """Write or merge ``<target_dir>/.mcp.json`` with the memtomem-stm entry.
@@ -1430,6 +1539,12 @@ def _write_mcp_json_for_stm(
     registration already in the file. On abort the file is left untouched.
     """
     mcp_path = target_dir / ".mcp.json"
+    alias = _proxy_config_alias_error(mcp_path, proxy_config)
+    if alias is not None:
+        # One line, and the last on stderr: the ``--json`` setup wrapper
+        # reports the last stderr line as its ``message``.
+        click.echo(f"{_err('Error:')} {_disp(alias)}.", err=True)
+        raise SystemExit(1)
     existing: dict[str, Any]
     if mcp_path.exists():
         try:
@@ -1731,6 +1846,7 @@ def _run_mcp_integration(
             server_cmd,
             server_args,
             server_env,
+            proxy_config=config_path,
             replace_existing=replace_registration,
         )
         if written:
@@ -1791,6 +1907,7 @@ def _run_mcp_integration(
         server_cmd,
         server_args,
         server_env,
+        proxy_config=config_path,
         replace_existing=replace_registration,
     )
     if written:
@@ -3344,10 +3461,11 @@ def _render_compression_block(
             click.echo(line)
     elif max_history is not None:
         click.echo(
-            f"  Window: retained rows only; this config caps each source at {max_history:,} rows\n"
-            "    (proxy.metrics.max_history). The oldest are trimmed in batches, so a source\n"
-            "    can briefly exceed it; `mms hook` takes its cap only from\n"
-            "    MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY."
+            "  Window: retained rows only. This config resolves proxy.metrics.max_history to\n"
+            f"    {max_history:,}; rows are trimmed at the cap of the process doing the trimming,"
+            " which\n"
+            "    can differ from it. `mms hook` uses the value from its environment (default\n"
+            "    10,000), not the proxy JSON's."
         )
     unknown = summary.get("unclassified_mcp_calls", 0)
     if unknown:
@@ -3676,8 +3794,9 @@ def stats(
 
     Reads ``proxy_metrics.db`` and ``stm_feedback.db`` read-only (it never
     creates or migrates them) and reports totals over the rows still retained
-    (``proxy.metrics.max_history`` per source, ``retention_days`` for
-    progressive reads and surfacing), not all-time totals. ``--all-time`` switches
+    (trimmed per source at the ``proxy.metrics.max_history`` of the process that
+    trims, ``retention_days`` for progressive reads and surfacing), not all-time
+    totals. ``--all-time`` switches
     the compression section to the never-pruned daily rollup plus retained rows
     (#1316), and the progressive section to its per-response rollup plus retained
     rows (#1328), and the surfacing counts to theirs (#1650). The cache block
@@ -5748,6 +5867,25 @@ def _overlap_hint(cand: _DiscoveredCandidate) -> str:
     return f"  ({'; '.join(parts)})"
 
 
+def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
+    """:func:`_source_removal_hint`, unless the source file is the proxy config.
+
+    Used wherever a removal hint is printed for a prunable source — a failed
+    prune row, or the import-only "still registered" note. When the Claude
+    Desktop config is the proxy config (#1636), "edit that file by hand" is
+    the write the prune refusal exists to prevent. The alias is asked from
+    the same inputs as the refusal, never read back out of an error text.
+    """
+    spec = _SOURCE_BY_LABEL.get(source)
+    if spec is not None and spec.managed and spec.claude_scope is None:
+        hint = _proxy_config_alias_hint(
+            _desktop_config_path(), proxy_config, "give the two separate files, then prune."
+        )
+        if hint is not None:
+            return hint
+    return _source_removal_hint(name, source)
+
+
 def _source_removal_hint(name: str, source: str) -> str:
     """One informational shell-line telling the user how to remove a server
     from the client that originated it.
@@ -5837,7 +5975,9 @@ def _print_conflict_rows(candidates: list[_DiscoveredCandidate]) -> None:
         click.echo(f"{_warn('Note:')} {row}")
 
 
-def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate]) -> None:
+def _print_source_removal_hints(
+    imported_candidates: list[_DiscoveredCandidate], *, config_path: Path
+) -> None:
     """Print the post-import dual-registration warning, deduped across sources.
 
     A single server can be discovered in more than one client (e.g. Claude
@@ -5850,7 +5990,7 @@ def _print_source_removal_hints(imported_candidates: list[_DiscoveredCandidate])
     seen: set[str] = set()
     for cand in imported_candidates:
         for registration in cand.registrations:
-            line = _source_removal_hint(cand.name, registration.source)
+            line = _source_removal_hint_for(cand.name, registration.source, config_path)
             if line in seen:
                 continue
             seen.add(line)
@@ -6104,6 +6244,7 @@ def _prune_imported_candidates(
     imported_candidates: list[_DiscoveredCandidate],
     *,
     pruned_at: str,
+    proxy_config: Path,
     allowed_sources: set[tuple[str, str]] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
     """Prune each imported candidate from every source that registered it.
@@ -6150,6 +6291,14 @@ def _prune_imported_candidates(
                 # copies of the rule drift apart.
                 failed.append((cand.name, src, refusal))
                 continue
+            if registration.spec.claude_scope is None:
+                # The direct-edit writer (`_desktop_json_remove_entry`) is the
+                # only one here that opens a file STM picks; refused before
+                # the backup append for the same reason as above (#1636).
+                alias = _proxy_config_alias_error(_desktop_config_path(), proxy_config)
+                if alias is not None:
+                    failed.append((cand.name, src, alias))
+                    continue
             ok, err = _append_pruned_backup(
                 cand.name, registration.source_ref, registration.raw, pruned_at
             )
@@ -6318,7 +6467,7 @@ def _handle_source_prune(
 
     if not should_prune:
         if not quiet:
-            _print_source_removal_hints(imported_candidates)
+            _print_source_removal_hints(imported_candidates, config_path=config_path)
             _print_conflict_rows(imported_candidates)
         return [], [], manual
 
@@ -6326,6 +6475,7 @@ def _handle_source_prune(
     pruned, failed = _prune_imported_candidates(
         imported_candidates,
         pruned_at=pruned_at,
+        proxy_config=config_path,
         allowed_sources={(row["name"], row["source"]) for row in writable},
     )
     servers = data.get("upstream_servers")
@@ -6333,7 +6483,7 @@ def _handle_source_prune(
         servers, imported_candidates, pruned, pruned_at
     ):
         _save(config_path, data)
-    _report_prune_results(pruned, failed, quiet_success=quiet)
+    _report_prune_results(pruned, failed, config_path=config_path, quiet_success=quiet)
     if not quiet:
         _print_manual_prune_rows(manual)
         _print_conflict_rows(imported_candidates)
@@ -6344,6 +6494,7 @@ def _report_prune_results(
     pruned: list[tuple[str, str]],
     failed: list[tuple[str, str, str]],
     *,
+    config_path: Path,
     quiet_success: bool = False,
 ) -> bool:
     """Print the prune outcome — shared by ``_handle_source_prune`` and the
@@ -6375,7 +6526,7 @@ def _report_prune_results(
         click.echo("", err=True)
         click.echo("To remove them manually:", err=True)
         for name, src, _ in failed:
-            click.echo(f"  {_source_removal_hint(name, src)}", err=True)
+            click.echo(f"  {_source_removal_hint_for(name, src, config_path)}", err=True)
     return bool(failed)
 
 
@@ -8788,7 +8939,12 @@ def prune(
             "conflicts": conflicts or [],
             "pruned": [{"name": n, "source": s} for n, s in pruned],
             "failed": [
-                {"name": n, "source": s, "error": e, "hint": _source_removal_hint(n, s)}
+                {
+                    "name": n,
+                    "source": s,
+                    "error": e,
+                    "hint": _source_removal_hint_for(n, s, resolved),
+                }
                 for n, s, e in failed
             ],
             # Plugin servers STM never imported, so prune has nothing to
@@ -8932,6 +9088,7 @@ def prune(
         pruned, failed = _prune_imported_candidates(
             dual,
             pruned_at=pruned_at,
+            proxy_config=resolved,
             allowed_sources=allowed_sources,
         )
     else:
@@ -8944,7 +9101,9 @@ def prune(
         _save(resolved, data)
     # In --json mode the stdout success block is replaced by the payload;
     # the stderr failure diagnostics keep printing (stdout stays pure JSON).
-    had_failures = _report_prune_results(pruned, failed, quiet_success=as_json)
+    had_failures = _report_prune_results(
+        pruned, failed, config_path=resolved, quiet_success=as_json
+    )
     if as_json:
         _echo_json(_prune_json_payload(planned, pruned, failed, manual, _conflict_rows(dual)))
     if had_failures:
@@ -9281,6 +9440,59 @@ def _claude_mcp_add_json(
         msg = (result.stderr or result.stdout or "").strip()
         return (False, msg or f"`claude mcp add-json` exited {result.returncode}")
     return (True, None)
+
+
+def _eject_failure_hint(
+    name: str, kind: str, path: str | None, payload: dict[str, Any], proxy_config: Path
+) -> str:
+    """Manual step for a failed eject row.
+
+    A row refused because its host config is the proxy config (#1636) gets
+    no paste-into-this-file instruction — following it would make the write
+    the refusal prevented. The alias is asked again from the same inputs as
+    the refusal, not read back out of the error text.
+    """
+    for host_config in _eject_alias_paths(kind, path):
+        hint = _proxy_config_alias_hint(
+            host_config,
+            proxy_config,
+            # ``--to`` does not override a usable recorded origin, so it is
+            # offered only for an entry without one.
+            "point the restore at the host's own config — correct the entry's "
+            "recorded origin, or pass --to when it has none — or give the two separate "
+            f"files ('{_disp(name)}' remains in STM).",
+        )
+        if hint is not None:
+            return hint
+    return _eject_manual_hint(name, kind, path, payload)
+
+
+def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
+    """Every spelling of an eject target that must not be the proxy config.
+
+    The writer expands ``~`` (:func:`atomic_write_text`), while the verify
+    opens the recorded path as written, relative to the cwd
+    (:func:`_read_host_servers`). A recorded ``~/x`` is therefore checked both
+    ways: if either reaches the proxy config, the write or the verify would
+    land there.
+    """
+    host_config = _eject_host_config_path(kind, path)
+    if host_config is None:
+        return []
+    paths = [host_config]
+    if not host_config.is_absolute():
+        # ``cwd / "~/x"`` no longer starts with ``~``, so it is not expanded.
+        paths.append(Path.cwd() / host_config)
+    return paths
+
+
+def _eject_alias_error(kind: str, path: str | None, proxy_config: Path) -> str | None:
+    """The alias refusal for an eject target, checking each of its spellings."""
+    for host_config in _eject_alias_paths(kind, path):
+        error = _proxy_config_alias_error(host_config, proxy_config)
+        if error is not None:
+            return error
+    return None
 
 
 def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str, Any]) -> str:
@@ -9905,7 +10117,7 @@ def eject(
                 {
                     "name": p.name,
                     "error": err,
-                    "hint": _eject_manual_hint(p.name, p.kind, p.path, p.payload)
+                    "hint": _eject_failure_hint(p.name, p.kind, p.path, p.payload, resolved)
                     if p.payload is not None
                     else None,
                 }
@@ -9997,6 +10209,18 @@ def eject(
     for plan in actionable:
         assert plan.payload is not None
         try:
+            # Before the skip-write branch as well as the write (#1636): a
+            # matching entry already in the proxy config would otherwise skip
+            # the write, verify against that same file, and drop the upstream.
+            # The file checked is the one the verify reads, for every kind —
+            # Claude Code's global config included, whose write goes through
+            # `claude mcp add-json`. Also before the secret prompt: a row that
+            # is refused anyway must not ask for argv-exposure consent.
+            alias = _eject_alias_error(plan.kind, plan.path, resolved)
+            if alias is not None:
+                failed.append((plan, alias + " — the STM entry is kept"))
+                continue
+
             if plan.needs_secret_confirm:
                 ok = click.confirm(
                     f"  '{_disp(plan.name)}': pass the secret value(s) above on `claude` argv "
@@ -10104,7 +10328,8 @@ def eject(
         for plan, _err_msg in failed:
             if plan.payload is not None:
                 click.echo(
-                    f"  {_eject_manual_hint(plan.name, plan.kind, plan.path, plan.payload)}",
+                    "  "
+                    + _eject_failure_hint(plan.name, plan.kind, plan.path, plan.payload, resolved),
                     err=True,
                 )
 

@@ -441,7 +441,7 @@ Context query supplied on 3 of 120 observed live MCP responses (2.5%)
 - **Observed** means a retained MCP row that carries the value. A response delivered as a structured delivery frame and one whose text blocks bypassed compression carry it. A call recorded as an error (whether the upstream failed or the proxy did while handling the result), an upstream result with no text block (an empty, image-only or `structuredContent`-only result) and a row written by a version before the column do not, and `mms hook` rows never do. The number can therefore be lower than the block's `calls`.
 - **Only live responses count.** A cache hit writes no row. `_context_query` is part of the cache key, so the same arguments under a different query are a different cache entry.
 - **It says a query arrived, not that it was used.** Whether a scorer ran depends on the path the response took; a response within its budget, for one, runs none.
-- **It is not in `--all-time`.** The figure covers the retained rows only (`proxy.metrics.max_history`).
+- **It is not in `--all-time`.** The figure covers only the MCP rows still in the metrics database `mms stats` reads.
 
 The line counts the observed rows of every client that writes to this metrics DB (`--tool` narrows it to a tool name, across servers), including calls made before a client received a tool list that advertises the argument (`advertise_context_query`). It is not a rate for one client or for the period since a setting changed.
 

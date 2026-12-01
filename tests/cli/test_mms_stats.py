@@ -451,10 +451,51 @@ class TestStatsBySource:
 
         result = runner.invoke(cli, ["stats"])
 
-        assert "this config caps each source at 10,000 rows" in result.output
-        assert "    (proxy.metrics.max_history). The oldest are trimmed in batches" in result.output
-        assert "MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY" in result.output
+        assert result.exit_code == 0, result.output
+        assert _window_block(result.output) == _expected_window_block("10,000")
+        # The hook also reads the cap from JSON-valued MEMTOMEM_STM_PROXY and
+        # MEMTOMEM_STM_PROXY__METRICS, so no single variable is its only source.
+        assert "only from" not in result.output
         assert "all-time" not in result.output
+
+    @pytest.mark.parametrize(
+        ("env_cap", "shown"),
+        [(None, "500"), ("700", "700")],
+        ids=["json", "env-over-json"],
+    )
+    def test_window_line_shows_the_resolved_cap_not_the_hook_cap(
+        self, runner, tmp_path, monkeypatch, env_cap, shown
+    ):
+        """The number is the value this config resolves (the file, with the
+        environment on top); the hook's own cap is not shown (#1631)."""
+        set_home(monkeypatch, tmp_path)
+        _seed_metrics(tmp_path)
+        (tmp_path / ".memtomem" / "stm_proxy.json").write_text(
+            json.dumps({"metrics": {"max_history": 500}})
+        )
+        if env_cap is not None:
+            monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", env_cap)
+
+        result = runner.invoke(cli, ["stats"])
+
+        assert result.exit_code == 0, result.output
+        assert _window_block(result.output) == _expected_window_block(shown)
+
+
+def _expected_window_block(shown: str) -> list[str]:
+    return [
+        "  Window: retained rows only. This config resolves proxy.metrics.max_history to",
+        f"    {shown}; rows are trimmed at the cap of the process doing the trimming, which",
+        "    can differ from it. `mms hook` uses the value from its environment (default",
+        "    10,000), not the proxy JSON's.",
+    ]
+
+
+def _window_block(output: str) -> list[str]:
+    lines = output.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("  Window:")]
+    assert len(starts) == 1, output
+    return lines[starts[0] : starts[0] + 4]
 
 
 def _seed_hook_rows(db: Path, rows: list[tuple[str, str, int, int]], **store_kwargs) -> None:
