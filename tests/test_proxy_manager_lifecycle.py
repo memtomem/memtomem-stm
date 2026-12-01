@@ -2094,9 +2094,8 @@ class TestInjectedStackUnwindFailure:
                 "outer",
                 [BaseExceptionGroup("inner", [asyncio.CancelledError()]), ValueError("boom")],
             ),
-            lambda: GeneratorExit("from the stack"),
         ],
-        ids=["mixed-group", "nested-mixed-group", "generator-exit"],
+        ids=["mixed-group", "nested-mixed-group"],
     )
     async def test_any_other_non_exception_unwind_is_a_connection_error(self, make_error):
         callback = _raising(make_error)
@@ -2108,6 +2107,19 @@ class TestInjectedStackUnwindFailure:
         assert str(raised.value) == "upstream connection unwind failed"
         # Chained from the failure the unwind stored, the very object it raised.
         assert raised.value.__cause__ is callback.raised[0]
+
+    async def test_a_generator_exit_from_the_unwind_passes_through_as_before(self):
+        """``shield`` delivers an unwind's ``GeneratorExit`` as a fresh object,
+        indistinguishable from one thrown into the caller, so it is left as
+        is — what the close did before #1618."""
+        callback = _raising(lambda: GeneratorExit("from the stack"))
+        resources = _injected_resources(callback)
+
+        with pytest.raises(GeneratorExit):
+            await ProxyManager._close_connection_resources(resources)
+
+        assert resources.stack_close is not None
+        assert resources.stack_close.exception() is callback.raised[0]
 
     async def test_closing_a_suspended_caller_is_not_read_as_a_failed_unwind(self):
         """``coroutine.close()`` throws ``GeneratorExit`` into a caller parked on
@@ -2130,6 +2142,27 @@ class TestInjectedStackUnwindFailure:
         gate.set()
         await asyncio.wait_for(asyncio.wait({unwind}), 5)
         assert unwind.exception() is None
+
+    async def test_closing_a_caller_after_its_unwind_failed_is_not_read_as_that_failure(self):
+        """The unwind has already failed, but the suspended caller is closed
+        before it resumes: the ``GeneratorExit`` thrown in is still the
+        caller's own, not the unwind's stored failure."""
+        gate = asyncio.Event()
+
+        async def failing_close() -> None:
+            await gate.wait()
+            raise BaseExceptionGroup("g", [asyncio.CancelledError(), OSError("pipe broke")])
+
+        resources = _injected_resources(failing_close)
+        caller = ProxyManager._close_connection_resources(resources)
+        caller.send(None)  # run to the await on the unwind
+        unwind = resources.stack_close
+        assert unwind is not None
+        gate.set()
+        await asyncio.wait_for(asyncio.wait({unwind}), 5)
+        assert isinstance(unwind.exception(), BaseExceptionGroup)
+
+        caller.close()
 
     @pytest.mark.parametrize(
         "make_error",
