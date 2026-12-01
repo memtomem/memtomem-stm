@@ -173,6 +173,24 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A FIFO or device found at `selection_telemetry.path` no longer blocks the
+  selection-telemetry writer or `stm_selection_stats` (issue #1661; the swaps
+  listed under "Not covered" below are the exception). With a FIFO
+  that had no reader, the writer's open at server startup did not return, so
+  the server did not start, and an append on a proxied call would have blocked
+  the event loop; the stats read blocked on a FIFO with no writer, on the event
+  loop when the rotation lock was not taken.
+  **Behavior change**: a FIFO or device found at the path is now refused. At
+  startup selection telemetry is disabled with the existing
+  `Selection telemetry init failed` warning, and `stm_selection_stats` then
+  says selection telemetry is disabled. One that replaces the log while
+  telemetry is running is counted as a write error on the next append (the
+  selection is not paired), and `stm_selection_stats` reads no persisted records
+  from it, as for an unreadable file: it says none are recorded yet, or shows
+  only this process's live counters. A device such as `/dev/null` used to
+  accept and drop every record; it now disables telemetry at startup. Not
+  covered: a FIFO swapped in for the active log while a rotation renames it
+  (issue #1673), and a device swapped in between the type check and the open.
 - The Toolgraph policy gateway guide's walkthrough now sets `toolgraph.agent_id`
   to the bundle's agent before applying the review bundle (it defaults to
   `stm-proxy`, so the bundle was reported invalid), and compiles the strict

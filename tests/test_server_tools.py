@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import sqlite3
 import sys
@@ -2559,6 +2560,92 @@ class TestLifespan:
             async with app_lifespan(mcp) as ctx:
                 assert ctx.feedback_tracker is None
                 assert captured_engine_kwargs.get("feedback_tracker") is None
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_a_fifo_selection_log_disables_telemetry_instead_of_blocking_startup(
+        self, tmp_path, caplog
+    ):
+        """A FIFO at ``selection_telemetry.path`` blocked ``initialize()`` — and
+        with it the lifespan, since the open runs synchronously on the loop
+        (#1661). The refusal must reach the existing degrade-to-disabled path.
+
+        Run under ``asyncio.run`` in a bounded thread: a blocked synchronous
+        open cannot be preempted by ``asyncio.wait_for``.
+        """
+        import errno
+        import threading
+
+        from memtomem_stm.server import app_lifespan, mcp
+
+        fifo = tmp_path / "selection.jsonl"
+        os.mkfifo(fifo)
+        captured_pm_kwargs: dict = {}
+
+        def _capture_pm(*_args, **kwargs):
+            captured_pm_kwargs.update(kwargs)
+            pm = MagicMock()
+            pm.start = AsyncMock()
+            pm.stop = AsyncMock()
+            pm.get_proxy_tools.return_value = []
+            return pm
+
+        async def _run() -> None:
+            async with app_lifespan(mcp) as _ctx:
+                pass
+
+        outcome: list[BaseException | None] = []
+
+        def _thread() -> None:
+            try:
+                asyncio.run(_run())
+                outcome.append(None)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        # The patches belong to this thread, not the worker: if the open blocks
+        # again, the join times out and leaving these blocks still restores the
+        # server's globals for the rest of the run.
+        with (
+            patch("memtomem_stm.server.STMConfig") as MockConfig,
+            patch("memtomem_stm.server.ProxyManager", side_effect=_capture_pm),
+            caplog.at_level("WARNING", logger="memtomem_stm.server"),
+        ):
+            mock_cfg = MockConfig.return_value
+            mock_cfg.proxy = MagicMock()
+            mock_cfg.proxy.enabled = True
+            mock_cfg.proxy.config_path = tmp_path / "absent-proxy.json"
+            mock_cfg.proxy.metrics.enabled = False
+            mock_cfg.proxy.compression_feedback.enabled = False
+            mock_cfg.proxy.progressive_reads.enabled = False
+            mock_cfg.proxy.cache.enabled = False
+            mock_cfg.proxy.selection_telemetry.enabled = True
+            mock_cfg.proxy.selection_telemetry.path = fifo
+            mock_cfg.proxy.selection_telemetry.max_bytes = 50_000_000
+            mock_cfg.proxy.selection_telemetry.max_backups = 3
+            mock_cfg.proxy.selection_telemetry.sample_rate = 1.0
+            mock_cfg.surfacing = MagicMock()
+            mock_cfg.surfacing.enabled = False
+            mock_cfg.langfuse = MagicMock()
+            mock_cfg.langfuse.enabled = False
+            mock_cfg.otlp = MagicMock()
+            mock_cfg.otlp.enabled = False
+            mock_cfg.parent_liveness_poll_seconds = 0.0
+            mock_cfg.parent_liveness_grace_seconds = 900.0
+            worker = threading.Thread(target=_thread, daemon=True)
+            worker.start()
+            worker.join(timeout=10.0)
+        assert not worker.is_alive(), "startup blocked on a FIFO selection log"
+        assert outcome == [None], outcome
+
+        assert "selection_log" in captured_pm_kwargs
+        assert captured_pm_kwargs["selection_log"] is None
+        disabled = [
+            r for r in caplog.records if "Selection telemetry init failed" in r.getMessage()
+        ]
+        assert len(disabled) == 1
+        assert disabled[0].exc_info is not None
+        cause = disabled[0].exc_info[1]
+        assert isinstance(cause, OSError) and cause.errno == errno.EINVAL, cause
 
     async def _run_minimal_lifespan(
         self,
