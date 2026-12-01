@@ -34,7 +34,10 @@ restart. Files are created `0600`; the parent directory is created `0700`
 (a pre-existing parent keeps its mode, matching the other STM stores — the
 file mode alone guards the content). When the log reaches `max_bytes` it
 rotates (`log → log.1 → … → log.N`, oldest dropped; `max_backups: 0`
-truncates instead). `sample_rate` keeps the given fraction of calls and
+truncates instead). Rotation moves nothing when the path does not resolve to a
+regular file or cannot be checked; an append to a path that resolves to anything
+else (a FIFO, a device, a directory) is refused and counts a write error.
+`sample_rate` keeps the given fraction of calls and
 applies to the selection+execution pair atomically — and a selection whose
 write was not confirmed also skips its execution event — so neither sampling
 nor write faults produce an **execution-only** record. That is the direction

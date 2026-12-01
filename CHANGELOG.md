@@ -23,6 +23,16 @@ changes inline only. See the deprecation policy in
   `sync --apply` neither removes it nor re-stamps or backfills its baseline from
   another host. An unregistered name whose first definition is skipped is not
   added from a later host.
+- Selection-log rotation checks the file at `selection_telemetry.path` under
+  its lock, and moves nothing when it is not a regular file or cannot be
+  checked. A FIFO that replaced the log after the size check was renamed into
+  the newest backup slot (with `max_backups: 0`, unlinked), a directory could be
+  renamed the same way, and the event was then written to a fresh log and
+  counted as written; a non-regular file still there at the append is now
+  refused and counted as a write error. A symlink to a regular log still
+  rotates; one to a missing file is no longer moved, and the append creates its
+  target where it can. A file swapped in after the check may still be renamed or
+  unlinked (#1673).
 
 ## [0.8.0] — 2026-12-01
 

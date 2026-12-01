@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import random
+import stat
 import sys
 import threading
 from typing import Any
@@ -24,6 +25,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from click.testing import CliRunner
+
+from helpers import _symlink
 
 from memtomem_stm.proxy.config import (
     CompressionStrategy,
@@ -3786,3 +3789,133 @@ def test_a_regular_log_still_appends_and_aggregates(tmp_path: Path) -> None:
     assert log.write_errors == 0
     assert log.events_written == 1
     assert aggregate_selection_log(path)["events"]["selection"] == 1
+
+
+# ── Rotation leaves a non-regular active log in place (#1673) ────────────────
+
+
+def _seeded_log(
+    tmp_path: Path, monkeypatch, max_backups: int, swap=None
+) -> tuple[SelectionTelemetryLog, Path, dict[Path, bytes]]:
+    """An oversized log with every backup slot filled, due to rotate on the next append.
+
+    *swap* runs inside ``_rotate_locked``, after the size check and the lock,
+    which is where a file that replaces the log reaches the renames.
+    """
+    path = tmp_path / "selection.jsonl"
+    log = SelectionTelemetryLog(path, max_bytes=10, max_backups=max_backups)
+    log.initialize()
+    path.write_bytes(b"x" * 101)
+    backups = {
+        path.with_name(f"{path.name}.{i}"): f"backup {i}\n".encode()
+        for i in range(1, max_backups + 1)
+    }
+    for backup, data in backups.items():
+        backup.write_bytes(data)
+    real_rotate = log._rotate_locked
+
+    def _swap_then_rotate() -> None:
+        if swap is not None:
+            swap(path)
+        real_rotate()
+
+    monkeypatch.setattr(log, "_rotate_locked", _swap_then_rotate)
+    return log, path, backups
+
+
+def _assert_backups_unchanged(backups: dict[Path, bytes]) -> None:
+    for backup, data in backups.items():
+        # The type first: reading a FIFO that rotation moved here would block.
+        assert stat.S_ISREG(os.lstat(backup).st_mode), backup.name
+        assert backup.read_bytes() == data, backup.name
+
+
+def _assert_refused(log: SelectionTelemetryLog) -> None:
+    assert _bounded(lambda: _select(log)) is None, "a failed selection must not pair"
+    assert log.write_errors == 1
+    assert log.events_written == 0
+
+
+@_needs_fifo
+@pytest.mark.parametrize("max_backups", [3, 1, 0])
+def test_rotation_leaves_a_fifo_swapped_in_for_the_log(
+    tmp_path: Path, monkeypatch, max_backups: int
+) -> None:
+    def _swap(path: Path) -> None:
+        path.unlink()
+        os.mkfifo(path)
+
+    log, path, backups = _seeded_log(tmp_path, monkeypatch, max_backups, _swap)
+    _assert_refused(log)
+    assert stat.S_ISFIFO(os.lstat(path).st_mode)
+    _assert_backups_unchanged(backups)
+
+
+def test_rotation_leaves_a_directory_swapped_in_for_the_log(tmp_path: Path, monkeypatch) -> None:
+    # Three backups only: with one, the rename onto a regular ``.1`` fails, and
+    # with none the unlink fails, so those were refused without the check.
+    def _swap(path: Path) -> None:
+        path.unlink()
+        path.mkdir()
+        (path / "keep").write_bytes(b"kept")
+
+    log, path, backups = _seeded_log(tmp_path, monkeypatch, 3, _swap)
+    _assert_refused(log)
+    assert (path / "keep").read_bytes() == b"kept"
+    _assert_backups_unchanged(backups)
+
+
+@_needs_fifo
+def test_rotation_leaves_a_link_to_a_fifo_swapped_in_for_the_log(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    link = tmp_path / "link"
+    _symlink(link, pipe)
+
+    log, path, backups = _seeded_log(tmp_path, monkeypatch, 3, lambda p: link.replace(p))
+    _assert_refused(log)
+    assert path.is_symlink()
+    assert stat.S_ISFIFO(os.lstat(pipe).st_mode)
+    _assert_backups_unchanged(backups)
+
+
+def test_rotation_still_moves_a_link_to_a_regular_log(tmp_path: Path, monkeypatch) -> None:
+    # The check follows links, as the append's does: a symlinked log that never
+    # rotated would grow past ``max_bytes``.
+    target = tmp_path / "target.jsonl"
+    target.write_bytes(b"y" * 50)
+    link = tmp_path / "link"
+    _symlink(link, target)
+
+    log, path, _ = _seeded_log(tmp_path, monkeypatch, 3, lambda p: link.replace(p))
+    assert _select(log) is not None
+    assert path.with_name(f"{path.name}.1").is_symlink()
+    assert target.read_bytes() == b"y" * 50
+    assert not path.is_symlink() and path.is_file()
+
+
+def test_rotation_leaves_a_dangling_link_for_the_append(tmp_path: Path, monkeypatch) -> None:
+    # Not a refusal: the link reads as missing, so the append creates its target.
+    target = tmp_path / "target.jsonl"
+    link = tmp_path / "link"
+    _symlink(link, target)
+
+    log, path, backups = _seeded_log(tmp_path, monkeypatch, 3, lambda p: link.replace(p))
+    assert _select(log) is not None
+    assert path.is_symlink()
+    assert b'"event"' in target.read_bytes()
+    _assert_backups_unchanged(backups)
+
+
+def test_rotation_of_a_regular_log_moves_every_segment(tmp_path: Path, monkeypatch) -> None:
+    # Control for the swaps above: the same setup without one rotates.
+    log, path, backups = _seeded_log(tmp_path, monkeypatch, 3)
+    assert _select(log) is not None
+    assert log.write_errors == 0
+    first, second, third = backups
+    assert first.read_bytes() == b"x" * 101
+    assert second.read_bytes() == b"backup 1\n"
+    assert third.read_bytes() == b"backup 2\n"
+    assert path.is_file()
