@@ -51,6 +51,10 @@ changes inline only. See the deprecation policy in
   `sync --apply` neither removes it nor re-stamps or backfills its baseline from
   another host. An unregistered name whose first definition is skipped is not
   added from a later host.
+- The Toolgraph policy gateway guide's walkthrough follows the layout Toolgraph's
+  quickstart creates: it registers the quickstart's own fixture and compiles with
+  the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
+  Toolgraph source checkout. Documentation only. (issue #1585)
 
 ## [0.8.0] — 2026-12-01
 
