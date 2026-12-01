@@ -211,6 +211,23 @@ changes inline only. See the deprecation policy in
   do: the text of an error STM wrote itself (a policy denial, a lock timeout)
   when there is one, otherwise the same fixed summary as before (the type,
   and an HTTP status where there is one), capped at 500 characters.
+- In a response delivered as plain text, surfaced memories and the auto-index
+  notice no longer carry the upstream text block's `annotations` or block
+  `_meta` (issue #1666). They were written into the same block as the upstream
+  text, so a block marked `audience: ["user"]` delivered the memories under that
+  audience, cold and on cache hits.
+  **Behavior change**: when the upstream text block carries metadata and the
+  response comes out as plain text (legacy delivery, or a structured-delivery
+  tool whose response is plain text), the notice and the memories arrive as
+  separate text blocks without metadata: `[notice, upstream text, memories]`
+  for `append`/`section`, and `[notice and memories, upstream text]` for
+  `prepend`. A progressive first chunk and its `stm_proxy_read_more` footer stay
+  in the upstream block. Surfaced text that does not keep the response text
+  unchanged at the end its `injection_mode` names stays in the upstream block,
+  as before; the notice is still split off. Responses whose text block has no
+  metadata are unchanged. A structured JSON envelope is unchanged: there the
+  memories and the notice are `stm.supplements` fields of the one block, which
+  keeps the upstream block's metadata.
 - `mms selection replay` no longer blocks when `--dataset` or the telemetry log
   (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
   #1649). With a FIFO that had no writer, replay did not return;
