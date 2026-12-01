@@ -20,6 +20,7 @@ import pytest
 from memtomem_stm.utils.fileio import (
     _WIN_REPLACE_ATTEMPTS,
     atomic_write_text,
+    open_regular_file_for_append,
     read_regular_file,
 )
 
@@ -70,6 +71,210 @@ class TestReadRegularFile:
         result = _bounded_read(device)
         assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
         assert opened == []
+
+
+def _bounded_append_open(path: Path) -> BaseException | int:
+    """``open_regular_file_for_append`` in a daemon thread; a blocking open fails."""
+    outcome: list[BaseException | int] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(open_regular_file_for_append(path))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular path"
+    (result,) = outcome
+    return result
+
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+class TestOpenRegularFileForAppend:
+    def test_a_missing_file_is_created_and_appended_to(self, tmp_path: Path):
+        path = tmp_path / "log.jsonl"
+        fd = _bounded_append_open(path)
+        assert isinstance(fd, int), fd
+        try:
+            os.write(fd, b"one\n")
+        finally:
+            os.close(fd)
+        fd = open_regular_file_for_append(path)
+        try:
+            os.write(fd, b"two\n")
+        finally:
+            os.close(fd)
+        # splitlines: the helper keeps the old writer's flags, without O_BINARY,
+        # so a Windows text-mode descriptor writes CRLF.
+        assert path.read_bytes().splitlines() == [b"one", b"two"]
+
+    def test_the_open_uses_the_old_writer_flags_plus_nonblock(self, tmp_path, monkeypatch):
+        # Pinned exactly, on every platform: an added O_BINARY would change the
+        # bytes a Windows append writes, which a line-based readback misses.
+        path = tmp_path / "log.jsonl"
+        real_open = os.open
+        calls: list[tuple[int, int]] = []
+
+        def _spy(file, flags, mode=0o777, *args, **kwargs):
+            if os.fspath(file) == os.fspath(path):
+                calls.append((flags, mode))
+            return real_open(file, flags, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _spy)
+        os.close(open_regular_file_for_append(path, 0o600))
+        expected = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
+        assert calls == [(expected, 0o600)]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+    def test_a_created_file_gets_the_requested_mode(self, tmp_path: Path):
+        path = tmp_path / "log.jsonl"
+        old = os.umask(0)
+        try:
+            os.close(open_regular_file_for_append(path, 0o600))
+        finally:
+            os.umask(old)
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    @_needs_fifo
+    def test_a_fifo_is_refused_instead_of_blocking(self, tmp_path: Path):
+        path = tmp_path / "log.jsonl"
+        os.mkfifo(path)
+        result = _bounded_append_open(path)
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX character device")
+    def test_a_device_is_refused_without_being_opened(self, monkeypatch):
+        device = Path(os.devnull)
+        real_open = os.open
+        opened: list[str] = []
+
+        def _spy(file, *args, **kwargs):
+            if os.fspath(file) == os.fspath(device):
+                opened.append(os.fspath(file))
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _spy)
+        result = _bounded_append_open(device)
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+        assert opened == []
+
+    @staticmethod
+    def _swap_before_open(monkeypatch, path: Path, replace) -> dict:
+        """Replace *path* by ``replace(path)`` just before its first ``os.open``.
+
+        Models a swap landing after the stat check: only the open itself and
+        the descriptor check can refuse it. Records that the swap ran apart
+        from any descriptor the open returned, since a refused open returns
+        none.
+        """
+        real_open = os.open
+        seen: dict = {"swapped": False, "fds": []}
+
+        def _hook(file, *args, **kwargs):
+            if os.fspath(file) == os.fspath(path) and not seen["swapped"]:
+                # Marked first: *replace* may open the path itself.
+                seen["swapped"] = True
+                path.unlink()
+                replace(path)
+            fd = real_open(file, *args, **kwargs)
+            if os.fspath(file) == os.fspath(path):
+                seen["fds"].append(fd)
+            return fd
+
+        monkeypatch.setattr(os, "open", _hook)
+        return seen
+
+    @_needs_fifo
+    def test_a_fifo_swapped_in_with_no_reader_fails_the_open(self, tmp_path, monkeypatch):
+        path = tmp_path / "log.jsonl"
+        path.write_bytes(b"")
+        seen = self._swap_before_open(monkeypatch, path, os.mkfifo)
+        result = _bounded_append_open(path)
+        assert seen["swapped"], "the swap did not run"
+        # The non-blocking open is what turns this into an error instead of a hang.
+        assert isinstance(result, OSError) and result.errno == errno.ENXIO, result
+        assert seen["fds"] == []
+
+    @_needs_fifo
+    def test_a_fifo_swapped_in_with_a_reader_is_refused_and_closed(self, tmp_path, monkeypatch):
+        path = tmp_path / "log.jsonl"
+        path.write_bytes(b"")
+        readers: list[int] = []
+        # Taken before the hook replaces os.open, so the reader's own open is
+        # not mistaken for the writer's.
+        real_open = os.open
+
+        def _fifo_with_reader(p: Path) -> None:
+            os.mkfifo(p)
+            readers.append(real_open(p, os.O_RDONLY | os.O_NONBLOCK))
+
+        seen = self._swap_before_open(monkeypatch, path, _fifo_with_reader)
+        real_close = os.close
+        closed: list[int] = []
+
+        def _close_spy(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        monkeypatch.setattr(os, "close", _close_spy)
+        try:
+            result = _bounded_append_open(path)
+        finally:
+            for fd in readers:
+                real_close(fd)
+        assert seen["swapped"], "the swap did not run"
+        # With a reader the open succeeds, so only the descriptor check refuses.
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+        (writer_fd,) = seen["fds"]
+        assert closed.count(writer_fd) == 1
+
+    def test_a_failed_fstat_closes_the_descriptor(self, tmp_path, monkeypatch):
+        path = tmp_path / "log.jsonl"
+        real_open, real_close = os.open, os.close
+        opened: list[int] = []
+        closed: list[int] = []
+
+        def _open_spy(file, *args, **kwargs):
+            fd = real_open(file, *args, **kwargs)
+            if os.fspath(file) == os.fspath(path):
+                opened.append(fd)
+            return fd
+
+        def _close_spy(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        real_fstat = os.fstat
+
+        def _fail_fstat(fd):
+            # Only the helper's descriptor: other code (pytest's own I/O
+            # included) calls os.fstat while this patch is in place.
+            if fd in opened:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fstat(fd)
+
+        monkeypatch.setattr(os, "open", _open_spy)
+        monkeypatch.setattr(os, "close", _close_spy)
+        monkeypatch.setattr(os, "fstat", _fail_fstat)
+        with pytest.raises(OSError) as raised:
+            open_regular_file_for_append(path)
+        assert raised.value.errno == errno.EIO
+        (fd,) = opened
+        assert closed.count(fd) == 1
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_a_dangling_symlink_creates_its_target(self, tmp_path: Path):
+        # Kept as it was before the guard: the link reads as missing, so the
+        # create follows it.
+        target = tmp_path / "target.jsonl"
+        link = tmp_path / "log.jsonl"
+        link.symlink_to(target)
+        os.close(open_regular_file_for_append(link))
+        assert target.is_file()
 
 
 class TestAtomicWriteText:
