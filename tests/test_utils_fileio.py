@@ -4,6 +4,7 @@
 and ``extract_and_store``) need both crash-safety (no partial file ever
 observable on the target path) and proper cleanup of the temp file on failure.
 ``read_regular_file``: a special file at the path is refused, never blocked on.
+``read_regular_text``: the same refusal, otherwise what ``Path.read_text`` reads.
 """
 
 from __future__ import annotations
@@ -16,11 +17,13 @@ import time
 from pathlib import Path
 
 import pytest
+from helpers import bounded_outcome
 
 from memtomem_stm.utils.fileio import (
     _WIN_REPLACE_ATTEMPTS,
     atomic_write_text,
     read_regular_file,
+    read_regular_text,
 )
 
 
@@ -70,6 +73,48 @@ class TestReadRegularFile:
         result = _bounded_read(device)
         assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
         assert opened == []
+
+
+class TestReadRegularText:
+    @pytest.mark.parametrize(
+        "raw", [b"a\nb\n", b"a\r\nb\r\n", b"a\rb\r", b"\xef\xbb\xbfa\r\n"], ids=repr
+    )
+    def test_reads_what_read_text_reads(self, tmp_path: Path, raw: bytes):
+        path = tmp_path / "config.json"
+        path.write_bytes(raw)
+        assert read_regular_text(path) == path.read_text(encoding="utf-8")
+
+    def test_undecodable_bytes_raise_unicode_decode_error(self, tmp_path: Path):
+        path = tmp_path / "config.json"
+        path.write_bytes(b"{}\xff")
+        with pytest.raises(UnicodeDecodeError) as exc_info:
+            read_regular_text(path)
+        assert exc_info.value.start == 2
+
+    def test_a_missing_file_raises_file_not_found(self, tmp_path: Path):
+        with pytest.raises(FileNotFoundError):
+            read_regular_text(tmp_path / "absent.json")
+
+    def test_a_directory_is_refused(self, tmp_path: Path):
+        with pytest.raises(OSError) as exc_info:
+            read_regular_text(tmp_path)
+        assert exc_info.value.errno == errno.EINVAL
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_a_fifo_is_refused_instead_of_blocking(self, tmp_path: Path):
+        """In a child, so a regression that blocks is killed, not left running."""
+        path = tmp_path / "config.json"
+        os.mkfifo(path)
+        outcome = bounded_outcome(
+            "import sys; from pathlib import Path\n"
+            "from memtomem_stm.utils.fileio import read_regular_text\n"
+            "try:\n"
+            "    read_regular_text(Path(sys.argv[1]))\n"
+            "except OSError as exc:\n"
+            "    print(exc.errno)",
+            str(path),
+        )
+        assert outcome == str(errno.EINVAL)
 
 
 class TestAtomicWriteText:

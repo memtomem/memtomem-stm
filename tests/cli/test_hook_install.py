@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 import sys
@@ -28,7 +29,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 from click.testing import CliRunner
-from helpers import set_home
+from helpers import bounded_outcome, set_home
 
 from memtomem_stm.cli.hook_adapter import READLIKE_SURFACE_TOOLS, known_hosts
 from memtomem_stm.cli.hook_cmd import _DEFAULT_SURFACE_TOOLS, _hook_install_command_argv
@@ -1213,6 +1214,94 @@ def test_apply_change_refuses_when_file_turned_non_utf8_after_plan(redirect, act
     assert sorted(path.parent.iterdir()) == backups_before
 
 
+# A FIFO with no writer blocked both reads forever (#1349). The calls run in a
+# child with a timeout, so a regression fails instead of hanging the suite.
+_PLAN_ON_A_FIFO = """
+import os, stat, sys
+from pathlib import Path
+from memtomem_stm.cli.hook_hosts import HookInstallError, plan_install
+os.mkfifo(Path(sys.argv[1]) / "settings.json")
+try:
+    plan_install("claude", "memtomem-stm hook --host claude")
+except HookInstallError as exc:
+    print(exc)
+print(sorted(p.name for p in Path(sys.argv[1]).iterdir()))
+print(stat.S_ISFIFO((Path(sys.argv[1]) / "settings.json").stat().st_mode))
+"""
+
+_APPLY_AFTER_A_SWAP_TO_A_FIFO = """
+import os, stat, sys
+from pathlib import Path
+from memtomem_stm.cli.hook_hosts import HookInstallError, apply_change, plan_install
+path = Path(sys.argv[1]) / "settings.json"
+path.write_text('{"hooks": {}}\\n', encoding="utf-8")
+change = plan_install("claude", "memtomem-stm hook --host claude")
+path.unlink()
+os.mkfifo(path)
+try:
+    apply_change(change)
+except HookInstallError as exc:
+    print(exc)
+print(sorted(p.name for p in path.parent.iterdir()))
+print(stat.S_ISFIFO(path.stat().st_mode))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_plan_refuses_a_fifo_config_instead_of_blocking(tmp_path) -> None:
+    config_dir = tmp_path / "claude"
+    config_dir.mkdir()
+    env = {"CLAUDE_CONFIG_DIR": str(config_dir), "HOME": str(tmp_path / "home")}
+
+    outcome = bounded_outcome(_PLAN_ON_A_FIFO, str(config_dir), env=env)
+
+    path = config_dir / "settings.json"
+    assert outcome.splitlines() == [
+        f"cannot read {path}: [Errno 22] not a regular file",
+        "['settings.json']",
+        "True",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_apply_refuses_a_config_swapped_for_a_fifo_instead_of_blocking(tmp_path) -> None:
+    config_dir = tmp_path / "claude"
+    config_dir.mkdir()
+    env = {"CLAUDE_CONFIG_DIR": str(config_dir), "HOME": str(tmp_path / "home")}
+
+    outcome = bounded_outcome(_APPLY_AFTER_A_SWAP_TO_A_FIFO, str(config_dir), env=env)
+
+    path = config_dir / "settings.json"
+    assert outcome.splitlines() == [
+        f"cannot re-read {path} before writing ([Errno 22] not a regular file); "
+        "nothing was written.",
+        "['settings.json']",
+        "True",
+    ]
+
+
+def test_plan_refuses_a_directory_config(redirect) -> None:
+    """Compatibility: a directory was already refused (``IsADirectoryError``)."""
+    path = redirect("claude")
+    path.mkdir(parents=True)
+    with pytest.raises(HookInstallError, match=f"cannot read {re.escape(str(path))}"):
+        plan_install("claude", _CMD.format(host="claude"))
+
+
+def test_a_crlf_config_reads_with_its_newlines_translated(redirect) -> None:
+    """Compatibility: the reads keep ``read_text``'s newline translation, so a
+    CRLF file still matches its own plan at apply time."""
+    path = redirect("claude")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{\r\n  "permissions": {}\r\n}\r\n')
+
+    change = plan_install("claude", _CMD.format(host="claude"))
+    assert change.current_text == '{\n  "permissions": {}\n}\n'
+    apply_change(change)
+
+    assert json.loads(path.read_text(encoding="utf-8"))["permissions"] == {}
+
+
 def test_apply_change_refuses_when_file_created_after_plan(redirect) -> None:
     # Planned as "create" (file absent), but something wrote the file since —
     # blind-applying would overwrite content the plan never saw.
@@ -1490,8 +1579,13 @@ def test_apply_change_reports_a_backup_it_cannot_write(redirect, monkeypatch, fa
         monkeypatch.setattr(hook_hosts.os, "open", os_open)
     else:
         real_unlink = Path.unlink
+        real_fdopen = hook_hosts.os.fdopen
 
-        def fdopen(fd, *args, **kwargs):
+        def fdopen(fd, mode="r", *args, **kwargs):
+            # Only the backup's write handle: the config reads go through
+            # ``os.fdopen`` too, and this patch is process-wide.
+            if not mode.startswith("w"):
+                return real_fdopen(fd, mode, *args, **kwargs)
             hook_hosts.os.close(fd)
             raise OSError(28, "No space left on device")
 
