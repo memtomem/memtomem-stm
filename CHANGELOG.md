@@ -11,6 +11,34 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Changed
+
+- A response with two or more text blocks that all carry the same
+  `annotations` and no block `_meta` is now joined and handled as one
+  annotated block (issue #1120), when the response is text-only, the tool is
+  on `delivery_format: "legacy"`, and the result has no `structuredContent`
+  or result-level `_meta`. Only `audience`, `priority` and `lastModified` may
+  be present, equal in type and value after MCP SDK validation (the order of
+  `audience` entries counts; the order of keys does not). The
+  merged block keeps the shared annotations through compression and cache
+  replay, and continuations repeat them within the metadata size limit that
+  applies to a single annotated block; surfaced memories and the index notice
+  stay in plain blocks of their own, as for a single annotated block (#1666).
+  **Behavior change**: such a response no longer takes the block-preserving
+  path. It enters the normal pipeline under its existing rules (compression,
+  surfacing, indexing, extraction and caching as configured and eligible; a
+  response carrying a live continuation key stays uncached), its blocks are no
+  longer cleaned one by one, and its `proxy_metrics` row records the normal
+  path's strategy label instead of `none→metadata_bypass`, so the auto-tuner
+  now counts it. Any other annotated multi-block response is unchanged. A
+  structured read of such a legacy key (`stm_proxy_read_more` or
+  `stm_proxy_select_chunks` with `response_format: "structured"`) counts the
+  annotations against the frame budget and can return `budget_exceeded`, as
+  for a single annotated block; a legacy read returns the text. The response
+  cache key schema moves to v10, so rows cached by 0.8.0 (schema v9) are
+  purged once on the first successful open after the upgrade. See
+  [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
+
 ### Fixed
 
 - `mms host status` and `mms host sync` no longer abort with an unhandled

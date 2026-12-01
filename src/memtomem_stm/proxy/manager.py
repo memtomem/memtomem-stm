@@ -734,6 +734,58 @@ def _text_block_metadata(block: Any) -> dict[str, Any]:
     return block.model_dump(by_alias=True, exclude={"type", "text"}, exclude_none=True)
 
 
+# Annotation fields that describe a block's text as a whole, so one value can
+# describe the joined text of blocks that all carry it. Opaque block ``_meta``
+# is never shared: equal values may still be block-relative (offsets, spans).
+_BLOCK_INDEPENDENT_ANNOTATIONS = frozenset({"audience", "priority", "lastModified"})
+
+
+def _strictly_equal(a: Any, b: Any) -> bool:
+    """``a == b`` that also requires the same type at every level.
+
+    Python ``==`` conflates ``True`` and ``1``, ``1`` and ``1.0``, and
+    ``[False]`` and ``[0]``; this does not. Lists compare in order, dicts by
+    key regardless of order. Nothing is serialized or copied, and the first
+    difference ends the walk.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_strictly_equal, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strictly_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
+def _shared_block_independent_metadata(metas: Iterable[dict[str, Any]]) -> bool:
+    """Whether every dumped text-block metadata is the same annotations-only value.
+
+    Values must be equal in type as well as value (``_strictly_equal``), so
+    ``True`` and ``1``, or ``1`` and ``1.0``, stay distinct; list order counts.
+    The values are the SDK's dump, not the upstream's bytes: the SDK has
+    already dropped annotation keys it does not model and coerced the ones it
+    does.
+
+    ``metas`` is read one item at a time and the first mismatch ends the
+    check, so a lazy iterable leaves the blocks after it undumped. Blocks with
+    no metadata at all compare equal (``{}``) and count as shared.
+    """
+    first: dict[str, Any] | None = None
+    for meta in metas:
+        if not meta.keys() <= {"annotations"}:
+            return False
+        annotations = meta.get("annotations", {})
+        if not isinstance(annotations, dict):
+            return False
+        if not annotations.keys() <= _BLOCK_INDEPENDENT_ANNOTATIONS:
+            return False
+        if first is None:
+            first = meta
+        elif not _strictly_equal(meta, first):
+            return False
+    return first is not None
+
+
 # Approximate largest text block metadata a pending entry keeps for its
 # continuations, in UTF-8 JSON bytes. The stores bound entries by count only,
 # and ``_meta`` is not under ``max_upstream_chars``, so without this one entry
@@ -8561,10 +8613,38 @@ class ProxyManager:
         native_bypass = tc.delivery_format == "structured" and (
             structured_content is not None or bool(non_text_content)
         )
-        if text_blocks and (
-            native_bypass
-            or (len(text_blocks) > 1 and any(_text_block_metadata(block) for block in text_blocks))
-        ):
+        metadata_bypass = False
+        if not native_bypass and len(text_blocks) > 1:
+            # Blocks that all carry the same annotations and no block _meta
+            # are joined like one annotated block (#1120), but only where the
+            # join moves nothing else: a legacy delivery (a structured frame
+            # would count the copied annotations against the initial budget),
+            # text-only content (an image keeps the caption beside it), and no
+            # result-level structuredContent or _meta, read before any
+            # narrowing (either may point at a block position the join
+            # removes). A block carrying _meta decides the bypass before any
+            # metadata is dumped, so its _meta is never copied; the other
+            # gates are checked next, and the comparison dumps one block at a
+            # time and stops at the first that differs. A mismatch means some
+            # block carries annotations; blocks that all carry none compare
+            # equal and take the normal path as before.
+            if any(
+                isinstance(block, mcp_types.TextContent) and block.meta is not None
+                for block in text_blocks
+            ):
+                metadata_bypass = True
+            elif (
+                tc.delivery_format == "legacy"
+                and len(text_blocks) == len(result.content or [])
+                and raw_structured is None
+                and raw_meta is None
+            ):
+                metadata_bypass = not _shared_block_independent_metadata(
+                    _text_block_metadata(block) for block in text_blocks
+                )
+            else:
+                metadata_bypass = any(_text_block_metadata(block) for block in text_blocks)
+        if text_blocks and (native_bypass or metadata_bypass):
             # Combining blocks can assign one block's audience or metadata to
             # another's text. Preserve this response's boundaries instead of
             # compressing/surfacing/indexing it as a single string. Cleaning
@@ -8729,7 +8809,8 @@ class ProxyManager:
         # with the text of both blocks between its tags (#1531). Fence/generic protection,
         # paragraph dedup, link-flood collapse and whitespace normalization
         # still read the joined text — several text blocks reach this stage
-        # only when none carries metadata, and they leave as one merged block.
+        # only when none carries metadata or all share the same annotations
+        # (the gate above, #1120), and they leave as one merged block.
         with traced(
             "proxy_call_clean",
             metadata={"server": server, "tool": tool},
