@@ -1,18 +1,26 @@
 """Filesystem helpers shared across the proxy.
 
-The current owner is ``atomic_write_text`` — see PR #115 for the original
-``_save`` it was extracted from. Centralising the temp + ``os.replace``
-pattern keeps the third re-implementation of it from showing up.
+``atomic_write_text`` — see PR #115 for the original ``_save`` it was
+extracted from. Centralising the temp + ``os.replace`` pattern keeps the
+third re-implementation of it from showing up. ``open_regular_file`` and
+``read_regular_file`` are the one read for files an operator can point
+anywhere: the policy bundle (#1622), the proxy config (#1638), and the
+selection dataset and telemetry log (#1649).
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import stat as stat_module
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import IO
 
 # Windows ``MoveFileEx`` retry budget. The wall-clock ceiling is approximate —
 # Windows' default timer resolution is ~15.6 ms, so each ``time.sleep(0.005)``
@@ -23,6 +31,52 @@ _WIN_REPLACE_ATTEMPTS = 10
 _WIN_REPLACE_BACKOFF_S = 0.005
 
 logger = logging.getLogger(__name__)
+
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _not_a_regular_file() -> OSError:
+    return OSError(errno.EINVAL, "not a regular file")
+
+
+@contextmanager
+def open_regular_file(path: Path) -> Iterator[IO[bytes]]:
+    """Open *path* for binary reading only if it is a regular file.
+
+    A FIFO with no writer blocks a plain ``open()`` (#1622, #1649), and a device
+    such as ``/dev/zero`` never ends. The type is checked before the open, so a
+    special file already in place is never opened, and again on the opened
+    descriptor, so one swapped in after the first check is refused too; the
+    non-blocking open is what lets that second check run on a FIFO. A device
+    swapped in between the two checks is still opened, and its ``open()`` can
+    block if its driver ignores ``O_NONBLOCK``.
+
+    A refused file raises ``OSError(EINVAL, "not a regular file")``, so callers
+    that already handle a failed read handle it too.
+
+    Nothing between ``os.open`` and ``os.close`` owns the descriptor: ``os.fdopen``
+    raises on a directory's fd without closing it, so the handle is made with
+    ``closefd=False`` and the one ``finally`` closes the fd.
+    """
+    if not stat_module.S_ISREG(os.stat(path).st_mode):
+        raise _not_a_regular_file()
+    fd = os.open(path, _OPEN_FLAGS)
+    try:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_a_regular_file()
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            yield handle
+    finally:
+        os.close(fd)
+
+
+def read_regular_file(path: Path) -> bytes:
+    """Return the bytes of *path*, refusing anything but a regular file.
+
+    See :func:`open_regular_file`.
+    """
+    with open_regular_file(path) as handle:
+        return handle.read()
 
 
 def atomic_write_text(

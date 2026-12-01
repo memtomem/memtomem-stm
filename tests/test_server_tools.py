@@ -561,7 +561,7 @@ class TestHealth:
         ctx = _make_ctx(proxy_manager=pm)
         result = await stm_proxy_health(ctx=ctx)
         assert "No upstream servers configured" in result
-        assert "failed to parse" not in result
+        assert "proxy config file could not be loaded" not in result
 
     async def test_no_obs_tools_hint_over_mcp(self, monkeypatch):
         """#613: the hidden-tools hint is NOT emitted over MCP. stm_proxy_health
@@ -583,7 +583,7 @@ class TestHealth:
         result = await stm_proxy_health(ctx=ctx)
         lines = result.splitlines()
         assert lines[0] == (
-            "WARNING: proxy config file present but failed to parse — "
+            "WARNING: proxy config file could not be loaded — "
             "running env/default config: Expecting value: line 1"
         )
         assert "No upstream servers configured" in result
@@ -600,7 +600,7 @@ class TestHealth:
         )
         ctx = _make_ctx(proxy_manager=pm, proxy_config_error="boom")
         result = await stm_proxy_health(ctx=ctx)
-        assert result.splitlines()[0].startswith("WARNING: proxy config file present")
+        assert result.splitlines()[0].startswith("WARNING: proxy config file could not be loaded")
         assert "srv: connected" in result
 
     async def test_with_servers(self):

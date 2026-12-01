@@ -39,7 +39,7 @@ from memtomem_stm.surfacing.feedback_store import (
 from memtomem_stm.surfacing.observability import SurfacingObservability
 from memtomem_stm.surfacing.store_io import submit_store_write
 
-from helpers import set_home
+from helpers import drop_surfacing_rollup, set_home
 from test_surfacing_opportunities import (
     ARGS,
     FIXTURES,
@@ -622,6 +622,7 @@ class TestStats:
         path = tmp_path / "f.db"
         _seed(path).close()
         db = sqlite3.connect(str(path))
+        drop_surfacing_rollup(db)
         db.execute("ALTER TABLE surfacing_events DROP COLUMN holdout_rate")
         db.execute("ALTER TABLE surfacing_events DROP COLUMN arm")
         db.commit()
@@ -639,6 +640,7 @@ class TestStats:
         path.parent.mkdir(parents=True)
         _seed(path).close()
         db = sqlite3.connect(str(path))
+        drop_surfacing_rollup(db)
         db.execute("ALTER TABLE surfacing_events DROP COLUMN holdout_rate")
         db.execute("ALTER TABLE surfacing_events DROP COLUMN arm")
         db.commit()
@@ -721,6 +723,7 @@ class TestMigration:
         store = _seed(path)
         store.close()
         db = sqlite3.connect(str(path))
+        drop_surfacing_rollup(db)
         for table in ("surfacing_events", "surfacing_opportunities"):
             db.execute(f"ALTER TABLE {table} DROP COLUMN holdout_rate")
             db.execute(f"ALTER TABLE {table} DROP COLUMN arm")

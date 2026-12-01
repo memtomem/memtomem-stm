@@ -180,15 +180,10 @@ from memtomem_stm.proxy.tool_metadata import (
     truncate_description,
 )
 from memtomem_stm.proxy.tool_relevance import (
-    PENALTY_SOURCE_BOTH,
-    PENALTY_SOURCE_GRAPH,
-    RANKER_VERSION_BM25,
-    RANKER_VERSION_BM25_GRAPH_RISK,
-    RANKER_VERSION_BM25_RISK,
-    ToolRelevanceRanker,
     build_candidate_features,
     compose_risk_penalty,
     derive_query,
+    make_ranker,
     penalty_source,
 )
 from memtomem_stm.proxy.toolgraph_bundle import (
@@ -6141,7 +6136,8 @@ class ProxyManager:
             query, source = derived
             penalties = self._advertised_risk_penalties
             penalty_sources = self._advertised_risk_penalty_sources
-            ranked = ToolRelevanceRanker(top_n=trc.top_n).rank(
+            ranker = make_ranker(trc.ranker, top_n=trc.top_n)
+            ranked = ranker.rank(
                 query,
                 self._advertised_infos,
                 penalties,
@@ -6150,19 +6146,9 @@ class ProxyManager:
             )
             if not ranked:
                 return None, None
-            # The risk-penalty pathway changes the scoring function, so the
-            # cohort stamp must change with it — but only when a penalty
-            # actually shaped the scores (an all-zero map is v1 math). A
-            # graph-derived component (#493) splits a finer cohort than a
-            # native-review-only penalty, since it reaches every profile.
-            if any(
-                s in (PENALTY_SOURCE_GRAPH, PENALTY_SOURCE_BOTH) for s in penalty_sources.values()
-            ):
-                version = RANKER_VERSION_BM25_GRAPH_RISK
-            elif any(p > 0.0 for p in penalties.values()):
-                version = RANKER_VERSION_BM25_RISK
-            else:
-                version = RANKER_VERSION_BM25
+            # The implementation owns its cohort stamp: the scoring function
+            # (and so the cohort) can change with the penalty maps.
+            version = ranker.cohort_version(penalties, penalty_sources)
             return build_candidate_features(query, source, ranked), version
         except Exception:
             logger.debug("Tool-relevance ranking failed", exc_info=True)

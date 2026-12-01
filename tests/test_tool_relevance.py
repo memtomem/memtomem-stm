@@ -10,15 +10,23 @@ never changes).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
+import typing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import ValidationError
 
 from memtomem_stm.proxy.config import (
     CompressionStrategy,
     ProxyConfig,
+    ToolOverrideConfig,
     ToolRelevanceConfig,
     UpstreamServerConfig,
 )
@@ -30,13 +38,20 @@ from memtomem_stm.proxy.tool_relevance import (
     PENALTY_SOURCE_GRAPH,
     PENALTY_SOURCE_NONE,
     PENALTY_SOURCE_REVIEW,
+    RANKER_BM25,
+    RANKER_COHORTS,
     RANKER_VERSION_BM25,
+    RANKER_VERSION_BM25_GRAPH_RISK,
+    RANKER_VERSION_BM25_RISK,
+    RANKERS,
     ToolRelevanceRanker,
     build_candidate_features,
     compose_risk_penalty,
     derive_query,
+    make_ranker,
     penalty_source,
 )
+from memtomem_stm.proxy.tool_eligibility import sanitize_graph_facts_row
 
 FEATURES_KEYS = {"query_source", "query_chars", "ranked_candidates"}
 RANKED_ENTRY_KEYS = {
@@ -252,18 +267,28 @@ def _make_result(text: str):
 
 
 def _make_manager(
-    tmp_path: Path, *, relevance_enabled: bool = True
+    tmp_path: Path,
+    *,
+    relevance_enabled: bool = True,
+    hidden_tool: bool = False,
+    relevance_update: dict[str, Any] | None = None,
 ) -> tuple[ProxyManager, SelectionTelemetryLog]:
+    relevance = ToolRelevanceConfig(enabled=relevance_enabled)
+    if relevance_update:
+        # The production Literal admits only registered names; model_copy skips
+        # validation so a test can name a test-only implementation.
+        relevance = relevance.model_copy(update=relevance_update)
     server_cfg = UpstreamServerConfig(
         prefix="test",
         compression=CompressionStrategy.NONE,
         max_retries=0,
         reconnect_delay_seconds=0.0,
+        tool_overrides=({"delete_repo": ToolOverrideConfig(hidden=True)} if hidden_tool else {}),
     )
     proxy_cfg = ProxyConfig(
         config_path=tmp_path / "proxy.json",
         upstream_servers={"srv": server_cfg},
-        tool_relevance=ToolRelevanceConfig(enabled=relevance_enabled),
+        tool_relevance=relevance,
     )
     log = SelectionTelemetryLog(tmp_path / "log.jsonl")
     log.initialize()
@@ -281,11 +306,25 @@ def _make_manager(
             input_schema={"type": "object"},
         ),
     ]
+    if hidden_tool:
+        tools.append(
+            SimpleNamespace(
+                name="delete_repo",
+                description="Delete a repository and the slack channel archive",
+                input_schema={"type": "object"},
+            )
+        )
     session = AsyncMock()
     session.call_tool.return_value = _make_result("ok!")
     mgr._connections["srv"] = UpstreamConnection(
         name="srv", config=server_cfg, session=session, tools=tools
     )
+    if hidden_tool:
+        # Graph inputs for one advertised tool and the withheld one, so a test
+        # can tell filtered per-candidate maps from unfiltered or empty ones.
+        for name in ("send_message", "delete_repo"):
+            mgr._toolgraph_risk_penalties[("srv", name)] = 0.4
+            mgr._toolgraph_graph_facts[("srv", name)] = dict(GRAPH_FACT_ROW)
     mgr.get_proxy_tools()  # advertise → snapshot names + infos
     return mgr, log
 
@@ -336,8 +375,6 @@ class TestManagerWireIn:
         assert selection["ranker_version"] == "v0-passthrough"
 
     async def test_upstream_error_still_mirrors_ranker_version(self, tmp_path):
-        import pytest
-
         mgr, log = _make_manager(tmp_path)
         mgr._connections["srv"].session.call_tool.side_effect = RuntimeError("boom")
 
@@ -347,3 +384,391 @@ class TestManagerWireIn:
         selection, execution = _events(log)
         assert execution["ok"] is False
         assert selection["ranker_version"] == execution["ranker_version"] == RANKER_VERSION_BM25
+
+
+# ── Ranker dispatch seam (#469) ──────────────────────────────────────────
+
+GRAPH_FACT_ROW = sanitize_graph_facts_row({"risk_score": 0.4, "verdict": "ALLOW", "deny_paths": []})
+SENTINEL_QUERY = "sentinel-query-7f3a send a slack message"
+VALID_SOURCES = {
+    PENALTY_SOURCE_NONE,
+    PENALTY_SOURCE_REVIEW,
+    PENALTY_SOURCE_GRAPH,
+    PENALTY_SOURCE_BOTH,
+}
+
+
+# The three kinds of call the proxy makes: no penalty, native review penalty
+# only, and graph provenance (with facts). Stamps differ between them, so the
+# contract is checked on each.
+CONTRACT_SCENARIOS = ("unpenalized", "native", "graph")
+
+
+def _contract_inputs(
+    scenario: str,
+) -> tuple[list[ProxyToolInfo], dict[str, float], dict[str, str], dict[str, dict[str, Any]]]:
+    penalties: dict[str, float] = {}
+    sources: dict[str, str] = {}
+    facts: dict[str, dict[str, Any]] = {}
+    if scenario in ("native", "graph"):
+        penalties["test__read_file"] = 0.5
+        sources["test__read_file"] = PENALTY_SOURCE_REVIEW
+    if scenario == "graph":
+        penalties["test__send_message"] = 0.123456789
+        sources["test__send_message"] = PENALTY_SOURCE_GRAPH
+        facts["test__send_message"] = dict(GRAPH_FACT_ROW)
+    return list(CANDIDATES), penalties, sources, facts
+
+
+def _as_json(value: Any) -> str:
+    # Type-sensitive: equality alone accepts False for 0 and 1.0 for 1, which
+    # serialize differently in a record.
+    return json.dumps(value, sort_keys=True)
+
+
+def _contract_violations(name: str, factory: Any) -> list[str]:
+    """Every contract rule a registered implementation breaks, by name.
+
+    Collected rather than asserted one at a time, so a test can show that
+    each defect is caught on its own with no earlier rule masking it.
+    """
+    problems: list[str] = []
+    # top_n below the candidate count exercises the cut; top_n covering every
+    # candidate puts rows with and without graph facts in the output.
+    for scenario in CONTRACT_SCENARIOS:
+        for top_n in (2, len(CANDIDATES)):
+            problems.extend(_contract_violations_at(name, factory, scenario, top_n))
+    return sorted(set(problems))
+
+
+def _contract_violations_at(name: str, factory: Any, scenario: str, top_n: int) -> list[str]:
+    candidates, penalties, sources, facts = _contract_inputs(scenario)
+    snapshot = copy.deepcopy((candidates, penalties, sources, facts))
+    snapshot_maps = _as_json([penalties, sources, facts])
+    allowed = {c.prefixed_name for c in snapshot[0]}
+    expected_facts = snapshot[3]
+    ranker = factory(top_n=top_n)
+    ranked = ranker.rank(SENTINEL_QUERY, candidates, penalties, sources, facts)
+    stamp = ranker.cohort_version(penalties, sources)
+    problems: list[str] = []
+    # An empty result is recorded as an unranked (passthrough) call, so a
+    # ranker that returns nothing would silently switch ranking off.
+    if len(ranked) != min(top_n, len(snapshot[0])):
+        problems.append("row_count")
+    tools = [entry.get("tool") for entry in ranked]
+    if len(set(tools)) != len(tools):
+        problems.append("duplicate_tool")
+    if not set(tools) <= allowed:
+        problems.append("out_of_set_tool")
+    for position, entry in enumerate(ranked, start=1):
+        if set(entry) != RANKED_ENTRY_KEYS:
+            problems.append("entry_keys")
+        # Replay drops a row whose rank is not a real int (True and 1.0 compare
+        # equal to 1), so the type is part of the contract.
+        rank = entry.get("rank")
+        if type(rank) is not int or rank != position:
+            problems.append("rank_sequence")
+        for key in ("relevance_score", "risk_penalty", "final_score"):
+            value = entry.get(key)
+            if isinstance(value, bool) or not isinstance(value, float | int):
+                problems.append(f"non_numeric_{key}")
+            elif not math.isfinite(value):
+                problems.append(f"non_finite_{key}")
+        if entry.get("risk_penalty_source") not in VALID_SOURCES:
+            problems.append("penalty_source")
+        expected = expected_facts.get(str(entry.get("tool")))
+        if _as_json(entry.get("graph_facts")) != _as_json(expected):
+            problems.append("graph_facts")
+    if SENTINEL_QUERY in json.dumps(ranked) or SENTINEL_QUERY in str(stamp):
+        problems.append("query_leak")
+    # A falsy stamp is written as the unranked v0-passthrough default.
+    if not isinstance(stamp, str) or not stamp:
+        problems.append("empty_stamp")
+    elif stamp not in RANKER_COHORTS.get(name, frozenset()):
+        problems.append("undeclared_stamp")
+    if candidates != snapshot[0] or _as_json([penalties, sources, facts]) != snapshot_maps:
+        problems.append("mutated_inputs")
+    return problems
+
+
+class TestRankerRegistry:
+    def test_registry_matches_config_literal(self):
+        """A registry entry without the config value, or the reverse, leaves a
+        selectable name with no ranker or a ranker no one can select."""
+        annotation = ToolRelevanceConfig.model_fields["ranker"].annotation
+        assert set(typing.get_args(annotation)) == set(RANKERS)
+        assert ToolRelevanceConfig().ranker == RANKER_BM25
+
+    def test_unknown_config_value_is_rejected(self):
+        with pytest.raises(ValidationError):
+            ToolRelevanceConfig(ranker="nope")
+
+    def test_make_ranker_unknown_name_raises(self):
+        with pytest.raises(ValueError, match="nope"):
+            make_ranker("nope", top_n=1)
+
+    def test_make_ranker_dispatches_on_name(self, monkeypatch):
+        made: list[int] = []
+
+        class Second:
+            def __init__(self, *, top_n: int) -> None:
+                made.append(top_n)
+
+        monkeypatch.setitem(RANKERS, "second", Second)
+        assert isinstance(make_ranker("second", top_n=7), Second)
+        assert made == [7]
+        assert isinstance(make_ranker(RANKER_BM25, top_n=3), ToolRelevanceRanker)
+
+    def test_cohort_sets_cover_registry_are_disjoint_and_exclude_passthrough(self):
+        assert RANKER_COHORTS.keys() == RANKERS.keys()
+        names = sorted(RANKER_COHORTS)
+        for i, a in enumerate(names):
+            assert "v0-passthrough" not in RANKER_COHORTS[a]
+            assert all(isinstance(s, str) and s for s in RANKER_COHORTS[a])
+            for b in names[i + 1 :]:
+                assert not RANKER_COHORTS[a] & RANKER_COHORTS[b], (a, b)
+
+
+class TestBm25CohortVersion:
+    @pytest.mark.parametrize(
+        ("penalties", "sources", "expected"),
+        [
+            ({}, {}, RANKER_VERSION_BM25),
+            ({"test__read_file": 0.0}, {}, RANKER_VERSION_BM25),
+            (
+                {"test__read_file": 0.0},
+                {"test__read_file": PENALTY_SOURCE_REVIEW},
+                RANKER_VERSION_BM25,
+            ),
+            (
+                {"test__read_file": 0.5},
+                {"test__read_file": PENALTY_SOURCE_REVIEW},
+                RANKER_VERSION_BM25_RISK,
+            ),
+            (
+                {"test__read_file": 0.4},
+                {"test__read_file": PENALTY_SOURCE_GRAPH},
+                RANKER_VERSION_BM25_GRAPH_RISK,
+            ),
+            (
+                {"test__read_file": 0.7},
+                {"test__read_file": PENALTY_SOURCE_BOTH},
+                RANKER_VERSION_BM25_GRAPH_RISK,
+            ),
+            # Graph provenance is checked first, even with no penalty value.
+            ({}, {"test__read_file": PENALTY_SOURCE_GRAPH}, RANKER_VERSION_BM25_GRAPH_RISK),
+        ],
+    )
+    def test_stamp_table(self, penalties, sources, expected):
+        assert ToolRelevanceRanker().cohort_version(penalties, sources) == expected
+
+    def test_stamp_reads_the_full_maps_not_the_ranked_output(self):
+        """A graph-tagged candidate cut by top_n still shaped the call's cohort."""
+        query = "send a slack message to the channel"
+        penalties = {"test__create_issue": 0.9}
+        sources = {"test__create_issue": PENALTY_SOURCE_GRAPH}
+        ranker = ToolRelevanceRanker(top_n=1)
+        ranked = ranker.rank(query, CANDIDATES, penalties, sources)
+        assert [r["tool"] for r in ranked] == ["test__send_message"]
+        assert ranker.cohort_version(penalties, sources) == RANKER_VERSION_BM25_GRAPH_RISK
+
+
+class TestRankerContract:
+    """Every registered implementation keeps the selection log's contracts.
+
+    Implementations are in-repo code in a closed registry, so the contracts
+    are enforced here, per implementation, rather than by a runtime wrapper
+    that in-process code could bypass anyway.
+    """
+
+    @pytest.mark.parametrize("name", sorted(RANKERS))
+    def test_registered_implementation_keeps_the_contract(self, name):
+        assert _contract_violations(name, RANKERS[name]) == []
+
+    @pytest.mark.parametrize(
+        ("defect", "expected"),
+        [
+            ("nested_text", ["graph_facts"]),
+            ("extra_field", ["entry_keys"]),
+            # Every field is also checked by value, so query text anywhere in a
+            # record breaks that field's rule too; query_leak names the cause.
+            ("query_in_value", ["penalty_source", "query_leak"]),
+            ("undeclared_stamp", ["undeclared_stamp"]),
+            ("empty_stamp", ["empty_stamp"]),
+            # Valid stamps on penalized calls hide nothing: the unpenalized
+            # scenario alone exposes this one.
+            ("empty_stamp_when_unpenalized", ["empty_stamp"]),
+            ("empty_ranking", ["row_count"]),
+            ("false_for_zero", ["graph_facts"]),
+            ("out_of_set", ["out_of_set_tool"]),
+            ("bool_rank", ["rank_sequence"]),
+            ("float_rank", ["rank_sequence"]),
+            ("mutates", ["mutated_inputs"]),
+            # Equal under ==, but the caller's row would now serialize false.
+            ("mutates_type_only", ["mutated_inputs"]),
+        ],
+    )
+    def test_contract_catches_each_defect_on_its_own(self, monkeypatch, defect, expected):
+        class Bad(ToolRelevanceRanker):
+            def rank(self, query, candidates, *args, **kwargs):
+                ranked = super().rank(query, candidates, *args, **kwargs)
+                factless = next(e for e in ranked if e["graph_facts"] is None)
+                if defect == "nested_text":
+                    for entry in ranked:
+                        if entry["graph_facts"] is not None:
+                            entry["graph_facts"]["deny_paths"] = ["/private/policy"]
+                elif defect == "extra_field":
+                    ranked[0]["note"] = "harmless"
+                elif defect == "query_in_value":
+                    factless["risk_penalty_source"] = query
+                elif defect == "out_of_set":
+                    factless["tool"] = "test__withheld"
+                elif defect == "bool_rank":
+                    ranked[0]["rank"] = True
+                elif defect == "float_rank":
+                    ranked[0]["rank"] = 1.0
+                elif defect == "empty_ranking":
+                    return []
+                elif defect == "false_for_zero":
+                    for entry in ranked:
+                        if entry["graph_facts"] is not None:
+                            entry["graph_facts"]["deny_path_count"] = False
+                elif defect == "mutates":
+                    candidates.pop()
+                elif defect == "mutates_type_only":
+                    for row in (args[2] if len(args) > 2 else {}).values():
+                        row["deny_path_count"] = False
+                return ranked
+
+            def cohort_version(self, risk_penalties, risk_penalty_sources):
+                if defect == "undeclared_stamp":
+                    return "v9-undeclared"
+                if defect == "empty_stamp":
+                    return ""
+                if defect == "empty_stamp_when_unpenalized" and not risk_penalties:
+                    return ""
+                return super().cohort_version(risk_penalties, risk_penalty_sources)
+
+        monkeypatch.setitem(RANKER_COHORTS, "bad", RANKER_COHORTS[RANKER_BM25])
+        assert _contract_violations("bad", Bad) == expected
+
+
+class TestManagerDispatch:
+    async def test_manager_ranks_through_the_configured_implementation(self, tmp_path, monkeypatch):
+        calls: list[dict[str, Any]] = []
+
+        class Fake:
+            def __init__(self, *, top_n: int) -> None:
+                self.top_n = top_n
+
+            def rank(self, query, candidates, risk_penalties, risk_penalty_sources, graph_facts):
+                calls.append(
+                    {
+                        "top_n": self.top_n,
+                        "candidates": [c.prefixed_name for c in candidates],
+                        "penalties": dict(risk_penalties or {}),
+                        "sources": dict(risk_penalty_sources or {}),
+                        "facts": dict(graph_facts or {}),
+                    }
+                )
+                return [
+                    {
+                        "tool": candidates[-1].prefixed_name,
+                        "rank": 1,
+                        "relevance_score": 1.0,
+                        "risk_penalty": 0.0,
+                        "risk_penalty_source": PENALTY_SOURCE_NONE,
+                        "final_score": 1.0,
+                        "graph_facts": None,
+                    }
+                ]
+
+            def cohort_version(self, risk_penalties, risk_penalty_sources):
+                return "vtest-fake"
+
+        monkeypatch.setitem(RANKERS, "fake", Fake)
+        monkeypatch.setitem(RANKER_COHORTS, "fake", frozenset({"vtest-fake"}))
+        mgr, log = _make_manager(
+            tmp_path, hidden_tool=True, relevance_update={"ranker": "fake", "top_n": 5}
+        )
+        assert mgr._config.tool_relevance.ranker == "fake"
+
+        await mgr.call_tool("srv", "send_message", {"_context_query": "send slack"})
+
+        assert len(calls) == 1
+        assert calls[0]["top_n"] == 5
+        assert calls[0]["candidates"] == ["test__send_message", "test__read_file"]
+        # Each map is the advertised-only one: the seeded withheld tool is gone,
+        # the seeded advertised tool is present (not an empty substitute).
+        assert calls[0]["penalties"] == {"test__send_message": 0.4}
+        assert calls[0]["sources"] == {"test__send_message": PENALTY_SOURCE_GRAPH}
+        assert calls[0]["facts"] == {"test__send_message": GRAPH_FACT_ROW}
+        selection, execution = _events(log)
+        assert "test__delete_repo" not in selection["candidate_tools"]
+        assert selection["ranker_version"] == "vtest-fake"
+        assert [r["tool"] for r in selection["candidate_features"]["ranked_candidates"]] == [
+            "test__read_file"
+        ]
+        assert execution["ranker_version"] == "vtest-fake"
+        assert execution["selection_id"] == selection["selection_id"]
+
+    async def test_failing_implementation_keeps_unranked_baseline(self, tmp_path, monkeypatch):
+        entered: list[bool] = []
+
+        class Boom:
+            def __init__(self, *, top_n: int) -> None:
+                pass
+
+            def rank(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                entered.append(True)
+                raise RuntimeError("ranker failed")
+
+            def cohort_version(self, *args: Any, **kwargs: Any) -> str:
+                return "vtest-boom"
+
+        monkeypatch.setitem(RANKERS, "boom", Boom)
+        monkeypatch.setitem(RANKER_COHORTS, "boom", frozenset({"vtest-boom"}))
+        mgr, log = _make_manager(tmp_path, relevance_update={"ranker": "boom"})
+
+        await mgr.call_tool("srv", "send_message", {"_context_query": "send slack"})
+
+        # The fallback below is reached from inside rank, not from a lookup or
+        # construction failure that would produce the same events.
+        assert entered == [True]
+        selection, execution = _events(log)
+        assert selection["candidate_features"] is None
+        assert selection["ranker_version"] == execution["ranker_version"] == "v0-passthrough"
+
+    async def test_bm25_features_are_byte_identical_to_the_direct_ranker(self, tmp_path):
+        """The refactor changes no record: the manager's features equal what
+        ToolRelevanceRanker produces directly from the same advertised maps."""
+        mgr, log = _make_manager(tmp_path)
+        penalties = {"test__send_message": 0.123456789}
+        sources = {"test__send_message": PENALTY_SOURCE_GRAPH}
+        mgr._advertised_risk_penalties = dict(penalties)
+        mgr._advertised_risk_penalty_sources = dict(sources)
+        mgr._advertised_graph_facts = {"test__send_message": dict(GRAPH_FACT_ROW)}
+        query = "send a slack message to the alerts channel"
+
+        await mgr.call_tool("srv", "send_message", {"_context_query": query})
+
+        direct = build_candidate_features(
+            query,
+            "context_query",
+            ToolRelevanceRanker(top_n=20).rank(
+                query,
+                mgr._advertised_infos,
+                penalties,
+                sources,
+                {"test__send_message": dict(GRAPH_FACT_ROW)},
+            ),
+        )
+        selection, _ = _events(log)
+        assert json.dumps(selection["candidate_features"], sort_keys=True) == json.dumps(
+            direct, sort_keys=True
+        )
+        by_tool = {r["tool"]: r for r in selection["candidate_features"]["ranked_candidates"]}
+        assert by_tool["test__send_message"]["risk_penalty"] == 0.123457
+        assert by_tool["test__send_message"]["graph_facts"] == GRAPH_FACT_ROW
+        assert by_tool["test__read_file"]["graph_facts"] is None
+        assert selection["ranker_version"] == RANKER_VERSION_BM25_GRAPH_RISK
