@@ -341,6 +341,20 @@ def test_host_status_reports_an_unreadable_registry_cleanly(
     _assert_clean_read_failure(result, json_output, "status", reason)
 
 
+@pytest.mark.parametrize("which", ["registry", "import_state"])
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_host_status_reports_a_directory_state_file_cleanly(runner, sandbox, json_output, which):
+    """A directory at a state file read as an empty state (#1349)."""
+    path = state.registry_path() if which == "registry" else state.import_state_path()
+    path.mkdir(parents=True)
+
+    result = runner.invoke(host_group, ["status", *(["--json"] if json_output else [])])
+
+    _assert_clean_read_failure(
+        result, json_output, "status", "expected a regular file; repair this path"
+    )
+
+
 @pytest.mark.parametrize(
     ("method", "reason"),
     [("open", "cannot read (PermissionError)"), ("stat", "cannot inspect (PermissionError)")],

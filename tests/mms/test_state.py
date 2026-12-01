@@ -12,7 +12,7 @@ import pytest
 
 from memtomem_stm.mms import state
 from memtomem_stm.mms.drift import canonical_form, compute_drift_hash
-from helpers import set_home
+from helpers import bounded_outcome, set_home
 
 
 @pytest.fixture
@@ -122,6 +122,90 @@ def test_projects_index_symlink_follows_target(tmp_path, target_kind):
             state.load_projects_index(link)
     else:
         assert state.load_projects_index(link) == state.ProjectsIndex()
+
+
+_STATE_FILES = pytest.mark.parametrize(
+    ("loader", "save", "empty", "sample"),
+    [
+        (
+            state.load_registry,
+            state.save_registry,
+            state.RegistryConfig(),
+            state.RegistryConfig(servers={"fs": state.RegistryServer(command="npx", prefix="fs")}),
+        ),
+        (
+            state.load_import_state,
+            state.save_import_state,
+            state.ImportState(),
+            state.ImportState(
+                entries={
+                    "fs": state.ImportStateEntry(
+                        drift_hash="sha256:40c96f4ab4762ceb",
+                        drift_hash_version=1,
+                        last_imported="2026-05-01T13:24:03Z",
+                        source_label="Claude Code (user)",
+                    )
+                }
+            ),
+        ),
+    ],
+    ids=["load_registry", "load_import_state"],
+)
+
+# A loader that opened a FIFO would block forever, so that case runs in a child.
+_LOAD_A_FIFO = """
+import os, sys
+from pathlib import Path
+from memtomem_stm.mms import state
+path = Path(sys.argv[1])
+os.mkfifo(path)
+try:
+    getattr(state, sys.argv[2])(path)
+except state.CorruptedConfig as exc:
+    print(exc.reason)
+"""
+
+
+@_STATE_FILES
+def test_a_directory_state_file_is_corruption_not_absence(tmp_path, loader, save, empty, sample):
+    """Only a missing file is an empty state (#1349): a directory there is
+    reported, the way ``load_projects_index`` already reports it."""
+    path = tmp_path / "state.toml"
+    path.mkdir()
+    with pytest.raises(state.CorruptedConfig, match="regular file") as error:
+        loader(path)
+    assert error.value.path == path
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+@pytest.mark.parametrize("loader", ["load_registry", "load_import_state"])
+def test_a_fifo_state_file_is_corruption_not_absence(tmp_path, loader):
+    outcome = bounded_outcome(_LOAD_A_FIFO, str(tmp_path / "state.toml"), loader)
+    assert outcome == "expected a regular file; repair this path"
+
+
+@_STATE_FILES
+@pytest.mark.parametrize("target_kind", ["file", "directory", "missing"])
+def test_a_state_file_symlink_follows_its_target(
+    tmp_path, loader, save, empty, sample, target_kind
+):
+    target = tmp_path / "target"
+    if target_kind == "file":
+        save(sample, target)
+    elif target_kind == "directory":
+        target.mkdir()
+    link = tmp_path / "state.toml"
+    try:
+        link.symlink_to(target, target_is_directory=target_kind == "directory")
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks unavailable")
+    if target_kind == "directory":
+        with pytest.raises(state.CorruptedConfig, match="regular file"):
+            loader(link)
+    elif target_kind == "file":
+        assert loader(link) == sample
+    else:
+        assert loader(link) == empty
 
 
 @pytest.mark.parametrize("operation", ["stat", "open"])

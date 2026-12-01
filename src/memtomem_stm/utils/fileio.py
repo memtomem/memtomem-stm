@@ -12,6 +12,7 @@ is the write side, for the selection telemetry writer (#1661).
 from __future__ import annotations
 
 import errno
+import io
 import logging
 import os
 import stat as stat_module
@@ -121,6 +122,18 @@ def open_regular_file_for_append(path: Path, mode: int = 0o600) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def read_regular_text(path: Path, encoding: str = "utf-8") -> str:
+    """``Path.read_text`` for a file an operator can point anywhere.
+
+    Refuses anything but a regular file as :func:`open_regular_file` does, and
+    otherwise reads what ``read_text`` reads: the same universal-newline
+    translation (``\\r\\n`` and a bare ``\\r`` become ``\\n``) and the same
+    ``UnicodeDecodeError`` for bytes *encoding* cannot decode.
+    """
+    with open_regular_file(path) as handle:
+        return io.TextIOWrapper(handle, encoding=encoding).read()
 
 
 def atomic_write_text(
