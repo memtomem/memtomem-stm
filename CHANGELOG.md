@@ -54,7 +54,7 @@ changes inline only. See the deprecation policy in
 - The Toolgraph policy gateway guide's walkthrough follows the layout Toolgraph's
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
-  Toolgraph source checkout. Documentation only. (issue #1585)
+  Toolgraph source checkout. Documentation only. (#1685, issue #1585)
 
 ## [0.8.0] — 2026-12-01
 
