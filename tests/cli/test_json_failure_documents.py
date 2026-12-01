@@ -113,23 +113,35 @@ def test_tune_json_typed_validation_failure_emits_config_invalid(tmp_path):
 
 
 def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypatch):
-    """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure."""
+    """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure.
+
+    ``tune`` reads the file twice itself (``Path.read_text``); the typed load
+    is the shared loader's read, through ``read_regular_file`` (#1638).
+    """
+    from memtomem_stm.proxy import config as proxy_config_mod
+
     path = tmp_path / "proxy.json"
     path.write_text("{}")
     real_read_text = Path.read_text
-    reads: list[Path] = []
+    real_read_regular = proxy_config_mod.read_regular_file
+    reads = {"cli": 0, "loader": 0}
 
-    def fail_third_read(self, *args, **kwargs):
+    def count_cli_read(self, *args, **kwargs):
         if self == path.resolve():
-            reads.append(self)
-            if len(reads) == 3:
-                raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
+            reads["cli"] += 1
         return real_read_text(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_third_read)
+    def fail_loader_read(target):
+        if target.resolve() == path.resolve():
+            reads["loader"] += 1
+            raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
+        return real_read_regular(target)
+
+    monkeypatch.setattr(Path, "read_text", count_cli_read)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file", fail_loader_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
-    assert len(reads) == 3
+    assert reads == {"cli": 2, "loader": 1}
     document = _failure_document(result, "tune", "config_unreadable")
     assert document["message"] == "config could not be read (PermissionError)"
     assert "cnry" not in result.stdout

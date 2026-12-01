@@ -10,7 +10,9 @@ directory is touched.
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -279,3 +281,62 @@ class TestDisplayEscaping:
 
         payload = json.loads(res.output)
         assert payload["unknown_keys"] == [self.HOSTILE]
+
+
+# ---------------------------------------------------------------------------
+# The validator reads the path the way the server does (#1638)
+# ---------------------------------------------------------------------------
+
+_posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX path layouts")
+
+
+def _valid_config(path: Path) -> None:
+    path.write_text(
+        json.dumps({"enabled": True, "cache": {"tool_annotation_policy": "strict"}}),
+        encoding="utf-8",
+    )
+
+
+@_posix_only
+def test_a_dot_dot_spelling_is_not_validated_through_its_sibling(runner, tmp_path):
+    """The server treats ``file/../stm_proxy.json`` as missing (the OS says
+    ENOTDIR); validating the normalized sibling would pass a config the
+    server never loads."""
+    _valid_config(tmp_path / "stm_proxy.json")
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+
+    res = _validate(runner, tmp_path / "file" / ".." / "stm_proxy.json", "--json")
+
+    assert res.exit_code != 0
+    assert json.loads(res.output)["status"] == "missing"
+
+
+@_posix_only
+def test_a_looped_spelling_is_unreadable(runner, tmp_path):
+    _valid_config(tmp_path / "stm_proxy.json")
+    os.symlink(tmp_path / "loop", tmp_path / "loop")
+
+    res = _validate(runner, tmp_path / "loop" / ".." / "stm_proxy.json", "--json")
+
+    assert res.exit_code != 0
+    payload = json.loads(res.output)
+    assert payload["status"] == "invalid"
+    assert payload["errors"][0].startswith("cannot read file: ")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_a_fifo_config_is_refused_instead_of_blocking(runner, tmp_path):
+    fifo = tmp_path / "stm_proxy.json"
+    os.mkfifo(fifo)
+    outcome: list[object] = []
+
+    worker = threading.Thread(
+        target=lambda: outcome.append(_validate(runner, fifo, "--json")), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert outcome, "mms config validate blocked on a FIFO"
+    res = outcome[0]
+    assert res.exit_code != 0
+    assert "not a regular file" in json.loads(res.output)["errors"][0]
