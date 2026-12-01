@@ -384,7 +384,9 @@ class TestWriterSerializeRecursion:
         monkeypatch.setattr(proxy_mod.json, "dumps", dumps)
 
         with pytest.raises(SystemExit) as exc_info:
-            proxy_mod._write_mcp_json_for_stm(tmp_path, "memtomem-stm", [])
+            proxy_mod._write_mcp_json_for_stm(
+                tmp_path, "memtomem-stm", [], proxy_config=tmp_path / "stm_proxy.json"
+            )
 
         assert exc_info.value.code == 1
         err = capsys.readouterr().err
