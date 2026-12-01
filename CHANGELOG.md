@@ -183,14 +183,18 @@ changes inline only. See the deprecation policy in
   writes held the source 3,931 rows above the higher cap. That clamped interval
   is now rounded down to a power of two, so the boundaries nest. A source
   shared by such writers, starting at or below the highest cap, stays within
-  that cap plus the largest interval, as long as every writer runs this
-  release. A source already above it falls to at most that cap within one
+  that cap plus the largest interval minus one, as long as every writer runs
+  this release. A source already above it falls to at most that cap within one
   largest interval of writes to it. The lower caps are still not enforced on a
   shared source. Where the clamped interval is not already a power of two it
   gets shorter, so the longest stretch of writes between trims shrinks: 8
   instead of 10 at a cap of 1,000, and 32 instead of 63 at caps from 6,300 to
-  6,399. Caps below 200 and the
-  default cap of 10,000 keep their intervals.
+  6,399. Caps below 200 and the default cap of 10,000 keep their intervals.
+  **Behavior change**: a shared source written at different caps, starting at
+  or below the highest one, now holds at most 63 rows above that cap, where it
+  could hold thousands more. At an affected cap, a single writer's source can
+  sit fewer rows above the cap before a trim (at most 7 instead of 9 at a cap
+  of 1,000).
 - Closing an upstream connection that has a `stack` and no owner (one handed to
   the proxy manager by a library caller or a test; the connections STM opens
   itself are owner-managed and were already covered by #1568 and #1572) now

@@ -1711,10 +1711,12 @@ class TestIntervalTrim:
     def test_oversized_shared_source_recovers_when_the_lower_cap_crosses(self, tmp_path):
         """The mixed-cap form of the recovery above.
 
-        Writers with caps 1,000 (interval 8) and 400 (interval 4) share a
+        Writers with caps 1,000 (interval 8) and 600 (interval 4) share a
         source seeded above both. Each write goes to a writer that does not
         cross, until id 1,016 crosses both intervals; the lower-cap writer
-        takes it and trims the source to its own cap.
+        takes it and trims the source to its own cap. Under the old intervals
+        (10 and 6) no row in this order crosses its writer's boundary, so the
+        source would still hold 1,016 rows.
         """
         db_path = tmp_path / "m.db"
         big = MetricsStore(db_path, max_history=10_000)
@@ -1724,23 +1726,25 @@ class TestIntervalTrim:
         finally:
             big.close()
 
-        caps = (1000, 400)
+        caps = (1000, 600)
         stores = [MetricsStore(db_path, max_history=cap, reconcile_on_init=False) for cap in caps]
         for store in stores:
             store.initialize()
         counts = []
         try:
-            assert [store._trim_interval() for store in stores] == [8, 4]
+            intervals = [store._trim_interval() for store in stores]
             for row_id in range(1009, 1017):
-                # 1012 crosses only the interval-4 boundary: give it to the
-                # interval-8 writer. 1016 crosses both: the lower cap takes it.
-                owner = 0 if row_id == 1012 else 1
+                # 1012 and 1014 would cross the lower-cap writer's boundary
+                # (new interval 4, old interval 6): give them to the higher-cap
+                # writer. The lower-cap writer takes the rest, including 1016.
+                owner = 0 if row_id in (1012, 1014) else 1
                 self._fill(stores[owner], 1, start=row_id)
                 counts.append(self._count(stores[0]))
         finally:
             for store in stores:
                 store.close()
-        assert counts == [1009, 1010, 1011, 1012, 1013, 1014, 1015, 400]
+        assert counts == [1009, 1010, 1011, 1012, 1013, 1014, 1015, 600]
+        assert intervals == [8, 4]
 
     def test_uncovered_insert_runs_no_count_or_delete(self, tmp_path, monkeypatch):
         """The point of the change: the scan is off the write path in between.

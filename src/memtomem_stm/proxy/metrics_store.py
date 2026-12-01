@@ -2027,7 +2027,7 @@ class MetricsStore:
                 raise
 
     def _trim_interval(self) -> int:
-        """How many inserts one trim is allowed to cover, as a divisor of the cap.
+        """How many inserts one trim is allowed to cover, derived from the cap.
 
         The trim's cost is its ``COUNT(*)``, a covering-index scan proportional
         to the partition — 0.39 ms at the default 10,000 cap, and it grows with
@@ -2035,10 +2035,11 @@ class MetricsStore:
         price of letting a partition sit above the cap between trims.
 
         Deriving the interval from the cap keeps that excess proportional (~1%)
-        rather than absolute: a 100-row cap trims on every write and stays
-        exact, while the default cap trims once per 64-id bucket. The ceiling bounds the
-        interval where the proportion stops mattering, so an enormous cap
-        cannot defer trimming further and further.
+        rather than absolute: when every writer of a source uses it, a 100-row
+        cap trims on every write and stays exact, while the default cap trims
+        once per 64-id bucket. The ceiling bounds the interval where the
+        proportion stops mattering, so an enormous cap cannot defer trimming
+        further and further.
 
         The clamped quotient is rounded down to a power of two (1, 2, 4, ...,
         64) so that the buckets of every cap nest: each boundary of a larger
