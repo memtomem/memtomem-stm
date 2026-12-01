@@ -108,7 +108,11 @@ from memtomem_stm.proxy.metrics import _percentile
 from memtomem_stm.proxy.privacy import contains_sensitive_content
 from memtomem_stm.utils import json_out
 from memtomem_stm.utils.numeric import finite_number
-from memtomem_stm.utils.fileio import fsync_dir, open_regular_file
+from memtomem_stm.utils.fileio import (
+    fsync_dir,
+    open_regular_file,
+    open_regular_file_for_append,
+)
 from memtomem_stm.utils.locking import open_lock_fd, release_lock, try_lock
 
 logger = logging.getLogger(__name__)
@@ -317,12 +321,21 @@ class SelectionTelemetryLog:
         directory* keeps its mode (see module docstring).
         """
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.close(fd)
+        # A FIFO or device at the path raises here instead of blocking the
+        # server's startup on it (#1661); the caller disables telemetry.
+        fd = open_regular_file_for_append(self._path, 0o600)
         try:
-            self._path.chmod(0o600)
+            # On the descriptor just checked, not the path: a name swapped
+            # after the check must not redirect the chmod. Windows has no
+            # fchmod and ignores POSIX modes, so it keeps the path chmod.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                self._path.chmod(0o600)
         except OSError:
             pass
+        finally:
+            os.close(fd)
 
     def close(self) -> None:
         """No-op — the file is opened per append so rotation never holds a
@@ -590,7 +603,9 @@ class SelectionTelemetryLog:
                 # is a byte per record, paid to remove a race that costs whole
                 # records.
                 payload = b"\n" + data
-                fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                # Refuses a FIFO or device rather than blocking the loop on it
+                # (#1661); the refusal is an OSError for the handler below.
+                fd = open_regular_file_for_append(self._path, 0o600)
                 closed = False
                 try:
                     written = os.write(fd, payload)
@@ -1395,7 +1410,10 @@ def aggregate_selection_log(path: Path | str, *, top_n: int = 10) -> dict[str, A
         # would raise out of the iterator — past the per-line handler below and
         # out of an observability path this function promises never to raise
         # from. ``_read_telemetry`` already treats those bytes as malformed.
-        with path.open("rb") as fh:
+        # A FIFO or device found at the path is refused without being opened
+        # (#1661; see ``open_regular_file`` for a swap after that check), and
+        # lands in the unreadable-file handler below.
+        with open_regular_file(path) as fh:
             # ``splitlines`` per chunk, not one line per ``\n``: a bare carriage
             # return ends a line for every other reader of this log
             # (``TelemetryReader``, which frames the same way), and a stats

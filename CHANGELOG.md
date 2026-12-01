@@ -195,6 +195,46 @@ changes inline only. See the deprecation policy in
   could hold thousands more. At an affected cap, a single writer's source can
   sit fewer rows above the cap before a trim (at most 7 instead of 9 at a cap
   of 1,000).
+- A FIFO or device found at `selection_telemetry.path` no longer blocks the
+  selection-telemetry writer or `stm_selection_stats` (issue #1661; the swaps
+  listed under "Not covered" below are the exception). With a FIFO
+  that had no reader, the writer's open at server startup did not return, so
+  the server did not start, and an append on a proxied call would have blocked
+  the event loop; the stats read blocked on a FIFO with no writer, on the event
+  loop when the rotation lock was not taken.
+  **Behavior change**: a FIFO or device found at the path is now refused. At
+  startup selection telemetry is disabled with the existing
+  `Selection telemetry init failed` warning, and `stm_selection_stats` then
+  says selection telemetry is disabled. One that replaces the log while
+  telemetry is running is counted as a write error on the next append (the
+  selection is not paired), and `stm_selection_stats` reads no persisted records
+  from it, as for an unreadable file: it says none are recorded yet, or shows
+  only this process's live counters. A device such as `/dev/null` used to
+  accept and drop every record; it now disables telemetry at startup. Not
+  covered: a FIFO swapped in for the active log while a rotation renames it
+  (issue #1673), and a device swapped in between the type check and the open.
+- The Toolgraph policy gateway guide's walkthrough now sets `toolgraph.agent_id`
+  to the bundle's agent before applying the review bundle (it defaults to
+  `stm-proxy`, so the bundle was reported invalid), and compiles the strict
+  bundle to its own path and switches to it with `mms gateway mode strict
+  --bundle … --apply`, instead of overwriting the active review bundle first.
+  `docs/use-cases.md`'s shared-daemon scenario now says which proxy state is
+  kept in memory and which is shared on disk. Documentation only. (#1670, issue
+  #1582)
+- A FIFO with no writer at a path a few config readers open no longer blocks
+  the command forever (part of issue #1349). `mms hook install` and
+  `mms hook uninstall` now refuse a host hook config that is not a regular file
+  (`cannot read …`, or `cannot re-read …` when it became one after the plan);
+  the host config is left untouched and no backup is made. A project
+  `.mcp.json` that is not a regular file is reported as not inspected
+  (`mcp_json_unreadable`), as an unreadable one already was. These reads keep
+  `read_text`'s newline translation, so a CRLF config reads as before. Still
+  unchanged, and still blocked by a FIFO: the MCP server discovery readers for
+  Cursor, Codex and Claude Desktop, and the `~/.claude.json` reader.
+  **Behavior change**: a directory, FIFO or other non-regular file at
+  `registry.toml` or `import_state.toml` now fails an `mms` command with the
+  usual state-error report (`expected a regular file; repair this path`). It
+  used to read as an empty registry or sidecar. A missing file is still empty.
 - Closing an upstream connection that has a `stack` and no owner (one handed to
   the proxy manager by a library caller or a test; the connections STM opens
   itself are owner-managed and were already covered by #1568 and #1572) now

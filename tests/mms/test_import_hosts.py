@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
@@ -11,7 +12,7 @@ import pytest
 from memtomem_stm.mms import import_hosts as ih
 from memtomem_stm.mms.secrets import Kind
 from memtomem_stm.mms.state import RegistryServer
-from helpers import claude_key, set_home
+from helpers import bounded_outcome, claude_key, set_home
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +445,22 @@ class TestScanClaudeCode:
         ih.scan_claude_code(tmp_path, gaps)
 
         assert gaps == {".mcp.json (project)": "mcp_json_unreadable"}
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_a_fifo_mcp_json_is_a_gap_instead_of_blocking(self, tmp_path):
+        """A FIFO with no writer blocked the read forever (#1349). The child runs
+        the reader with a timeout so a regression fails instead of hanging."""
+        path = tmp_path / ".mcp.json"
+        os.mkfifo(path)
+
+        outcome = bounded_outcome(
+            "import sys; from pathlib import Path\n"
+            "from memtomem_stm.mms.import_hosts import _read_json_or_gap\n"
+            "print(_read_json_or_gap(Path(sys.argv[1])))",
+            str(path),
+        )
+
+        assert outcome == "(None, True)"
 
     def test_discover_with_gaps_collects_them(self, sandbox_home, tmp_path):
         (tmp_path / ".git").mkdir()

@@ -46,6 +46,7 @@ from memtomem_stm.mms.host_homes import (
     host_home_override,
 )
 from memtomem_stm.mms.secrets import Classification, classify_env
+from memtomem_stm.utils.fileio import read_regular_text
 
 if TYPE_CHECKING:
     from memtomem_stm.mms.state import RegistryServer
@@ -377,7 +378,9 @@ def _read_json_or_gap(path: Path) -> tuple[dict[str, Any] | None, bool]:
     JSON, a non-object top level — is ``(None, True)``: not inspected.
     """
     try:
-        raw = path.read_text(encoding="utf-8")
+        # A non-regular file (a FIFO would block the open, #1349) is an
+        # ``OSError`` here, so it is reported, not read as absent.
+        raw = read_regular_text(path)
     except FileNotFoundError:
         return None, False
     except (OSError, ValueError):
