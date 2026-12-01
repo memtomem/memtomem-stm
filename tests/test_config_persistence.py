@@ -229,6 +229,88 @@ class TestProxyConfigLoader:
             if r.getMessage() == "Proxy config parse failed; keeping previous config"
         ] == ["Proxy config parse failed; keeping previous config"]
 
+    @staticmethod
+    def _vanish_after_next_stat(loader, path, aside):
+        """Rename *path* aside right after the loader's next stat of it.
+
+        The stat runs for real and reports the file's state; the file is gone
+        by the time the load looks for it. A rename keeps mtime and inode, so
+        renaming it back restores the exact state the loader stat()ed.
+        """
+        real = loader._file_state
+
+        def stat_then_vanish():
+            state = real()
+            # A None here would send get() down its stat-time missing branch,
+            # which gives the same answers without exercising the reload.
+            assert state is not None, "the stat must see the file before it vanishes"
+            path.rename(aside)
+            return state
+
+        loader._file_state = stat_then_vanish
+
+    @staticmethod
+    def _state_of(path):
+        st = path.stat()
+        return st.st_mtime, st.st_dev, st.st_ino
+
+    def test_file_vanishing_mid_reload_keeps_previous_config(self, tmp_path, caplog):
+        """A file gone between the reload's stat and its load must not replace
+        the running config with the env/default rebuild (#1653): that rebuild
+        used to be cached under the stat()ed state, so the same file coming back
+        unchanged was read as already loaded.
+        """
+        cfg_file = tmp_path / "stm_proxy.json"
+        aside = tmp_path / "stm_proxy.json.aside"
+        cfg_file.write_text(json.dumps({"max_description_chars": 1111}))
+        loader = ProxyConfigLoader(cfg_file)
+        loaded = loader.get()
+        assert loaded.max_description_chars == 1111
+
+        cfg_file.write_text(json.dumps({"max_description_chars": 2222}))
+        later = cfg_file.stat().st_mtime + 10
+        os.utime(cfg_file, (later, later))
+        before = self._state_of(cfg_file)
+
+        self._vanish_after_next_stat(loader, cfg_file, aside)
+        with caplog.at_level(logging.WARNING):
+            during = loader.get()
+        del loader._file_state
+        assert not cfg_file.exists(), "the file must have vanished inside get()"
+
+        assert during is loaded
+        assert loader.current is loaded
+        assert "Proxy config parse failed; keeping previous config" not in caplog.text
+
+        aside.rename(cfg_file)
+        assert self._state_of(cfg_file) == before
+        assert loader.get().max_description_chars == 2222
+
+    def test_file_vanishing_mid_first_load_is_retried(self, tmp_path):
+        """An unseeded loader whose first load finds the file gone answers with
+        the env-only config without caching it, so the file coming back
+        unchanged is loaded on the next ``get()`` (#1653)."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        aside = tmp_path / "stm_proxy.json.aside"
+        cfg_file.write_text(json.dumps({"enabled": True}))
+        before = self._state_of(cfg_file)
+        loader = ProxyConfigLoader(cfg_file, env_overrides={"max_description_chars": 321})
+
+        self._vanish_after_next_stat(loader, cfg_file, aside)
+        during = loader.get()
+        del loader._file_state
+        assert not cfg_file.exists(), "the file must have vanished inside get()"
+
+        assert during.max_description_chars == 321
+        assert during.enabled is False
+        assert loader.current is None
+
+        aside.rename(cfg_file)
+        assert self._state_of(cfg_file) == before
+        after = loader.get()
+        assert after.enabled is True
+        assert after.max_description_chars == 321
+
 
 # ── load_from_file_with_status / unknown-key warning (#611) ──────────────
 
