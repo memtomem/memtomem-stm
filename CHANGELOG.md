@@ -120,6 +120,31 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- A response with two or more text blocks that all carry the same
+  `annotations` and no block `_meta` is now joined and handled as one
+  annotated block (issue #1120), when the response is text-only, the tool is
+  on `delivery_format: "legacy"`, and the result has no `structuredContent`
+  or result-level `_meta`. Only `audience`, `priority` and `lastModified` may
+  be present, equal as JSON after MCP SDK validation (order counts). The
+  merged block keeps the shared annotations through compression and cache
+  replay, and continuations repeat them within the metadata size limit that
+  applies to a single annotated block; surfaced memories and the index notice
+  stay in plain blocks of their own, as for a single annotated block (#1666).
+  **Behavior change**: such a response no longer takes the block-preserving
+  path. It enters the normal pipeline under its existing rules (compression,
+  surfacing, indexing, extraction and caching as configured and eligible; a
+  response carrying a live continuation key stays uncached), its blocks are no
+  longer cleaned one by one, and its `proxy_metrics` row records the normal
+  path's strategy label instead of `none→metadata_bypass`, so the auto-tuner
+  now counts it. Any other annotated multi-block response is unchanged. A
+  structured read of such a legacy key (`stm_proxy_read_more` or
+  `stm_proxy_select_chunks` with `response_format: "structured"`) counts the
+  annotations against the frame budget and can return `budget_exceeded`, as
+  for a single annotated block; a legacy read returns the text. The response
+  cache key schema moves to v10, so rows are purged on the first successful
+  open after the upgrade; an upgrade from 0.7.11 purges once either way
+  (v9 is unreleased). See
+  [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
 - `surfacing.timeout_seconds` must be finite, as `hook.daemon_timeout_seconds`
   already is (#1564, issue #1522). `inf` was accepted but was not "no
   deadline": on the shared-daemon route, the LTM operations that use the
@@ -800,7 +825,8 @@ changes inline only. See the deprecation policy in
   in a lone `\r` now ends its own line instead of merging with the newline
   that joins it to the next block; any other reply is unchanged. Replies the
   response cache stored under the old cleaner are purged on its first
-  successful open after the upgrade (cache key schema v9, issue #1540).
+  successful open after the upgrade (cache key schema v9, issue #1540; v10
+  since issue #1120).
 - `mms hook install` and `mms hook uninstall` no longer manage a Claude Code
   handler whose `shell` field is present and anything but `"bash"` (issue
   #1497). Install writes a POSIX line; with `"shell": "powershell"`
@@ -826,7 +852,8 @@ changes inline only. See the deprecation policy in
   entry adds a newline to its joined text, before cleaning, when an empty
   block sits at the cap. Replies the response
   cache stored with that notice are purged on its first successful open
-  after the upgrade (cache key schema v9, issue #1540).
+  after the upgrade (cache key schema v9, issue #1540; v10 since issue
+  #1120).
 - An empty text block now shapes the same whether or not the text blocks
   before it exactly filled `max_upstream_chars` (#1630, issue #1541). Below the
   cap an empty block was kept and the `"\n"` join gave it a separator; with
@@ -839,7 +866,7 @@ changes inline only. See the deprecation policy in
   recorded and shown from it (`original_chars`, on an upstream error also
   `compressed_chars`, and the auto-index footer) count them, as they
   already did below the cap. Rows an unreleased build wrote at cache key
-  schema v9 before this change are not purged.
+  schema v9 before this change are purged by the v10 bump (issue #1120).
 - `mms doctor`'s `env_overrides` row no longer says the hook degrades when
   the registered hook command's options shadow the invalid variable (issue
   #1506). When doctor reads exactly one STM hook command `mms hook install`

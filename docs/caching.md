@@ -63,7 +63,7 @@ Key details:
 - **Annotations stay fresh at runtime** — the proxy subscribes to `notifications/tools/list_changed` on every upstream session. When an upstream re-declares its tools mid-connection, the advertised snapshot is re-fetched and any tool whose eligibility flipped toward may-mutate — or that disappeared from the list — has its existing cache rows invalidated, so a pre-flip row can't be served after the flip (or once the annotations move back). Explicit `cache` overrides still win: a tool forced in with `cache: true` is never auto-invalidated. Upstreams that change annotations *without* emitting `list_changed` are picked up on the next reconnect, as before.
 - **Per-tool / per-server cache override** — set `cache: true|false` on a `tool_overrides` entry or on an `UpstreamServerConfig` to force a tool/server in or out of the cache, overriding the annotation policy (precedence: tool > server > policy). Use `cache: false` for a volatile read tool or a writer on an upstream that omits annotations; `cache: true` to re-enable caching for a tool an upstream mis-annotates — under the `strict` policy this is the supported allowlist for un-annotated read-only tools (no separate allowlist setting exists).
 - **Per-tool / per-server TTL override** — set `cache_ttl_seconds` on a `tool_overrides` entry or on an `UpstreamServerConfig` to override how long that tool's/server's responses stay cached, independent of the on/off `cache` gate (precedence: tool > server > global `cache.default_ttl_seconds`). `null` (default) inherits the next level down — at the tool/server level `null` means *inherit*, not *never expires*. A positive value sets the TTL in seconds; `0` disables caching for that tool/server — while the resolved TTL is `≤ 0` the lookup is bypassed, so a stale row is never served (mirroring a global `default_ttl_seconds` of 0); existing on-disk rows are then cleaned up opportunistically (the next identical call invalidates the row regardless of its response shape — text, non-text, mixed, error, or empty). `cache: false` still wins outright, and `cache: true` with `cache_ttl_seconds: 0` is eligible-but-TTL-disabled, i.e. effectively off.
-- **Envelope-aware successful text responses** — cache schema v6 stores the compressed text, pre-compression cleaned length, JSON-safe `structuredContent`, result-level `_meta`, and single text-block metadata (`annotations` and block `_meta`). Cache hits reconstruct the same metadata. Upgrading from v5 discards only response-cache rows; metrics and feedback remain intact. Privacy scanning covers both text and envelope JSON. Multiple text blocks carrying metadata retain their boundaries and bypass compression, surfacing, indexing, extraction, and caching; each block is cleaned on its own and their text is capped at the tool's compression budget instead (see below). Errors and non-text/mixed content remain uncached, and so does a response carrying upstream `structuredContent` or non-text blocks for a tool on `delivery_format: "structured"`, which takes the same block-preserving path ([Structured chunk delivery](compression.md#structured-chunk-delivery)); malformed, non-JSON-safe, or unmarked out-of-band rows are never served.
+- **Envelope-aware successful text responses** — cache schema v6 stores the compressed text, pre-compression cleaned length, JSON-safe `structuredContent`, result-level `_meta`, and single text-block metadata (`annotations` and block `_meta`). Cache hits reconstruct the same metadata. Upgrading from v5 discards only response-cache rows; metrics and feedback remain intact. Privacy scanning covers both text and envelope JSON. Multiple text blocks carrying metadata retain their boundaries and bypass compression, surfacing, indexing, extraction, and caching; each block is cleaned on its own and their text is capped at the tool's compression budget instead (see below). Blocks that all carry the same annotations-only metadata are the exception when the response is text-only, on legacy delivery and has no `structuredContent` or result `_meta`: they are joined and handled as one annotated block (cache schema v10; [rule below](#annotated-text-block-boundaries)). Errors and non-text/mixed content remain uncached, and so does a response carrying upstream `structuredContent` or non-text blocks for a tool on `delivery_format: "structured"`, which takes the same block-preserving path ([Structured chunk delivery](compression.md#structured-chunk-delivery)); malformed, non-JSON-safe, or unmarked out-of-band rows are never served.
 - **Privacy exclusion** — responses that look like secrets are never persisted to the cache; see [SECURITY.md](../SECURITY.md). The check reads through JSON string escaping (up to three levels of JSON inside a JSON string; text that still decodes further counts as sensitive), so a false positive costs one uncached response. This guard always applies on top of the policy/override above.
 - **One-time privacy sweep after an upgrade** — the cache records the privacy policy its rows were last checked under: a digest of the sensitive-content patterns (credentials and PII such as email addresses) plus a policy epoch. When an upgrade changes that policy (a new or changed pattern, or a new epoch; every upgrade from 0.6.6 through 0.7.0 did), the first open re-checks every cached row and removes the ones the new policy refuses, along with rows that carry a transient key, so the first start takes longer on a large cache (measured at about 16 ms per 32 KB cached row on the upgrade to 0.6.7). Later opens check only the rows queued since the last check. An older build records its own policy, so opening one `proxy_cache.db` alternately from an older and a newer build repeats the sweep at each switch.
 - **Transient-key exclusion** — to prevent serving expired progressive/selective keys on a cache hit (which would drop the response tail), the cache automatically skips storing any response carrying a transient-key marker (like a `PROGRESSIVE_FOOTER_TOKEN`, a `selection_key` JSON field, or a structured STM envelope with `stm.schema_version` 1, a `kind` of `progressive`, `selective`, `hybrid` or `selection`, and a non-empty `stm.payload.key`). The next identical call re-runs the pipeline to generate live keys.
@@ -75,13 +75,32 @@ Key details:
 
 **Behavior change**: when a response contains multiple text blocks and any
 block has `annotations` or block `_meta`, the proxy preserves every block's
-boundary and metadata, even when all metadata values are identical. This is
-a preservation policy: equal annotations do not make separate blocks a single
-upstream block. These responses skip compression, surfacing, indexing,
-extraction, and caching. An explicit `_context_query` does not re-enable
-surfacing on this path.
+boundary and metadata, unless the blocks share their annotations (below).
+These responses skip compression, surfacing, indexing, extraction, and
+caching. An explicit `_context_query` does not re-enable surfacing on this
+path.
 
-Each text block is cleaned on its own with the tool's resolved `cleaning`
+**Shared annotations** (#1120): the blocks are joined and handled as one
+annotated block only when all of these hold:
+
+- the tool is on `delivery_format: "legacy"` (the default);
+- the response has text blocks only: an image or other non-text block keeps
+  every boundary, so a caption stays beside its image;
+- the result carries neither `structuredContent` nor result-level `_meta`, of
+  any type: either may refer to a block position the join would remove;
+- every text block carries `annotations` with only `audience`, `priority` and
+  `lastModified`, no block `_meta`, and the values are equal as JSON, so
+  `audience: ["user", "assistant"]` and `["assistant", "user"]` differ, and so
+  do a block with annotations and one without. Equal block `_meta` always keeps
+  the boundaries, since it may describe the block's position (offsets, spans,
+  chunk ids).
+
+The comparison reads the blocks after the MCP SDK has validated them, not the
+upstream's bytes: the SDK has already dropped annotation fields it does not
+model and normalized the values (`priority: true` and `priority: 1` both
+arrive as `1.0`).
+
+On the preservation path, each text block is cleaned on its own with the tool's resolved `cleaning`
 settings, so markup, repeated paragraphs and link floods inside a block are
 removed as on the normal path. A paragraph repeated in a *different* block is
 kept, since that block may be addressed to a different audience. A block that
@@ -111,12 +130,39 @@ only `max_upstream_chars` cut it, and equal values mean neither did. The auto-tu
 per-tool profiles, and `mms status` and `mms doctor` leave them out of their
 tuning-readiness count, because no compressor ran on them.
 
-There is no switch to merge annotated blocks. Raise `max_result_chars` (or
-`max_result_tokens`) for the tool to receive more of such a response, or have
-the upstream return a single annotated block when compression and surfacing are
-desired.
-Single annotated blocks retain their metadata through compression and cache
-replay. In a plain-text response, surfaced memories (cold or on a hit) and an
+There is no switch to merge other annotated blocks. Raise `max_result_chars`
+(or `max_result_tokens`) for the tool to receive more of such a response, or
+have the upstream return a single annotated block, or, for a response that
+meets every condition of the shared-annotations rule above, tag every block
+the same way, when compression and surfacing are desired.
+
+A merged response is one annotated block to the rest of the pipeline, under
+the normal path's usual rules (compression, surfacing, indexing, extraction and
+caching as configured and eligible; a response carrying a live continuation key
+is not cached):
+
+- The blocks are joined with a newline. Markup removal stays inside one block,
+  as for unannotated blocks; repeated paragraphs and whitespace are read across
+  the join.
+- A `max_upstream_chars` notice is part of the text that is cleaned and
+  compressed, not a separate block.
+- The bypass's cap at the tool's compression budget no longer applies; the
+  configured strategy sizes the response. Under PROGRESSIVE, `chunk_size` is
+  the target length of the first chunk's source text (the split moves to a
+  paragraph, line or word boundary, and a footer is appended), and it can
+  exceed the tool's budget; if the pending store fails the full cleaned text
+  is delivered, as for any other response.
+- Its rows carry the normal path's strategy label and enter the auto-tuner's
+  per-tool profiles.
+- Continuations fetched with `stm_proxy_read_more` or `stm_proxy_select_chunks`
+  carry the annotations, up to the size limit that applies to a single
+  annotated block. A structured read of a legacy key
+  (`response_format: "structured"`) counts the annotations against the frame
+  budget and can return `budget_exceeded`; a legacy read of the same key
+  returns the text.
+
+Single annotated blocks and merged blocks retain their metadata through
+compression and cache replay. In a plain-text response, surfaced memories (cold or on a hit) and an
 index notice are kept out of the upstream block and carry none of that
 metadata; the layout per `injection_mode` is in
 [What the Agent Sees](surfacing.md#what-the-agent-sees). Unannotated
