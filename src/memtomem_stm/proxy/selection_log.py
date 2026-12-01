@@ -92,6 +92,7 @@ import json
 import logging
 import os
 import random
+import stat as stat_module
 import sys
 import threading
 import time
@@ -819,7 +820,21 @@ class SelectionTelemetryLog:
         for itself (``_still_reachable``) rather than being excluded here,
         because the rotator whose settings decide the hazard may be another
         process entirely.
+
+        When the check below finds anything but a regular file at the active
+        path, or cannot stat it, nothing is moved; the append's own open decides
+        what happens next. Links are followed, as that open does: a link to a
+        regular log still rotates. A file swapped in after the check may still
+        be renamed or unlinked.
         """
+        try:
+            regular = stat_module.S_ISREG(os.stat(self._path).st_mode)
+        except OSError:
+            logger.debug("Skipping selection-log rotation: cannot stat the log", exc_info=True)
+            return
+        if not regular:
+            logger.debug("Skipping selection-log rotation: not a regular file")
+            return
         if self._max_backups <= 0:
             self._path.unlink(missing_ok=True)
             return
