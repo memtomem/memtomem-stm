@@ -45,7 +45,8 @@ changes inline only. See the deprecation policy in
   config with env/default settings (issue #1653). If the file disappeared between the reload's
   change check and the load's own check that the file exists (a symlink briefly removed, a
   non-atomic replace), the env/default rebuild was cached under the vanished file's state, so
-  the same file coming back unchanged was not read again. The previous config is now kept.
+  the same file coming back unchanged was not read again. The previous config is now kept
+  (#1687).
   **Behavior change**: in that window the proxy keeps the previous config instead of switching
   to env/default settings.
 - `mms host status` and `mms host sync` no longer abort with an unhandled
