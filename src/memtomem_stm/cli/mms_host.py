@@ -43,16 +43,20 @@ The four buckets:
      under another key would always read as ``changed``, which is worse
      than asking for a re-stamp.
 
-  A baseline whose source the scan skipped is ``not_inspected`` instead,
-  whatever its version.
+  A baseline whose source the scan skipped, or an entry bound to a host
+  entry that cannot be hashed, is ``not_inspected`` instead, whatever its
+  version.
 
 A fifth state, ``not_inspected`` (#1271), covers every entry whose baseline
 source is one the scan skipped — STM could not tell which host config or
 project entry is in use, or the file was unreadable — so the scan says
 nothing about the entry's own host. It is checked before every other state:
 a baseline that cannot be compared, or a same-name entry at another host,
-does not decide the row (#1403). Rows carry a ``reason``; sync never removes,
-backfills or re-stamps them.
+does not decide the row (#1403). It also covers an entry the scan binds to a
+host entry holding a value that is not valid UTF-8, which cannot be hashed
+(reason ``unencodable_entry``, #1349). Rows carry a ``reason``; sync never
+removes, backfills or re-stamps them (a version 1 baseline is still re-keyed
+from its stored digest).
 
 When candidates with the same name appear in multiple host configs,
 the comparison candidate is chosen by ``baseline.source_label`` match
@@ -1369,8 +1373,9 @@ def sync_cmd(
             {"name": cand.name, "host": cand.source_label, "reason": reason}
             for cand, reason in conflicts
         ],
-        # Registry entries whose baseline source the scan could not inspect:
-        # kept as they are, never in ``remove`` (#1271).
+        # Registry entries whose baseline source the scan could not inspect
+        # (#1271), or whose bound host entry could not be hashed (#1349):
+        # kept, never in ``remove``.
         "not_inspected": [
             {"name": r["name"], "source_label": r["source_label"], "reason": r["reason"]}
             for r in not_inspected_rows
