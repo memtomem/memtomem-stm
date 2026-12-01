@@ -84,6 +84,8 @@ _VALUES: dict[str, tuple[Any, ...]] = {
         PENALTY_SOURCE_GRAPH,
         PENALTY_SOURCE_REVIEW,
         PENALTY_SOURCE_BOTH,
+        None,
+        "brand-new-source",
     ),
 }
 
@@ -241,6 +243,38 @@ def test_deny_count_must_be_the_integer_zero(count: Any) -> None:
     assert decision.exclusions == {"srv__tool": REASON_DENY_ADJACENT}
 
 
+def test_missing_penalty_source_key_is_not_clean() -> None:
+    row = _case({})
+    del row["risk_penalty_source"]
+    decision = exploration_pool([row], max_risk_score=CEILING)
+    assert decision.exclusions == {"srv__tool": REASON_REVIEW_DEMOTED}
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "reason"),
+    [
+        ("found", 1, REASON_NOT_ALLOWED),
+        ("permitted", 1, REASON_NOT_ALLOWED),
+        ("is_drifted", 0, REASON_DRIFT),
+        ("is_unmapped", 0, REASON_DRIFT),
+        ("ambiguous", 0, REASON_DRIFT),
+        ("has_unbacked_edges", 0, REASON_UNBACKED_EDGES),
+        ("destructive_hint", 0, REASON_MAYBE_DESTRUCTIVE),
+    ],
+)
+def test_flags_must_be_real_bools(flag: str, value: int, reason: str) -> None:
+    # Unsanitized rows: a truthy 1 is not ``True`` and a falsy 0 is not ``False``.
+    facts = {**_case({})["graph_facts"], flag: value}
+    decision = exploration_pool([_ranked_row("srv__tool", facts)], max_risk_score=CEILING)
+    assert decision.exclusions == {"srv__tool": reason}
+
+
+def test_read_only_hint_must_be_a_real_bool() -> None:
+    facts = {**_case({})["graph_facts"], "read_only_hint": 1, "destructive_hint": None}
+    decision = exploration_pool([_ranked_row("srv__tool", facts)], max_risk_score=CEILING)
+    assert decision.exclusions == {"srv__tool": REASON_MAYBE_DESTRUCTIVE}
+
+
 def test_missing_classification_key_is_not_clean() -> None:
     facts = dict(_case({})["graph_facts"])
     del facts["classification"]
@@ -325,13 +359,18 @@ def test_malformed_rows_are_indexed_and_never_raise() -> None:
         {**clean, "tool": "weird_facts", "graph_facts": ["not", "a", "mapping"]},
         {**clean, "tool": _UnhashableStr("sub")},
         {**clean, "tool": "alpha", "risk_penalty_source": _UnhashableStr("review")},
+        {**clean, "tool": "beta"},
     ]
     decision = exploration_pool(rows, max_risk_score=CEILING)
     assert decision.malformed_rows == (0, 1, 2, 3, 5, 8)
-    # Input order, not sorted. Check 6 excludes only the two recorded review
-    # tags as plain strings.
-    assert decision.pool == ("zeta", "mid", "alpha")
-    assert decision.exclusions == {"weird_facts": REASON_NO_GRAPH_FACTS}
+    # Input order, not sorted.
+    assert decision.pool == ("zeta", "beta")
+    # Provenance that is not exactly a clean plain-str tag fails closed.
+    assert decision.exclusions == {
+        "mid": REASON_REVIEW_DEMOTED,
+        "weird_facts": REASON_NO_GRAPH_FACTS,
+        "alpha": REASON_REVIEW_DEMOTED,
+    }
     _assert_partition(rows, decision)
 
 
@@ -418,20 +457,20 @@ def test_precondition_1_duplicate_ref_hides_a_deny_row() -> None:
     assert "srv__alpha" in decision.pool
 
 
-def test_precondition_6_malformed_classification_reads_as_none() -> None:
+def test_precondition_5_malformed_classification_reads_as_none() -> None:
     row = {**_CLEAN_UPSTREAM, "candidate": "srv::alpha", "classification": 7}
     decision = exploration_pool(_rank_with([row]), max_risk_score=CEILING)
     assert "srv__alpha" in decision.pool
 
 
-def test_precondition_6_omitted_classification_reads_as_none() -> None:
+def test_precondition_5_omitted_classification_reads_as_none() -> None:
     row = {**_CLEAN_UPSTREAM, "candidate": "srv::alpha"}
     del row["classification"]
     decision = exploration_pool(_rank_with([row]), max_risk_score=CEILING)
     assert "srv__alpha" in decision.pool
 
 
-def test_precondition_7_count_without_a_path_list_reads_as_clean() -> None:
+def test_precondition_6_count_without_a_path_list_reads_as_clean() -> None:
     row = {**_CLEAN_UPSTREAM, "candidate": "srv::alpha", "deny_path_count": 0}
     row.pop("deny_paths")
     decision = exploration_pool(_rank_with([row]), max_risk_score=CEILING)

@@ -14,12 +14,11 @@ the score the bandit will rank by, which does not exist yet.
 **Fail closed.** A candidate is admitted only when every check below passes on
 its sanitized ``graph_facts`` row (``tool_eligibility.sanitize_graph_facts_row``).
 Each check names the exact value that passes, so ``None`` — the sanitizer's
-"unknown" — fails wherever a value is required. Three checks are the
+"unknown" — fails wherever a value is required. Two checks are the
 exceptions: ``classification`` must be present and ``None`` (that *is* the
-clean value); one annotation hint may be ``None`` when the other qualifies
-(check 8); and check 6 excludes only the two recorded review tags, so a missing
-or unrecognized ``risk_penalty_source`` passes it. The first failing check, in
-this order, is the candidate's exclusion reason:
+clean value), and one annotation hint may be ``None`` when the other qualifies
+(check 8). The first failing check, in this order, is the candidate's exclusion
+reason:
 
 1. ``no_graph_facts`` — no facts row: risk unknown is not risk low.
 2. ``not_allowed`` — ``found``/``permitted`` not ``True``, or ``verdict`` not
@@ -30,8 +29,10 @@ this order, is the candidate's exclusion reason:
    ``False``.
 5. ``high_risk`` — ``risk_score`` missing, non-finite, negative, or above the
    caller's ceiling.
-6. ``review_demoted`` — the ranker recorded a native review demotion
-   (``risk_penalty_source`` ``review`` or ``review+graph``).
+6. ``review_demoted`` — ``risk_penalty_source`` is not exactly ``"none"`` or
+   ``"graph"``: the ranker recorded a native review demotion (``review`` or
+   ``review+graph``), or the provenance is missing or a value this version does
+   not know, which cannot be told apart from one.
 7. ``unbacked_edges`` — ``has_unbacked_edges`` not exactly ``False``.
 8. ``maybe_destructive`` — the tool declares ``destructive_hint: true``, or
    declares neither ``read_only_hint: true`` nor ``destructive_hint: false``.
@@ -44,7 +45,9 @@ this order, is the candidate's exclusion reason:
    ``idempotent_hint`` do not gate.
 
 The verdict is over the rows supplied, as supplied: tools the ranker cut at
-``top_n`` are never seen and so never admitted.
+``top_n`` are never seen and so never admitted. Bundle mode admits nothing, by
+design: a bundle bind records a risk-only row for a bound tool, which fails
+check 2, and no row at all for an unmapped or drifted one, which fails check 1.
 
 **Preconditions for a live caller.** The predicate trusts the facts it is
 handed; these producer gaps are not visible from a row and must be closed
@@ -60,23 +63,20 @@ before anything acts on the pool:
 3. *Review demotion only as recorded.* Check 6 sees penalty provenance, not the
    eligibility flags: with ``review_risk_penalty: 0`` or the ``explore`` profile
    a flagged tool is tagged ``none``/``graph``.
-4. *Bundle mode admits nothing.* A bundle bind records a risk-only row for a
-   bound tool, which fails check 2, and no row at all for an unmapped or
-   drifted one, which fails check 1. Intended fail-closed behaviour.
-5. *A current eligibility verdict.* ``eligible_tools`` and ``rank_features`` are
+4. *A current eligibility verdict.* ``eligible_tools`` and ``rank_features`` are
    separate calls; a tool the graph rejected can still be advertised under
    ``explore`` with a clean-looking rank row.
-6. *Malformed or missing enums.* The sanitizer maps a non-string
+5. *Malformed or missing enums.* The sanitizer maps a non-string
    ``classification``, and an upstream row that omits the key, to ``None`` —
    the same value as an explicit null — so check 3's presence test only catches
    rows that bypassed the sanitizer.
-7. *An actual DENY-path list.* The sanitizer falls back to a supplied
+6. *An actual DENY-path list.* The sanitizer falls back to a supplied
    ``deny_path_count`` when ``deny_paths`` is not a list, so an upstream row
    carrying only ``deny_path_count: 0`` reads as "no DENY paths".
-8. *One contract per candidate.* The stdio bind fans one graph ref out to every
+7. *One contract per candidate.* The stdio bind fans one graph ref out to every
    local ``(server, name)`` sharing it, so two servers with the same tool name
    and different contracts inherit one row.
-9. *Annotation claims are the server's own.* Toolgraph copies the hints from
+8. *Annotation claims are the server's own.* Toolgraph copies the hints from
    the crawl, so check 8 passes on an upstream server's word that its tool is
    read-only or non-destructive. Acting on the pool needs those claims to come
    from a trusted source or to be verified independently.
@@ -96,7 +96,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from memtomem_stm.proxy.tool_eligibility import finite_risk_score
-from memtomem_stm.proxy.tool_relevance import PENALTY_SOURCE_BOTH, PENALTY_SOURCE_REVIEW
+from memtomem_stm.proxy.tool_relevance import PENALTY_SOURCE_GRAPH, PENALTY_SOURCE_NONE
 from memtomem_stm.utils.numeric import finite_number
 
 REASON_NO_GRAPH_FACTS = "no_graph_facts"
@@ -120,7 +120,9 @@ EXCLUSION_REASONS: tuple[str, ...] = (
     REASON_MAYBE_DESTRUCTIVE,
 )
 
-_REVIEW_SOURCES = frozenset({PENALTY_SOURCE_REVIEW, PENALTY_SOURCE_BOTH})
+# Allowlist, not denylist: provenance that is missing or new to this version
+# may hide a review demotion, so only the two tags without one pass.
+_CLEAN_SOURCES = frozenset({PENALTY_SOURCE_NONE, PENALTY_SOURCE_GRAPH})
 
 
 @dataclass(frozen=True)
@@ -218,7 +220,7 @@ def _exclusion_reason(row: Mapping[str, Any], ceiling: float) -> str | None:
     source = row.get("risk_penalty_source")
     # Exactly ``str`` first: an unhashable value — a ``str`` subclass included —
     # would make the set lookup raise.
-    if type(source) is str and source in _REVIEW_SOURCES:
+    if type(source) is not str or source not in _CLEAN_SOURCES:
         return REASON_REVIEW_DEMOTED
     if facts.get("has_unbacked_edges") is not False:
         return REASON_UNBACKED_EDGES
