@@ -30,6 +30,7 @@ from memtomem_stm.surfacing.feedback_store import (
 )
 from memtomem_stm.surfacing.grams import _PLATFORM_CASEFOLD, gram_hashes, keyed_hash, path_key
 
+from helpers import drop_surfacing_rollup
 from stm_trial_fixtures import (
     AGENT,
     DAY,
@@ -839,6 +840,7 @@ def test_feedback_db_from_before_the_holdout(env: dict[str, Path]) -> None:
     start = 4_000_000.0
     _burn_in(env, start)
     with sqlite3.connect(env["feedback"]) as db:
+        drop_surfacing_rollup(db)
         db.execute("ALTER TABLE surfacing_events DROP COLUMN arm")
         db.execute("ALTER TABLE surfacing_opportunities DROP COLUMN arm")
     assert _extract(env).assignments_added == 0
