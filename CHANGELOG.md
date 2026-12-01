@@ -175,7 +175,7 @@ changes inline only. See the deprecation policy in
 
 - Two processes that write the same metrics source with different
   `metrics.max_history` values no longer leave it untrimmed for thousands of
-  rows (issue #1664). Examples are two hook hosts with different
+  rows (#1674, issue #1664). Examples are two hook hosts with different
   `MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY`, or two servers on different
   configs sharing one file. Each writer trimmed on its own interval of
   `max_history // 100` rows, clamped to between 1 and 64. Two intervals such
