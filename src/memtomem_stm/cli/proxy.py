@@ -3525,24 +3525,64 @@ def _opportunity_lines(summary: dict[str, Any]) -> list[str]:
     ]
 
 
+def _surfacing_coverage_lines(rollup: dict[str, Any]) -> list[str]:
+    """Coverage lines for the ``rollup`` of an all-time surfacing summary (#1650).
+
+    The loss is never a count here: surfacing ids are not AUTOINCREMENT, so it
+    is either known to be zero or unknown. The boundary is when the history
+    became complete — the installation, or a later repair of a damaged rollup.
+    """
+    earliest = rollup.get("earliest_created_at")
+    if earliest is not None:
+        since = _utc_text(float(earliest), "%Y-%m-%d")
+        lines = [
+            "  Window: all time — retained rows plus the rollup; "
+            f"earliest surfaced event {since} UTC."
+        ]
+    else:
+        lines = ["  Window: all time — retained rows plus the rollup."]
+    incomplete = rollup.get("incomplete_before")
+    if incomplete is not None:
+        when = _utc_text(float(incomplete), "%Y-%m-%d %H:%M")
+        lines.append(
+            f"  Possibly incomplete before {when} UTC: an unknown number of surfacing\n"
+            "    rows recorded before then may be missing."
+        )
+    return lines
+
+
 def _render_surfacing_block(summary: dict[str, Any]) -> None:
-    click.echo(_hdr("Surfacing"))
+    raw_rollup = summary.get("rollup")
+    rollup: dict[str, Any] | None = raw_rollup if isinstance(raw_rollup, dict) else None
+    click.echo(_hdr("Surfacing" if rollup is None else "Surfacing (all time)"))
     click.echo("=" * 30)
     if not summary.get("available"):
         click.echo("  No surfacing events recorded yet.")
         return
-    click.echo(
-        f"  surfaced events: {summary['events_total']}  "
-        f"(distinct tools: {summary['distinct_tools']})"
-    )
-    withheld = summary.get("withheld_total") or 0
-    if withheld:
-        click.echo(f"  withheld (holdout): {withheld}  (not counted as surfaced)")
-    for line in _opportunity_lines(summary):
-        click.echo(line)
-    click.echo(f"  feedback ratings: {summary['total_feedback']}")
-    for rating, count in sorted((summary.get("rating_distribution") or {}).items()):
-        click.echo(f"    {rating:<20} {count}")
+    if rollup is not None and not rollup.get("installed"):
+        click.echo(
+            "  All-time totals unavailable: this feedback DB has no usable surfacing rollup\n"
+            "    (none yet, or part of it is missing or damaged). It is installed or repaired\n"
+            "    the next time the MCP server or daemon of this STM version opens it to persist\n"
+            "    surfacing data; rows purged without a working rollup are not recoverable.\n"
+            "    Without --all-time this command reports the retained rows."
+        )
+    else:
+        click.echo(
+            f"  surfaced events: {summary['events_total']}  "
+            f"(distinct tools: {summary['distinct_tools']})"
+        )
+        withheld = summary.get("withheld_total") or 0
+        if withheld:
+            click.echo(f"  withheld (holdout): {withheld}  (not counted as surfaced)")
+        for line in _opportunity_lines(summary):
+            click.echo(line)
+        click.echo(f"  feedback ratings: {summary['total_feedback']}")
+        for rating, count in sorted((summary.get("rating_distribution") or {}).items()):
+            click.echo(f"    {rating:<20} {count}")
+        if rollup is not None:
+            for line in _surfacing_coverage_lines(rollup):
+                click.echo(line)
     faults = summary.get("faults") or {}
     if faults:
         window_days = summary.get("faults_window_days")
@@ -3616,8 +3656,8 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "The hook status counts include trimmed rows only while the status rollup's triggers "
     "are this version's, its table has the columns the read uses, and its counts match the "
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
-    "Progressive delivery likewise counts "
-    "purged reads since its rollup was installed; surfacing stays retained.",
+    "Progressive delivery and surfacing likewise count "
+    "purged rows since their rollups were installed; surfacing faults keep their 7-day window.",
 )
 @click.option(
     "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."
@@ -3640,7 +3680,7 @@ def stats(
     progressive reads and surfacing), not all-time totals. ``--all-time`` switches
     the compression section to the never-pruned daily rollup plus retained rows
     (#1316), and the progressive section to its per-response rollup plus retained
-    rows (#1328); surfacing stays retained-window. The cache block
+    rows (#1328), and the surfacing counts to theirs (#1650). The cache block
     reads ``proxy_cache_daily``, which is never pruned and covers everything
     written since it was created (#1329). The live MCP server keeps additional
     in-memory counters that a separate CLI process cannot see, so the numbers
@@ -3786,7 +3826,7 @@ def stats(
     progressive = read_progressive_summary(
         proxy_cfg.progressive_reads.db_path, tool=tool_filter, all_time=all_time
     )
-    surfacing = read_surfacing_summary(feedback_path, tool=tool_filter)
+    surfacing = read_surfacing_summary(feedback_path, tool=tool_filter, all_time=all_time)
 
     # These numbers come only from the on-disk stores; the live MCP server
     # keeps additional in-memory-only counters (latency, reconnects, cache counts
@@ -3821,6 +3861,7 @@ def stats(
                     "cache": cache,
                     "progressive_scope": progressive["scope"],
                     "progressive": progressive,
+                    "surfacing_scope": surfacing["scope"],
                     "surfacing": surfacing,
                 },
                 indent=2,

@@ -203,6 +203,21 @@ def wire_proxy_manager(
     return mgr, store, cache
 
 
+def drop_surfacing_rollup(db: Any) -> None:
+    """Remove the surfacing rollup (#1650) from an open connection.
+
+    For fixtures that turn a current feedback DB into an older one by dropping
+    columns: the rollup's event trigger reads ``arm``, so SQLite refuses to
+    drop that column while it exists, and no older file had the rollup anyway.
+    """
+    from memtomem_stm.surfacing.feedback_store import _ROLLUP_TRIGGERS
+
+    for trigger in _ROLLUP_TRIGGERS:
+        db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    db.execute("DROP TABLE IF EXISTS surfacing_rollup")
+    db.execute("DROP TABLE IF EXISTS surfacing_rollup_meta")
+
+
 FOREIGN_FEEDBACK_CANARIES = ("cnryDecision", "cnryRating", "cnryErrorTail", "\x1b")
 
 
