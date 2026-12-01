@@ -1,9 +1,11 @@
 """Filesystem helpers shared across the proxy.
 
-``atomic_write_text`` (see PR #115 for the original ``_save`` it was extracted
-from) keeps a third re-implementation of the temp + ``os.replace`` pattern from
-showing up; ``open_regular_file`` does the same for reading a path that must be
-a regular file.
+``atomic_write_text`` — see PR #115 for the original ``_save`` it was
+extracted from. Centralising the temp + ``os.replace`` pattern keeps the
+third re-implementation of it from showing up. ``open_regular_file`` and
+``read_regular_file`` are the one read for files an operator can point
+anywhere: the policy bundle (#1622), the proxy config (#1638), and the
+selection dataset and telemetry log (#1649).
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import stat
+import stat as stat_module
 import sys
 import tempfile
 import time
@@ -30,7 +32,7 @@ _WIN_REPLACE_BACKOFF_S = 0.005
 
 logger = logging.getLogger(__name__)
 
-_READ_REGULAR_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 def _not_a_regular_file() -> OSError:
@@ -47,18 +49,20 @@ def open_regular_file(path: Path) -> Iterator[IO[bytes]]:
     descriptor, so one swapped in after the first check is refused too; the
     non-blocking open is what lets that second check run on a FIFO. A device
     swapped in between the two checks is still opened, and its ``open()`` can
-    block if its driver ignores ``O_NONBLOCK``. The refusal is an ``OSError``
-    (``EINVAL``), so callers that already handle a failed read handle it too.
+    block if its driver ignores ``O_NONBLOCK``.
+
+    A refused file raises ``OSError(EINVAL, "not a regular file")``, so callers
+    that already handle a failed read handle it too.
 
     Nothing between ``os.open`` and ``os.close`` owns the descriptor: ``os.fdopen``
     raises on a directory's fd without closing it, so the handle is made with
     ``closefd=False`` and the one ``finally`` closes the fd.
     """
-    if not stat.S_ISREG(os.stat(path).st_mode):
+    if not stat_module.S_ISREG(os.stat(path).st_mode):
         raise _not_a_regular_file()
-    fd = os.open(path, _READ_REGULAR_FLAGS)
+    fd = os.open(path, _OPEN_FLAGS)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
             raise _not_a_regular_file()
         with os.fdopen(fd, "rb", closefd=False) as handle:
             yield handle

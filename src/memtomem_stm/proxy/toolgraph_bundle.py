@@ -479,7 +479,6 @@ def parse_policy_bundle(
 
 def load_policy_bundle(path: Path, *, expected_agent: str, expected_profile: str) -> PolicySnapshot:
     try:
-        # A FIFO or device at the path is refused, not read (#1622).
         payload = read_regular_file(path.expanduser())
     except OSError as exc:
         raise PolicyBundleError(f"cannot read policy bundle {path.expanduser()}: {exc}") from exc
