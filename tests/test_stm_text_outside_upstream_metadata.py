@@ -435,3 +435,42 @@ async def test_structured_config_plain_text_output_is_split_too(build, warm):
         res = await mgr.call_tool("srv", "tool", {"q": 1})
         assert session.call_tool.await_count == 1
     assert _shape(res) == [("text", _ANN, None, _BODY), ("text", None, None, _MEM)]
+
+
+# ── merged annotated blocks (#1120) ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_merged_blocks_keep_memories_in_their_own_plain_block(build, warm):
+    # Two blocks sharing annotations-only metadata merge into one upstream
+    # block; the memories surfaced for it still stay out of its annotations.
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _FormatterEngine("append")
+    session = _upstream(mgr, _annotated("first part."), _annotated("second part."))
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1  # the merged response was stored
+    shape = _shape(res)
+    assert shape[0] == ("text", _ANN, None, "first part.\nsecond part.")
+    assert len(shape) == 2
+    assert shape[1][1:3] == (None, None)
+    assert "remembered fact" in shape[1][3]
+
+
+@pytest.mark.asyncio
+async def test_merged_blocks_get_the_index_notice_in_a_plain_block(build):
+    mgr, _, _ = build(
+        auto_index=AutoIndexConfig(enabled=True, background=False, min_chars=1),
+        index_engine=_index_engine(),
+    )
+    _upstream(mgr, _annotated("first part."), _annotated("second part."))
+    try:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+    finally:
+        await mgr.stop()
+    shape = _shape(res)
+    assert shape[0][1:3] == (None, None)
+    assert shape[0][3].startswith("[Indexed] `srv/tool`")
+    assert shape[1:] == [("text", _ANN, None, "first part.\nsecond part.")]
