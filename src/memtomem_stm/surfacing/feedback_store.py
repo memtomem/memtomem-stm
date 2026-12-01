@@ -453,14 +453,19 @@ def _surfacing_rollup_state(
     rewrites its trigger, so that lands here too). Markers are read from this
     version's meta table only, with ``text_factory = bytes`` so a value that is
     not valid UTF-8 reads as invalid rather than failing the read.
+
+    SQLite matches these names without regard to ASCII case, so a table
+    renamed to ``SURFACING_ROLLUP`` still occupies the rollup's name: names
+    are compared lowercased, and renaming rewrites the stored SQL, so such an
+    object lands in ``foreign``.
     """
     names = tuple(_ROLLUP_EXPECTED_SQL)
     placeholders = ", ".join("?" for _ in names)
     objects: set[str] = set()
     foreign: set[str] = set()
     for name, sql in db.execute(
-        f"SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'trigger') "
-        f"AND name IN ({placeholders})",
+        f"SELECT lower(name), sql FROM sqlite_master WHERE type IN ('table', 'trigger') "
+        f"AND lower(name) IN ({placeholders})",
         names,
     ):
         name = str(name)
@@ -721,10 +726,12 @@ def _migrate(db: sqlite3.Connection) -> None:
     try:
         # Probed before the schema creates anything: whether surfacing ever
         # wrote to this file decides what the rollup can claim was lost.
+        # Lowercased, as SQLite resolves table names without regard to case.
         placeholders = ", ".join("?" for _ in _REQUIRED_TABLES)
         fresh_file = (
             db.execute(
-                f"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})",
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                f"AND lower(name) IN ({placeholders})",
                 _REQUIRED_TABLES,
             ).fetchone()
             is None

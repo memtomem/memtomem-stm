@@ -414,13 +414,15 @@ class TestRepair:
         installed = _meta(db)["rollup_installed_at"]
         _sql(db, f"DROP TRIGGER {trigger}")
         assert _rollup(db)["installed"] is False
+        # Not ``> installed``: a coarse clock can stamp both in the same tick.
+        before_repair = time.time()
 
         _open(db)
 
         meta = _meta(db)
         assert meta["rollup_installed_at"] == installed
         assert meta["rollup_rows_lost_before_install"] == "unknown"
-        assert float(meta["rollup_complete_from"]) > float(installed)
+        assert float(meta["rollup_complete_from"]) >= before_repair
         assert _rollup(db)["installed"] is True
 
     @pytest.mark.parametrize("table", ["surfacing_rollup", "surfacing_rollup_meta"])
@@ -440,6 +442,62 @@ class TestRepair:
         assert _meta(db)["rollup_rows_lost_before_install"] == "unknown"
         _purge(db)
         assert _counts(db)["events_total"] == 3
+
+    @pytest.mark.parametrize(
+        "alteration",
+        [
+            # SQLite resolves names without regard to case: both still occupy
+            # the rollup's names, and renaming rewrites the triggers' SQL.
+            (
+                "ALTER TABLE surfacing_rollup RENAME TO moving",
+                "ALTER TABLE moving RENAME TO SURFACING_ROLLUP",
+            ),
+            (
+                "ALTER TABLE surfacing_rollup_meta RENAME TO moving",
+                "ALTER TABLE moving RENAME TO Surfacing_Rollup_Meta",
+            ),
+            ("ALTER TABLE surfacing_rollup ADD COLUMN extra TEXT",),
+        ],
+        ids=["case-variant rollup", "case-variant meta", "altered rollup"],
+    )
+    def test_a_table_changed_under_live_triggers_is_repaired(
+        self, db: Path, alteration: tuple[str, ...]
+    ):
+        """The triggers are left in place: the repair must drop them before the rename."""
+        _sql(db, *alteration)
+        assert _rollup(db)["installed"] is False
+
+        _open(db)
+
+        assert _rollup(db)["installed"] is True
+        assert any("_replaced_" in name for name in _names(db))
+        before = _counts(db)
+        _purge(db)
+        assert _counts(db) == before
+
+    def test_a_case_variant_table_before_installation_does_not_break_the_purge(
+        self, tmp_path: Path
+    ):
+        path = tmp_path / "stm_feedback.db"
+        _sql(path, "CREATE TABLE SURFACING_ROLLUP (unrelated TEXT)")
+        _open(path)
+        _seed(path)
+        before = _counts(path)
+
+        assert _purge(path) == 4
+
+        assert _counts(path) == before
+
+    def test_a_case_variant_surfacing_table_is_not_a_fresh_file(self, tmp_path: Path):
+        path = tmp_path / "stm_feedback.db"
+        _sql(
+            path,
+            "CREATE TABLE SEEN_MEMORIES (memory_id TEXT PRIMARY KEY, first_seen_at REAL NOT "
+            "NULL, last_seen_at REAL NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1)",
+        )
+        _open(path)
+
+        assert _rollup(path)["lost_before_install"] is None
 
     def test_a_marker_that_is_not_utf8_is_damage_not_a_crash(self, db: Path):
         _sql(
