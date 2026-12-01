@@ -335,8 +335,12 @@ _REQUIRED_TABLES = tuple(
 # aside, the loss becomes unknown and the "complete from" boundary moves to
 # now. Not detected: outside edits that leave the named objects' SQL intact
 # (an extra index or trigger on these tables, edited rows, markers rewritten
-# consistently), a view created under one of the table names, and a pre-#352
-# file being upgraded by an older build racing this one.
+# consistently), a view created under one of the table names, an unrelated
+# trigger or table that takes another rollup object's name (a trigger named
+# ``surfacing_rollup`` makes the repair fail and the store refuse to open),
+# a source table renamed to another case (the summary then reads it as
+# missing), and a pre-#352 file being upgraded by an older build racing this
+# one.
 #
 # Changing a trigger body later needs a new name (the ``_v1`` suffix) plus a
 # DROP of the old one: ``CREATE TRIGGER IF NOT EXISTS`` keeps an existing one.
