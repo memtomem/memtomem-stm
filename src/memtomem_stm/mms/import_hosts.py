@@ -47,6 +47,7 @@ from memtomem_stm.mms.host_homes import (
 )
 from memtomem_stm.mms.secrets import Classification, classify_env
 from memtomem_stm.utils.fileio import read_regular_text
+from memtomem_stm.utils.json_out import unencodable_field
 
 if TYPE_CHECKING:
     from memtomem_stm.mms.state import RegistryServer
@@ -562,6 +563,47 @@ _HOST_SCANNERS: dict[HostId, "_HostScanner"] = {
 from typing import Callable  # noqa: E402
 
 _HostScanner = Callable[[Path], list[ImportCandidate]]
+
+
+def partition_encodable(
+    candidates: list[ImportCandidate],
+) -> tuple[list[ImportCandidate], list[tuple[ImportCandidate, str]]]:
+    """Split candidates into storable ones and (candidate, offending field).
+
+    Gates exactly what gets stored and hashed: the name (a registry key, a
+    proxy cache-key component) and the three fields ``drift.canonical_form``
+    puts into the digest. ``unencodable_field`` returns a *path* such as
+    ``env['TOK']`` and never the value (#758).
+    """
+    ok: list[ImportCandidate] = []
+    refused: list[tuple[ImportCandidate, str]] = []
+    for cand in candidates:
+        bad = unencodable_field(
+            {
+                "name": cand.name,
+                "command": cand.server.command,
+                "args": list(cand.server.args or []),
+                "env": dict(cand.server.env or {}),
+            }
+        )
+        if bad is None:
+            ok.append(cand)
+        else:
+            refused.append((cand, bad))
+    return ok, refused
+
+
+def refusal_note(cand: ImportCandidate, bad_field: str) -> str:
+    """The stderr line for a candidate :func:`partition_encodable` refused.
+
+    Names the field, never the value: env values are routinely secrets. ``!r``
+    escapes a surrogate or control character in the name; ``source_label`` is
+    a host-spec literal this package writes.
+    """
+    return (
+        f"Note: skipping {cand.name!r} from {cand.source_label} — "
+        f"{bad_field} is not valid UTF-8 (value withheld)."
+    )
 
 
 def discover(host: HostId | str, cwd: Path) -> list[ImportCandidate]:

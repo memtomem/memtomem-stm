@@ -12,8 +12,8 @@ which covers local CI equivalents and the remaining platform verification.
 
 | Version | Supported |
 |---------|-----------|
-| 0.7.x   | Yes       |
-| < 0.7.0 | No        |
+| 0.8.x   | Yes       |
+| < 0.8.0 | No        |
 
 ## Threat Model
 
