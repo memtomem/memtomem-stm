@@ -173,6 +173,27 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Closing an upstream connection that has a `stack` and no owner (one handed to
+  the proxy manager by a library caller or a test; the connections STM opens
+  itself are owner-managed and were already covered by #1568 and #1572) now
+  reads its unwind's failure by the owner's rule (#1646, issue #1618). An
+  unwind that ended cancelled, or that failed with a group mixing cancellation
+  with a real error, is reported as a failed close (`ConnectionError`); an
+  ordinary exception, and a `KeyboardInterrupt` or `SystemExit` alone or in a
+  group, are still raised as is. A caller that is itself being cancelled or
+  closed still gets its own `CancelledError` or `GeneratorExit`, the
+  cancellation judged by its `cancelling()` count exactly as for an owner. An
+  unwind that raises a bare `GeneratorExit` still passes it through as before,
+  since it cannot be told apart from one thrown into the caller. Before, the
+  unwind's failure was re-raised as is, which passed the `except Exception`
+  guards in `stop()`, the double-start guard, reconnect and retirement and cut
+  them short.
+  **Behavior change**: a library caller closing such a connection now receives
+  `ConnectionError` for those unwind failures instead of the `CancelledError`
+  or `BaseExceptionGroup` that used to escape its `except Exception` handlers.
+  As on the owner path, a caller whose
+  `cancelling()` count is still set from an earlier cancellation it caught
+  without `uncancel()` gets an unwind's own cancellation as `CancelledError`.
 - A background task that fails now logs its failure without a traceback
   (issue #1644). The `Background <stage> task failed for <server>/<tool>`
   warning used to attach one, and a traceback can include the messages of an
