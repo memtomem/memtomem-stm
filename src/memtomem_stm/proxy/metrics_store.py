@@ -171,7 +171,7 @@ _SCHEMA_EPOCH = 2
 
 # ── Daily rollup (#1316) ────────────────────────────────────────────────────
 #
-# ``proxy_metrics`` is bounded (``max_history`` per source), so "all time" has
+# Per-source trims remove rows from ``proxy_metrics``, so "all time" has
 # to live somewhere trimming never reaches. ``proxy_metrics_daily`` holds the
 # rows that have LEFT the raw table: an AFTER DELETE trigger folds each deleted
 # row into its ``(UTC day, source, server, tool)`` bucket, and an all-time
@@ -2038,7 +2038,8 @@ class MetricsStore:
         rather than absolute: a 100-row cap trims on every write and stays
         exact, while the default cap trims every 64th. The ceiling bounds the
         interval where the proportion stops mattering, so an enormous cap
-        cannot defer trimming further and further.
+        cannot defer trimming further and further. The excess figures assume
+        the single-cap condition stated in ``_trim``.
         """
         return max(1, min(_MAX_TRIM_INTERVAL, self._max_history // 100))
 
@@ -2074,10 +2075,11 @@ class MetricsStore:
         this source's previous row. Ids come from AUTOINCREMENT, so they advance
         by exactly one per insert *no matter which process wrote it*.
 
-        This bounds **every** source at ``cap + interval`` while it is being
-        written, with no state to keep: a source can add at most ``interval - 1``
-        rows inside one bucket, and its next row is necessarily in the next
-        bucket and trims. Two rules that look equivalent do not hold:
+        Under the single-cap assumption stated in ``_trim``, this bounds
+        **every** source at ``cap + interval`` while it is being written, with
+        no state to keep: a source can add at most ``interval - 1`` rows inside
+        one bucket, and its next row is necessarily in the next bucket and
+        trims. Two rules that look equivalent do not hold:
 
         - A random sample (``random() < 1/interval``) has a geometric tail and
           so no bound at all — 65 straight misses at interval 64 alone would
@@ -2119,9 +2121,16 @@ class MetricsStore:
         (``get_tool_profiles``, error stats; ``read_compression_summary``
         filters by source only when one is passed) down to a useless sample.
         Trimming within the
-        just-written source means neither writer can evict the other's rows;
-        the table's worst case becomes ``max_history × distinct sources``
-        (currently two).
+        just-written source means a write-triggered trim leaves other sources
+        untouched.
+
+        Each trim removes the rows above the ``max_history`` of the store that
+        triggers it. The retained-row bounds stated here, in ``_should_trim``
+        and in ``_trim_interval`` assume every process writing a source uses
+        the same ``max_history`` and that the source starts at or below it.
+        They are not guaranteed when writers of one source use different values
+        (two hook hosts with different environments, or two servers on
+        different configs sharing one file): see #1664.
 
         ``record`` runs this only on rows that cross an interval boundary (see
         ``_should_trim``) rather than on every write, so a partition can sit
@@ -2134,7 +2143,7 @@ class MetricsStore:
 
         The residual this leaves: a source that stops being written to keeps
         whatever excess it had at its last insert — at most one interval's
-        rows — until some cap-authoritative opener reconciles. Nothing removes
+        rows — until a trim applies a cap below its retained count. Nothing removes
         it in a hook-only deployment that never starts a server or ``mms tune``.
         """
         if self._db is None:
@@ -2148,7 +2157,8 @@ class MetricsStore:
         the insert that triggered it; the reconcile path wants its own commit.
         """
         # The excess is computed INSIDE the DELETE so count-and-delete is one
-        # atomic statement: reconciliation runs from every initialize and the
+        # atomic statement: reconciliation runs from every reconciling opener's
+        # initialize (the hook opens with ``reconcile_on_init=False``) and the
         # hook opens a short-lived store per call, so two processes can trim
         # the same source concurrently — a pre-computed excess would be stale
         # for the loser and over-delete below the cap. ``max(0, ...)`` matters:
