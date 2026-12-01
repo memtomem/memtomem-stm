@@ -851,8 +851,9 @@ def _record_hook_metrics(
     and never the output text, mirroring
     the hook's no-query-text privacy posture (a ``Bash`` command may carry
     secrets). Gated on ``config.hook.metrics_enabled`` (independent of
-    ``proxy.metrics.enabled`` so a hook-only deployment still measures), reusing
-    the proxy's ``metrics.db_path`` / ``max_history``. A short-lived store is
+    ``proxy.metrics.enabled`` so a hook-only deployment still measures), using
+    ``proxy.metrics.db_path`` / ``max_history`` from the hook's environment-only
+    config, not from the proxy JSON or a running server. A short-lived store is
     opened per call — the hook is a one-shot subprocess, so there is no
     long-lived tracker to write through. **Never raises**: any failure degrades
     to no row, so metrics can't disrupt the host.
