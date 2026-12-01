@@ -15,6 +15,7 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem_stm.cli.proxy import cli
+from memtomem_stm.proxy import config as proxy_config_mod
 from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
 
 CANARY = "cnryVal"
@@ -85,17 +86,22 @@ def test_non_object_root_keeps_its_stm_text(tmp_path, caplog):
     assert "config root must be a JSON object, got list" in _messages(caplog)
 
 
+def _refuse_loader_read(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make the shared loader's read of *path* fail with a path-bearing error."""
+    real_read = proxy_config_mod.read_regular_file
+
+    def refuse(target: Path) -> bytes:
+        if target.resolve() == path.resolve():
+            raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
+        return real_read(target)
+
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file", refuse)
+
+
 def test_unreadable_file_renders_the_type_name(tmp_path, monkeypatch, caplog):
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
-
-    def refuse(self, *args, **kwargs):
-        if self == path.resolve():
-            raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", refuse)
+    _refuse_loader_read(monkeypatch, path)
     with caplog.at_level(logging.WARNING):
         result = _load(path)
 
@@ -407,14 +413,7 @@ def test_missing_file_debug_line_escapes_the_config_path(tmp_path, caplog):
 def test_error_kind_is_unreadable_for_an_os_error(tmp_path, monkeypatch):
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
-
-    def refuse(self, *args, **kwargs):
-        if self == path.resolve():
-            raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", refuse)
+    _refuse_loader_read(monkeypatch, path)
     result = _load(path)
 
     assert result.config is None

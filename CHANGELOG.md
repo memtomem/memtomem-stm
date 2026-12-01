@@ -166,6 +166,48 @@ changes inline only. See the deprecation policy in
   As on the owner path, a caller whose
   `cancelling()` count is still set from an earlier cancellation it caught
   without `uncancel()` gets an unwind's own cancellation as `CancelledError`.
+- A proxy config path that the OS cannot examine now loads as unreadable
+  instead of stopping the server (issue #1638). A symlink loop in the path
+  (`RuntimeError`, Python 3.12) or a directory without search permission
+  (`PermissionError`, Python 3.12 and 3.13) escaped the loader, so the server
+  did not start. The failure is now reported like a file that cannot be read:
+  the server starts on env/default config and `stm_proxy_health` names the
+  exception class. The loader now asks the OS about the path as written and
+  resolves it only to name it in log lines, and reads only a regular file: a
+  FIFO or device at the config path is refused as unreadable instead of
+  blocking that read, as the policy bundle already was (#1622).
+  `mms config validate` reads the path the same way, so it no longer passes a
+  spelling the server treats as missing or unreadable.
+  **Behavior change**: where these layouts did not escape — the loop on Python
+  3.13, both on 3.14 — they used to read as a missing file, and now read as
+  unreadable, so commands that use the shared loader report a config error
+  instead of using defaults. A path like `loop/../proxy.json`,
+  `file/../proxy.json` or `missing/../proxy.json` used to load the `proxy.json`
+  next to it, and now reads as unreadable or missing, which is what the OS
+  reports for it; `mms config validate` now reports such a path as `missing` or
+  `invalid` (exit 1) instead of validating the sibling. A config path naming a
+  FIFO used to block the config load at startup and on reload, and
+  `mms config validate`; those now read it as unreadable, and a running server
+  keeps its last good config. A running server's config reload now follows the
+  configured path, so a symlink retargeted after startup is reloaded, where it
+  used to keep reading the file it resolved to at startup. The
+  `stm_proxy_health` warning now reads `proxy config file could not be loaded`.
+  Not changed: when a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*`
+  variable is set, the settings parse reads the file once more on its own, and a
+  FIFO there still blocks startup; and the checks `mms` commands make on the
+  path themselves (before the shared loader runs), so a looped path can still
+  stop such a command on Python 3.12.
+- Upstream connection setup no longer turns a `KeyboardInterrupt` or
+  `SystemExit` raised while a cancelled setup is unwound into a connection
+  error; it propagates, as it already does when a connection is closed
+  (#1643, issue #1617).
+  **Behavior change**: when an upstream's transport cancels the connection
+  setup before it completes and unwinding it raises a `KeyboardInterrupt` or
+  `SystemExit` (bare or inside an exception group), that error now propagates
+  out of `start()` or the reconnect instead of being handled as that server's
+  connection failure (recorded as a failed server by `start()`, a failed
+  reconnect otherwise). A setup that fails with its own error still raises
+  that error.
 - A Toolgraph policy bundle path that names a FIFO, a device or another
   non-regular file is now refused instead of read (issue #1622). With a FIFO
   that had no writer, strict startup, `mms gateway status` and
@@ -215,10 +257,14 @@ changes inline only. See the deprecation policy in
   MEMTOMEM_STM_SURFACING__USE_DAEMON=true` and `set hook.use_daemon back to
   true (MEMTOMEM_STM_HOOK__USE_DAEMON, or use_daemon in MEMTOMEM_STM_HOOK)`.
   It adds `remove <names> from the environment (its null hides every …__*
-  variable; removing it applies them), then` when a `null` block hides them,
-  and names the block's payload (`every spelling of the use_daemon key in
-  <name>`) only when the spelling of the block variable that settings keeps
-  holds the key. Without `--config` it ends in
+  variable; removing it applies them), then` when a `null` block hides them
+  (with several case spellings of the block variable: `(together they resolve
+  to null, which hides every …__* variable; removing them all applies those
+  variables)`, issue #1640), and names the block's payload (`every spelling of
+  the use_daemon key in <name>`) only when the spelling of the block variable
+  that settings keeps holds the key. That payload clause is the last item of the
+  same list as the flat variable names, joined with one final `and` (issue
+  #1640). Without `--config` it ends in
   ``then rerun `mms doctor --measure-ltm` `` instead of `mms daemon start`, and
   `docs/cli.md` says so. When doctor's build of the registered hook command fails,
   the row names that build and the `env_overrides` row instead of offering

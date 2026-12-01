@@ -2667,9 +2667,12 @@ class ProxyManager:
                 # group cancels the owner when a request fails, and the failure
                 # itself surfaces from the owner's unwind. Once the unwind finishes,
                 # raise that failure as the setup failure it is, so ``start()``
-                # records this server and keeps going (#1132). The owner always
-                # ends cancelled here, so whether this caller was cancelled too,
-                # before or during the wait, is read from its own count.
+                # records this server and keeps going (#1132) — except a
+                # ``KeyboardInterrupt`` / ``SystemExit``, bare or in a group,
+                # which is raised as is, as ``_UpstreamConnectionOwner.close()``
+                # does (#1617). The owner always ends cancelled here, so whether
+                # this caller was cancelled too, before or during the wait, is
+                # read from its own count.
                 current = asyncio.current_task()
                 try:
                     await asyncio.shield(owner.task)
@@ -2678,7 +2681,9 @@ class ProxyManager:
                         raise
                 failure = owner.cleanup_error
                 owner.cleanup_error = None
-                if isinstance(failure, Exception):
+                if failure is not None and (
+                    isinstance(failure, Exception) or _carries_process_exit(failure)
+                ):
                     raise failure
                 raise ConnectionError(
                     f"upstream '{name}' transport cancelled the connection setup"
