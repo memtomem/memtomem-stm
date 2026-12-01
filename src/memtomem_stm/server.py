@@ -42,8 +42,10 @@ from memtomem_stm.observability.tracing import traced
 from memtomem_stm.proxy._fastmcp_compat import install_delivery_wire_context
 from memtomem_stm.proxy.compression_feedback import CompressionFeedbackTracker
 from memtomem_stm.proxy.config import (
+    ConfigFileStamp,
     EnvOverlayResult,
     ProxyConfig,
+    ProxyConfigLoader,
     collect_proxy_env_overrides,
     env_var_hint_for_validation_error,
     model_upstream_inert_state,
@@ -352,7 +354,15 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
     # would create a fingerprint the detached process can never publish.
     daemon_config = config.model_copy(deep=True)
     proxy_env_overrides = collect_proxy_env_overrides()
+    # The file's state around the load, for the hot-reload loader seeded far
+    # below: it must see an edit made after this read, not record it as loaded
+    # (#1652). The path is the one the load reads, taken before it can be swapped.
+    loaded_path = config.proxy.config_path
+    stamp_before_load = ProxyConfigLoader.stamp(loaded_path)
     proxy_config_error = _apply_proxy_file_config(config, proxy_env_overrides)
+    config_file_stamp = ConfigFileStamp.bracket(
+        stamp_before_load, ProxyConfigLoader.stamp(loaded_path)
+    )
 
     # Shared state — populated only when proxy is enabled
     from memtomem_stm.proxy.cache import ProxyCache
@@ -619,6 +629,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
             env_overrides=proxy_env_overrides,
             progressive_reads_tracker=progressive_reads_tracker,
             selection_log=selection_log,
+            config_file_stamp=config_file_stamp,
         )
 
         if config.proxy.enabled:
