@@ -2846,7 +2846,7 @@ def _assert_value_withheld(res) -> None:
     """The lone surrogate reaches neither stream, raw or as its JSON escape."""
     assert _LONE not in res.output
     # Either escape: JSON writes ``\\ud800``, ``_disp`` writes ``\\uD800``.
-    assert "\\ud800" not in res.stdout.lower()
+    assert "\\ud800" not in res.output.lower()
 
 
 class TestUnencodableEntry:
