@@ -3189,10 +3189,12 @@ def _file_upstream_servers(path: Path) -> dict[str, Any]:
     Deliberately raw and forgiving: this runs during ``STMConfig()``, where a
     broken file must not become a construction failure. Every diagnostic about
     the file — unknown keys, permissions, parse errors — belongs to
-    ``load_from_file_with_status``, which reads it again for real.
+    ``load_from_file_with_status``, which reads it again for real. Like that
+    read, this one refuses anything but a regular file, so a FIFO at the path
+    does not block construction.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_regular_file(path).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
