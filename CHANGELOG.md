@@ -39,6 +39,19 @@ changes inline only. See the deprecation policy in
   purged once on the first successful open after the upgrade. See
   [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
 
+### Fixed
+
+- `mms host status` and `mms host sync` no longer abort with an unhandled
+  `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
+  JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
+  issue #1349). They skip that entry with the same stderr note as `mms import`,
+  which names the field and never the value. A registry entry the scan matches
+  to it is reported `not_inspected` (reason `unencodable_entry`, or the skipped
+  source's reason when its baseline's own source was skipped) and kept:
+  `sync --apply` neither removes it nor re-stamps or backfills its baseline from
+  another host. An unregistered name whose first definition is skipped is not
+  added from a later host.
+
 ## [0.8.0] — 2026-12-01
 
 ### Upgrade notes

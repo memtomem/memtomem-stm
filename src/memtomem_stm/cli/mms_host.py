@@ -43,16 +43,20 @@ The four buckets:
      under another key would always read as ``changed``, which is worse
      than asking for a re-stamp.
 
-  A baseline whose source the scan skipped is ``not_inspected`` instead,
-  whatever its version.
+  A baseline whose source the scan skipped, or an entry bound to a host
+  entry that cannot be hashed, is ``not_inspected`` instead, whatever its
+  version.
 
 A fifth state, ``not_inspected`` (#1271), covers every entry whose baseline
 source is one the scan skipped — STM could not tell which host config or
 project entry is in use, or the file was unreadable — so the scan says
 nothing about the entry's own host. It is checked before every other state:
 a baseline that cannot be compared, or a same-name entry at another host,
-does not decide the row (#1403). Rows carry a ``reason``; sync never removes,
-backfills or re-stamps them.
+does not decide the row (#1403). It also covers an entry the scan binds to a
+host entry holding a value that is not valid UTF-8, which cannot be hashed
+(reason ``unencodable_entry``, #1349). Rows carry a ``reason``; sync never
+removes, backfills or re-stamps them (a version 1 baseline is still re-keyed
+from its stored digest).
 
 When candidates with the same name appear in multiple host configs,
 the comparison candidate is chosen by ``baseline.source_label`` match
@@ -73,6 +77,7 @@ from __future__ import annotations
 
 import json as _json
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import click
@@ -88,7 +93,9 @@ from memtomem_stm.mms.import_hosts import (
     ImportCandidate,
     SOURCE_GAP_REASONS,
     discover_with_gaps,
+    partition_encodable,
     project_local_gate_message,
+    refusal_note,
 )
 
 # ---------------------------------------------------------------------------
@@ -222,6 +229,58 @@ def host_group() -> None:
 # ---------------------------------------------------------------------------
 
 
+# The reasons a ``not_inspected`` row can carry: a skipped source (shared with
+# ``scan`` and ``mms import``), or an entry of a read source that could not be
+# hashed (#1349), which only status and sync rows carry.
+_NOT_INSPECTED_REASONS: dict[str, str] = {
+    **SOURCE_GAP_REASONS,
+    "unencodable_entry": "the host entry has a value that is not valid UTF-8 (value withheld)",
+}
+
+
+def _report_refused(candidates: list[ImportCandidate]) -> frozenset[int]:
+    """Note each candidate that cannot be hashed on stderr; return their ``id()``.
+
+    The candidates stay in the scan, so binding by name is unchanged: see
+    ``refused`` in :func:`_classify`.
+    """
+    _clean, refused = partition_encodable(candidates)
+    for cand, bad_field in refused:
+        click.echo(refusal_note(cand, bad_field), err=True)
+    return frozenset(id(cand) for cand, _field in refused)
+
+
+def _without_refused(
+    candidates: list[ImportCandidate],
+    refused: Collection[int],
+    new: list[ImportCandidate],
+    conflicts: list[tuple[ImportCandidate, str]],
+) -> tuple[list[ImportCandidate], list[tuple[ImportCandidate, str]]]:
+    """``_classify_against_registry``'s buckets with refused candidates taken out.
+
+    Classified on the whole scan, so first-import-wins still picks the winner
+    of each name: a refused winner is skipped, and a later definition does not
+    take its place. A refused candidate leaves every bucket, because a bucket
+    is printed and its name or value could be in it; its stderr note is its
+    report. A later definition whose winner was refused keeps its conflict,
+    with a reason that says so instead of "already imported".
+    """
+    first: dict[str, ImportCandidate] = {}
+    for cand in candidates:
+        first.setdefault(cand.name, cand)
+    kept_conflicts: list[tuple[ImportCandidate, str]] = []
+    for cand, reason in conflicts:
+        if id(cand) in refused:
+            continue
+        winner = first[cand.name]
+        if winner is not cand and id(winner) in refused:
+            reason = (
+                f"an earlier definition from {winner.source_label} was refused (not valid UTF-8)"
+            )
+        kept_conflicts.append((cand, reason))
+    return [cand for cand in new if id(cand) not in refused], kept_conflicts
+
+
 def _select_candidate_by_name(
     candidates: list[ImportCandidate],
     import_state: state.ImportState,
@@ -257,6 +316,7 @@ def _classify(
     gaps: dict[str, str] | None = None,
     *,
     key: bytes | None = None,
+    refused: Collection[int] = (),
 ) -> list[dict]:
     """Bucket every registry entry into one of five states.
 
@@ -279,6 +339,15 @@ def _classify(
     row, while a keyed row still shows its stored hash
     (:func:`~memtomem_stm.mms.drift.reportable_baseline`). ``state`` does
     not depend on the key for a version 1 baseline.
+
+    ``candidates`` is the whole scan, refused entries included, so the binding
+    is the one the scan gives (#1403's source preference, then discovery
+    order). ``refused`` holds the ``id()`` of each candidate
+    :func:`~memtomem_stm.mms.import_hosts.partition_encodable` refused: one
+    that cannot be hashed (#1349). A row bound to one is ``not_inspected``
+    with reason ``unencodable_entry`` whatever its baseline: read without
+    it, the entry would be removed at its host, or stamped from a host that
+    did not win the scan.
     """
     gaps = gaps or {}
     cand_by_name = _select_candidate_by_name(candidates, import_state)
@@ -293,9 +362,10 @@ def _classify(
         # against the host config gets the same value back regardless
         # of whether the row is unchanged / changed / removed / has no
         # baseline.
+        unusable = cand is not None and id(cand) in refused
         current_hash = (
             drift.compute_drift_hash(cand.server, key)
-            if cand is not None and key is not None
+            if cand is not None and not unusable and key is not None
             else None
         )
         baseline_hash = drift.reportable_baseline(baseline, key) if baseline else None
@@ -314,6 +384,20 @@ def _classify(
                     "current_hash": current_hash,
                     "last_imported": baseline.last_imported,
                     "reason": gaps[baseline.source_label],
+                }
+            )
+            continue
+        if unusable:
+            assert cand is not None
+            rows.append(
+                {
+                    "name": name,
+                    "state": "not_inspected",
+                    "source_label": baseline.source_label if baseline else cand.source_label,
+                    "baseline_hash": baseline_hash,
+                    "current_hash": None,
+                    "last_imported": baseline.last_imported if baseline else None,
+                    "reason": "unencodable_entry",
                 }
             )
             continue
@@ -439,7 +523,7 @@ def _render_not_inspected_footer(rows: list[dict], indent: str = " ") -> None:
             by_reason[row["reason"]] = by_reason.get(row["reason"], 0) + 1
     for reason, n in by_reason.items():
         click.echo(
-            f"{indent}{n} entr{_ies_or_y(n)} not inspected (kept): {SOURCE_GAP_REASONS[reason]}"
+            f"{indent}{n} entr{_ies_or_y(n)} not inspected (kept): {_NOT_INSPECTED_REASONS[reason]}"
         )
 
 
@@ -501,7 +585,10 @@ def status_cmd(json_output: bool) -> None:
         return
 
     candidates, gaps = discover_with_gaps("all", Path.cwd().resolve())
-    rows = _classify(registry, import_state, candidates, gaps, key=drift.load_drift_key())
+    refused = _report_refused(candidates)
+    rows = _classify(
+        registry, import_state, candidates, gaps, key=drift.load_drift_key(), refused=refused
+    )
     if json_output:
         _render_json(rows)
     else:
@@ -1181,21 +1268,25 @@ def sync_cmd(
     import_state = state.load_import_state()
     report_host_bypass(cwd)
     candidates, gaps = discover_with_gaps("all", cwd)
+    refused = _report_refused(candidates)
 
     # Two orthogonal classifiers (see Action-bucket matrix in the plan).
     new, conflicts, _idempotent = _classify_against_registry(candidates, registry)
+    new, conflicts = _without_refused(candidates, refused, new, conflicts)
     # Read without creating: ``--plan`` writes nothing, and ``--apply`` creates
     # the key only once its gates have passed.
     key = drift.load_drift_key()
-    classified = _classify(registry, import_state, candidates, gaps, key=key)
+    classified = _classify(registry, import_state, candidates, gaps, key=key, refused=refused)
     cand_by_name = _select_candidate_by_name(candidates, import_state)
 
     removed_at_host_rows = [r for r in classified if r["state"] == "removed_at_host"]
     changed_rows_classified = [r for r in classified if r["state"] == "changed"]
     no_baseline_rows = [r for r in classified if r["state"] == "no_baseline"]
-    # Never mutated: their host config was skipped, so the scan says nothing
-    # about their host — neither a missing candidate (#1271) nor a same-name
-    # one at another host (#1403).
+    # Never removed, re-stamped or backfilled: either their host config was
+    # skipped, so the scan says nothing about their host — neither a missing
+    # candidate (#1271) nor a same-name one at another host (#1403) — or the
+    # entry the scan bound them to could not be hashed (#1349). A version 1
+    # baseline among them is still re-keyed from its stored digest (rekey below).
     not_inspected_rows = [r for r in classified if r["state"] == "not_inspected"]
     n_unchanged = sum(1 for r in classified if r["state"] == "unchanged")
 
@@ -1282,8 +1373,9 @@ def sync_cmd(
             {"name": cand.name, "host": cand.source_label, "reason": reason}
             for cand, reason in conflicts
         ],
-        # Registry entries whose baseline source the scan could not inspect:
-        # kept as they are, never in ``remove`` (#1271).
+        # Registry entries whose baseline source the scan could not inspect
+        # (#1271), or whose bound host entry could not be hashed (#1349):
+        # kept, never in ``remove``.
         "not_inspected": [
             {"name": r["name"], "source_label": r["source_label"], "reason": r["reason"]}
             for r in not_inspected_rows
