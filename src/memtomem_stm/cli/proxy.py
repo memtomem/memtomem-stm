@@ -3461,10 +3461,11 @@ def _render_compression_block(
             click.echo(line)
     elif max_history is not None:
         click.echo(
-            f"  Window: retained rows only; this config caps each source at {max_history:,} rows\n"
-            "    (proxy.metrics.max_history). The oldest are trimmed in batches, so a source\n"
-            "    can briefly exceed it; `mms hook` takes its cap only from\n"
-            "    MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY."
+            "  Window: retained rows only. This config resolves proxy.metrics.max_history to\n"
+            f"    {max_history:,}; rows are trimmed at the cap of the process doing the trimming,"
+            " which\n"
+            "    can differ from it. `mms hook` uses the value from its environment (default\n"
+            "    10,000), not the proxy JSON's."
         )
     unknown = summary.get("unclassified_mcp_calls", 0)
     if unknown:
@@ -3793,8 +3794,9 @@ def stats(
 
     Reads ``proxy_metrics.db`` and ``stm_feedback.db`` read-only (it never
     creates or migrates them) and reports totals over the rows still retained
-    (``proxy.metrics.max_history`` per source, ``retention_days`` for
-    progressive reads and surfacing), not all-time totals. ``--all-time`` switches
+    (trimmed per source at the ``proxy.metrics.max_history`` of the process that
+    trims, ``retention_days`` for progressive reads and surfacing), not all-time
+    totals. ``--all-time`` switches
     the compression section to the never-pruned daily rollup plus retained rows
     (#1316), and the progressive section to its per-response rollup plus retained
     rows (#1328), and the surfacing counts to theirs (#1650). The cache block

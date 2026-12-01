@@ -13,6 +13,15 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `tool_relevance.ranker` (default `bm25`, the only implementation so far)
+  selects the tool-relevance ranking implementation from a registry. The proxy
+  constructs its ranker through that registry by the configured name;
+  `mms selection replay` goes through the same registry but always asks for
+  `bm25`. Each implementation stamps its own `ranker_version` values. With the
+  default, every selection record and stamp is unchanged. This is the seam a
+  learned ranker would plug into, so that going back to BM25 is a config edit,
+  unless the environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`,
+  or the JSON block variables), which overrides the file (part of #469).
 - `mms try` runs a local issue thread through direct MCP and through STM, verifies
   its decision and evidence, and reports text sizes including follow-ups.
 - A single-server guided import previews the destination and prefix, asks for
@@ -164,6 +173,19 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms selection replay` no longer blocks when `--dataset` or the telemetry log
+  (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
+  #1649). With a FIFO that had no writer, replay did not return;
+  `mms selection feedback` reads the log through the same reader.
+  **Behavior change**: such a path is now refused when the dataset or log
+  reader reaches it. Replay exits 1 with
+  `cannot read dataset: <name>: [Errno 22] not a regular file` or
+  `cannot read telemetry: <name>: [Errno 22] not a regular file`, and feedback
+  reports `log_unreadable`. A device used to be read; it is now refused without
+  being opened. A directory given as `--dataset` or `--log` is unchanged: Click
+  rejects it with exit 2 before either reader runs. These two readers now use
+  the same regular-file read as the Toolgraph bundle loader (#1622) and the
+  proxy config loader (#1638).
 - A proxy config path that the OS cannot examine now loads as unreadable
   instead of stopping the server (issue #1638). A symlink loop in the path
   (`RuntimeError`, Python 3.12) or a directory without search permission
