@@ -2036,12 +2036,24 @@ class MetricsStore:
 
         Deriving the interval from the cap keeps that excess proportional (~1%)
         rather than absolute: a 100-row cap trims on every write and stays
-        exact, while the default cap trims every 64th. The ceiling bounds the
+        exact, while the default cap trims once per 64-id bucket. The ceiling bounds the
         interval where the proportion stops mattering, so an enormous cap
-        cannot defer trimming further and further. The excess figures assume
-        the single-cap condition stated in ``_trim``.
+        cannot defer trimming further and further.
+
+        The clamped quotient is rounded down to a power of two (1, 2, 4, ...,
+        64) so that the buckets of every cap nest: each boundary of a larger
+        interval is also a boundary of every smaller one. When writers of one
+        source use different caps, a row that crosses a boundary of the
+        largest interval therefore trims whichever writer inserts it. Smaller
+        boundaries can still be skipped by a writer with a larger interval.
+        Unnested intervals of 64 and 63 shared a boundary only every 4,032
+        ids, and a crafted order of writes left the source untrimmed between
+        them (#1664). The cost is a somewhat shorter interval when the clamped
+        quotient is not already a power of two: 8 instead of 10 at a cap of
+        1,000, while a cap of 1,600 keeps 16.
         """
-        return max(1, min(_MAX_TRIM_INTERVAL, self._max_history // 100))
+        raw = max(1, min(_MAX_TRIM_INTERVAL, self._max_history // 100))
+        return 1 << (raw.bit_length() - 1)
 
     def _previous_row_id(self, source: str, before_id: int) -> int | None:
         """Id of this source's newest row *older than* ``before_id``.
@@ -2075,8 +2087,9 @@ class MetricsStore:
         this source's previous row. Ids come from AUTOINCREMENT, so they advance
         by exactly one per insert *no matter which process wrote it*.
 
-        Under the single-cap assumption stated in ``_trim``, this bounds
-        **every** source at ``cap + interval`` while it is being written, with
+        For a source that starts at or below the cap (see ``_trim`` for
+        mixed caps), this bounds **every** source at ``cap + interval`` while
+        it is being written, with
         no state to keep: a source can add at most ``interval - 1`` rows inside
         one bucket, and its next row is necessarily in the next bucket and
         trims. Two rules that look equivalent do not hold:
@@ -2125,12 +2138,20 @@ class MetricsStore:
         untouched.
 
         Each trim removes the rows above the ``max_history`` of the store that
-        triggers it. The retained-row bounds stated here, in ``_should_trim``
-        and in ``_trim_interval`` assume every process writing a source uses
-        the same ``max_history`` and that the source starts at or below it.
-        They are not guaranteed when writers of one source use different values
-        (two hook hosts with different environments, or two servers on
-        different configs sharing one file): see #1664.
+        triggers it. The retained-row bounds stated here and in
+        ``_should_trim`` assume the source starts at or below the cap.
+
+        Writers of one source can use different values: two hook hosts with
+        different environments, or two servers on different configs sharing
+        one file. The source is then bounded by the *highest* cap plus the
+        largest interval minus one, whatever the order of the writes. Every
+        row that crosses a boundary of the largest interval also crosses its
+        own writer's (nested, see ``_trim_interval``) and trims to that
+        writer's cap, which is at most the highest. The lower caps are not
+        enforced: a lower-cap writer trims to its own cap only on the
+        crossings it happens to write. This holds only while every writer
+        runs the nested schedule; a writer from a release before it (#1664)
+        can still miss the others' boundaries.
 
         ``record`` runs this only on rows that cross an interval boundary (see
         ``_should_trim``) rather than on every write, so a partition can sit

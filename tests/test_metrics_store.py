@@ -9,6 +9,7 @@ on the next restart.
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1468,9 +1469,22 @@ class TestIntervalTrim:
         }
         assert intervals[0] == 1, "must not divide by zero or skip trimming entirely"
         assert intervals[1] == intervals[99] == intervals[100] == intervals[199] == 1
-        assert intervals[1000] == 10  # ~1% of the cap
+        assert intervals[1000] == 8  # ~1% of the cap, rounded down to a power of two
         assert intervals[10_000] == 64  # ceiling: ~0.6% of the default cap
         assert intervals[10**9] == 64, "interval must stay bounded for huge caps"
+
+    def test_intervals_of_every_cap_nest(self, tmp_path):
+        """Every interval is a power of two, so a larger one's boundaries are
+        boundaries of every smaller one. That nesting is what keeps writers of
+        one source with different caps from dodging each other's crossings
+        (#1664); 64 and 63, for example, would only meet at 4,032.
+        """
+        intervals = {
+            MetricsStore(tmp_path / "m.db", max_history=cap)._trim_interval()
+            for cap in range(0, 20_000, 37)
+        }
+        assert intervals == {1, 2, 4, 8, 16, 32, 64}
+        assert all(big % small == 0 for big in intervals for small in intervals if small <= big)
 
     def test_small_cap_trims_on_every_insert(self, tmp_path):
         store = MetricsStore(tmp_path / "m.db", max_history=5)
@@ -1525,7 +1539,7 @@ class TestIntervalTrim:
         warm = MetricsStore(db_path, max_history=cap)
         warm.initialize()
         interval = warm._trim_interval()
-        assert interval == 5
+        assert interval == 4
         warm.close()
 
         peak = 0
@@ -1596,7 +1610,7 @@ class TestIntervalTrim:
         store.initialize()
         try:
             interval = store._trim_interval()
-            assert interval == 10
+            assert interval == 8
             high_water = 0
             for i in range(cap + 200):
                 self._fill(store, 1, start=i)
@@ -1605,6 +1619,128 @@ class TestIntervalTrim:
             assert high_water > cap, "positive control: it must actually exceed the cap sometimes"
         finally:
             store.close()
+
+    @pytest.mark.parametrize("shared_owner", [0, 1])
+    def test_adversarial_mixed_caps_stay_within_highest_cap_plus_interval(
+        self, tmp_path, monkeypatch, shared_owner
+    ):
+        """Two writers of one source with different caps, adversarially ordered.
+
+        Each row goes to whichever writer does NOT cross a boundary at that id,
+        so a writer trims only where the order cannot avoid it. With caps 6,400
+        and 6,300 the old intervals were 64 and 63, which, after the first row,
+        forced a crossing only at multiples of 4,032; this order then peaks at
+        8,063 rows (#1664). Nested intervals (64 and 32) force a trim at every
+        multiple of 64, so the source stays within the highest cap plus the
+        largest interval minus one. Parameterized over which writer owns those
+        shared crossings, so the bound is checked when the lower-cap writer
+        takes them too. The schedule is read from the table, so two long-lived
+        stores stand in for one-shot hook writers here.
+
+        The trim deletes by ``created_at``; a strictly increasing clock keeps
+        the newest id the newest row, so the adversary's predecessor of
+        ``row_id`` is always ``row_id - 1``.
+        """
+        clock = itertools.count(1_700_000_000)
+        monkeypatch.setattr(metrics_store_module.time, "time", lambda: float(next(clock)))
+        caps = (6400, 6300)
+        db_path = tmp_path / "m.db"
+        stores = [MetricsStore(db_path, max_history=cap, reconcile_on_init=False) for cap in caps]
+        for store in stores:
+            store.initialize()
+        try:
+            intervals = [store._trim_interval() for store in stores]
+            bound = max(caps) + max(intervals) - 1
+
+            def crosses(row_id: int, interval: int) -> bool:
+                # Single source, fresh file: the predecessor is always row_id - 1.
+                return row_id == 1 or row_id // interval != (row_id - 1) // interval
+
+            peak = written = 0
+            for row_id in range(1, 9000):
+                hi, lo = (crosses(row_id, i) for i in intervals)
+                # Prefer the writer that does not cross; when both do, the
+                # parameter decides; when neither does, alternate.
+                if hi != lo:
+                    owner = 1 if hi else 0
+                else:
+                    owner = shared_owner if hi else row_id % 2
+                self._fill(stores[owner], 1, start=row_id)
+                written += 1
+                peak = max(peak, self._count(stores[0]))
+            max_id = stores[0]._db.execute("SELECT MAX(id) FROM proxy_metrics").fetchone()[0]
+        finally:
+            for store in stores:
+                store.close()
+        assert max_id == written, "ids must be consecutive for the adversary to be exact"
+        assert written > bound + max(intervals), "positive control: untrimmed would exceed"
+        assert peak <= bound, f"mixed caps reached {peak} rows, bound {bound}"
+        assert intervals == [64, 32]
+
+    def test_oversized_source_recovers_at_the_next_largest_crossing(self, tmp_path):
+        """The bound assumes a source that starts at or below the cap.
+
+        A source left above it (a lowered cap, opened without reconciliation)
+        grows on non-crossing writes and is returned to the cap by the first
+        write that crosses a boundary: after at most ``interval - 1`` writes
+        that do not trim, the ``interval``-th one does.
+        """
+        db_path = tmp_path / "m.db"
+        big = MetricsStore(db_path, max_history=10_000)
+        big.initialize()
+        try:
+            self._fill(big, 1008)  # ids 1..1008, all under the large cap
+        finally:
+            big.close()
+
+        cap = 1000
+        counts = []
+        for i in range(8):
+            store = MetricsStore(db_path, max_history=cap, reconcile_on_init=False)
+            store.initialize()
+            try:
+                assert store._trim_interval() == 8
+                self._fill(store, 1, start=1008 + i)  # ids 1009..1016
+                counts.append(self._count(store))
+            finally:
+                store.close()
+        # The worst phase: 1009..1015 share 1008's bucket (126) and do not trim,
+        # so recovery waits for the interval-th write, 1016, which crosses.
+        assert counts == [1009, 1010, 1011, 1012, 1013, 1014, 1015, 1000]
+
+    def test_oversized_shared_source_recovers_when_the_lower_cap_crosses(self, tmp_path):
+        """The mixed-cap form of the recovery above.
+
+        Writers with caps 1,000 (interval 8) and 400 (interval 4) share a
+        source seeded above both. Each write goes to a writer that does not
+        cross, until id 1,016 crosses both intervals; the lower-cap writer
+        takes it and trims the source to its own cap.
+        """
+        db_path = tmp_path / "m.db"
+        big = MetricsStore(db_path, max_history=10_000)
+        big.initialize()
+        try:
+            self._fill(big, 1008)  # ids 1..1008
+        finally:
+            big.close()
+
+        caps = (1000, 400)
+        stores = [MetricsStore(db_path, max_history=cap, reconcile_on_init=False) for cap in caps]
+        for store in stores:
+            store.initialize()
+        counts = []
+        try:
+            assert [store._trim_interval() for store in stores] == [8, 4]
+            for row_id in range(1009, 1017):
+                # 1012 crosses only the interval-4 boundary: give it to the
+                # interval-8 writer. 1016 crosses both: the lower cap takes it.
+                owner = 0 if row_id == 1012 else 1
+                self._fill(stores[owner], 1, start=row_id)
+                counts.append(self._count(stores[0]))
+        finally:
+            for store in stores:
+                store.close()
+        assert counts == [1009, 1010, 1011, 1012, 1013, 1014, 1015, 400]
 
     def test_uncovered_insert_runs_no_count_or_delete(self, tmp_path, monkeypatch):
         """The point of the change: the scan is off the write path in between.
