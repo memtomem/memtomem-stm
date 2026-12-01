@@ -108,7 +108,7 @@ from memtomem_stm.proxy.metrics import _percentile
 from memtomem_stm.proxy.privacy import contains_sensitive_content
 from memtomem_stm.utils import json_out
 from memtomem_stm.utils.numeric import finite_number
-from memtomem_stm.utils.fileio import fsync_dir
+from memtomem_stm.utils.fileio import fsync_dir, open_regular_file
 from memtomem_stm.utils.locking import open_lock_fd, release_lock, try_lock
 
 logger = logging.getLogger(__name__)
@@ -1016,7 +1016,9 @@ class TelemetryReader:
         line_no = 0
         pending: bytes | None = None
         try:
-            with log_path.open("rb") as handle:
+            # Discovery admits the active path on ``exists()``, which a FIFO
+            # passes; this refuses it rather than blocking on it (#1649).
+            with open_regular_file(log_path) as handle:
                 # The scan reads the segment as it was when it started, not as
                 # it keeps becoming: the proxy appends to the active file while
                 # this runs, and a reader that followed the writer would report
@@ -1065,7 +1067,7 @@ class TelemetryReader:
         try:
             return os.fstat(fileno()).st_size
         except (OSError, ValueError):
-            # Not seekable, or not a real file (a pipe, a test double): read
+            # No usable descriptor size (a test double, a closed handle): read
             # what there is rather than refusing to read at all.
             return sys.maxsize
 

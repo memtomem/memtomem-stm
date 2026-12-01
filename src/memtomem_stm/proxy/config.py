@@ -31,6 +31,7 @@ from pydantic_settings import (
 
 from memtomem_stm.proxy import prefixes
 from memtomem_stm.utils.display import _disp
+from memtomem_stm.utils.fileio import read_regular_file
 from memtomem_stm.utils.redact import exception_summary
 
 logger = logging.getLogger(__name__)
@@ -555,6 +556,76 @@ def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, An
         else:
             out[k] = v
     return out
+
+
+# What a path operation raises when the path itself is the problem: OSError for
+# anything the OS refuses, RuntimeError for an unknown ``~user`` or no home (and
+# a symlink loop under 3.12's ``resolve()``), ValueError for an embedded NUL.
+_PATH_ERRORS = (OSError, RuntimeError, ValueError)
+
+# Windows' ERROR_INVALID_NAME: the path holds a character no Windows file name
+# may contain (a control character, ``:`` past the drive, ...). Raised as a
+# plain OSError (EINVAL), but it means no such file can exist.
+_WINERROR_INVALID_NAME = 123
+
+
+def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
+    """``(present, error)`` for an expanded config path, asked of the OS as written.
+
+    ``present`` is whether ``os.stat`` reached a file; "no such entry"
+    (``FileNotFoundError`` / ``NotADirectoryError``, which a dangling symlink and
+    a file ancestor raise, and on Windows a name no file may have) is absence,
+    not an error. Anything else that stops the path being examined is the
+    ``error``, for the caller to report as unreadable. Nothing here normalizes
+    the path (#1638).
+    """
+    try:
+        os.stat(expanded)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == _WINERROR_INVALID_NAME:
+            return False, None
+        return False, exc
+    except (RuntimeError, ValueError) as exc:
+        return False, exc
+    return True, None
+
+
+def _examine_config_spelling(path: Path) -> tuple[Path, Path, bool, Exception | None]:
+    """``(expanded, shown, present, error)`` for a configured config *path*.
+
+    The one reading of a config path that the runtime load and
+    ``mms config validate`` share, so the validator cannot pass a spelling the
+    server treats differently (#1638). ``expanded`` is what to stat and read;
+    ``shown`` is what to name in messages (resolved only once the OS reached
+    the file, and *path* as configured when it could not even be expanded:
+    ``absolute()`` of an unexpanded ``~user/...`` would invent a path under the
+    working directory). ``present`` and ``error`` are as in
+    ``_examine_config_path``, with an expansion failure as the ``error``.
+    """
+    try:
+        expanded = path.expanduser()
+    except _PATH_ERRORS as exc:
+        return path, path, False, exc
+    present, error = _examine_config_path(expanded)
+    return expanded, _display_path(expanded, resolve=present), present, error
+
+
+def _display_path(path: Path, *, resolve: bool = True) -> Path:
+    """The spelling of *path* for a log line; never raises, never to be opened.
+
+    ``resolve=True`` gives the canonical spelling, falling back to
+    ``absolute()`` and then *path* itself. Pass ``resolve=False`` for a path
+    the OS could not examine: ``resolve()`` drops a ``..`` after a component
+    the OS could not traverse, and would name a file the spelling never reached.
+    """
+    for spell in (Path.resolve, Path.absolute) if resolve else (Path.absolute,):
+        try:
+            return spell(path)
+        except _PATH_ERRORS:
+            continue
+    return path
 
 
 def _permissive_mode(resolved: Path) -> int | None:
@@ -2041,6 +2112,13 @@ class ToolRelevanceConfig(BaseModel):
     top_n: int = Field(default=20, gt=0)
     """Ranked candidates recorded per selection event (full advertised
     set is already in ``candidate_tools``; this bounds the scored list)."""
+    ranker: Literal["bm25"] = "bm25"
+    """Ranking implementation (#469), a name registered in
+    ``tool_relevance.RANKERS``. Read per call like the rest of this block, so
+    returning to an earlier implementation is a config edit, unless the
+    environment sets ``ranker`` (the leaf variable or a JSON block variable;
+    the environment overrides the file). Each implementation stamps its own
+    ``ranker_version`` cohorts."""
 
 
 class ExposureConfig(BaseModel):
@@ -2438,10 +2516,11 @@ def find_unknown_keys(
 class ConfigLoadResult:
     """Outcome of ``ProxyConfig.load_from_file_with_status``.
 
-    ``error`` is set iff the file exists but failed to parse or validate —
-    the case a running server silently papers over by falling back to
-    env/default config. A missing file is not an error (``config`` may still
-    carry the env-only/defaults rebuild under ``missing_ok=True``).
+    ``error`` is set iff the path could not be examined, or the file could
+    not be read, parsed or validated — the case a running server silently
+    papers over by falling back to env/default config. A missing file
+    ("no such entry" from the OS) is not an error (``config`` may still carry
+    the env-only/defaults rebuild under ``missing_ok=True``).
     """
 
     config: ProxyConfig | None
@@ -2449,7 +2528,9 @@ class ConfigLoadResult:
     unknown_keys: tuple[str, ...] = ()
     error_kind: Literal["unreadable", "invalid"] | None = None
     """Which failure ``error`` describes, for callers that answer differently:
-    ``unreadable`` when the file could not be read (an ``OSError``),
+    ``unreadable`` when the path could not be expanded or examined, or the
+    file could not be read (an ``OSError``; a ``RuntimeError`` or
+    ``ValueError`` from the path itself, #1638),
     ``invalid`` when it was read but could not be decoded, parsed or
     validated. ``None`` whenever ``error`` is ``None``. The same split
     ``mms``'s own config readers use for their ``config_unreadable`` /
@@ -2670,7 +2751,8 @@ class ProxyConfig(BaseModel):
         missing_ok: bool = True,
         log_warnings: bool = True,
     ) -> ProxyConfig | None:
-        """Load config from *path*. Returns ``None`` on parse/validation error
+        """Load config from *path*. Returns ``None`` when the path cannot be
+        expanded or examined, or the file cannot be read, parsed or validated
         (with ``missing_ok=True``, distinct from file-not-found which returns
         a default ``ProxyConfig``).
 
@@ -2689,8 +2771,8 @@ class ProxyConfig(BaseModel):
         existence check and the read also lands on ``None`` here, so every
         disappearance mode converges on "do not swap".
 
-        Callers that need to distinguish "missing" from "present but broken"
-        use ``load_from_file_with_status`` instead.
+        Callers that need to distinguish "missing" from "unreadable" or
+        "present but invalid" use ``load_from_file_with_status`` instead.
         """
         return ProxyConfig.load_from_file_with_status(
             path, env_overrides, missing_ok=missing_ok, log_warnings=log_warnings
@@ -2708,11 +2790,12 @@ class ProxyConfig(BaseModel):
         """``load_from_file`` with the failure mode preserved in the result.
 
         Same loading semantics and logging; additionally reports (a) an
-        ``error`` string when the file exists but fails to parse/validate —
-        so the server can surface "running defaults because the file is
-        broken" in health output instead of only a stderr line — and (b) the
-        ``unknown_keys`` the lenient validation silently dropped, walked over
-        the raw file dict *before* the env merge so an env-injected key can
+        ``error`` string when the path cannot be expanded or examined, or the
+        file cannot be read, parsed or validated — so the server can surface
+        "running defaults because the file is broken" in health output
+        instead of only a stderr line — and (b) the ``unknown_keys`` the
+        lenient validation silently dropped, walked over the raw file dict
+        *before* the env merge so an env-injected key can
         never be misattributed as a file typo.
 
         ``error`` and the failure log lines come from ``config_load_error_summary``
@@ -2729,18 +2812,38 @@ class ProxyConfig(BaseModel):
         mode this module exists to prevent. Read-only diagnostics that surface
         the returned ``error`` themselves pass ``log_errors=False`` so the same
         failure is not reported twice.
+
+        The OS answers for the path as written before anything normalizes it
+        (#1638): ``resolve()`` is lexical about ``..`` and would replace
+        ``loop/../proxy.json`` with a readable sibling the OS refuses to reach,
+        and on 3.12 it raises on a symlink loop. So the spelling is stat()ed and
+        read as given, and resolved only to name it in log lines. A path that
+        cannot be expanded or examined (anything but "no such entry") is
+        ``unreadable``, the same as one that cannot be read.
         """
-        resolved = path.expanduser().resolve()
+        expanded, resolved, present, examine_error = _examine_config_spelling(path)
         # Every log line below names the file through ``shown``: a path can carry a
         # newline or a bidi control, which would forge or reorder the line (#1166).
         shown = _disp(str(resolved))
+        if examine_error is not None:
+            if log_errors:
+                logger.warning(
+                    "Failed to parse proxy config %s: %s",
+                    shown,
+                    _disp(config_load_error_summary(examine_error)),
+                )
+            return ConfigLoadResult(
+                config=None,
+                error=config_load_error_summary(examine_error),
+                error_kind="unreadable",
+            )
         overlay = _as_overlay(env_overrides)
         env_data = overlay.fragment if overlay is not None else None
         # Independent of whether the surviving fragment is empty: a dropped
         # bare block leaves nothing behind to validate, which is exactly why
         # the fragment cannot be the thing that decides this.
         env_rejected = _rejected_env_error(overlay)
-        if not resolved.exists():
+        if not present:
             logger.debug("Proxy config file not found: %s", shown)
             if not missing_ok:
                 return ConfigLoadResult(config=None, error=None)
@@ -2776,7 +2879,7 @@ class ProxyConfig(BaseModel):
                     )
             return ConfigLoadResult(config=ProxyConfig(), error=None, env_error=env_rejected)
         # Warn if config is group/world-readable (may contain API keys)
-        mode = _permissive_mode(resolved)
+        mode = _permissive_mode(expanded)
         if mode is not None and log_warnings:
             logger.warning(
                 "Proxy config %s has permissive mode %o — consider restricting to 0600",
@@ -2786,7 +2889,9 @@ class ProxyConfig(BaseModel):
         file_data: dict[str, Any] | None = None
         unknown_keys: tuple[str, ...] = ()
         try:
-            loaded = json.loads(resolved.read_text(encoding="utf-8"))
+            # A regular file only: a FIFO with no writer (say, a config symlink
+            # retargeted at one while the server runs) would block the read.
+            loaded = json.loads(read_regular_file(expanded).decode("utf-8"))
             if not isinstance(loaded, dict):
                 # Reject non-object roots BEFORE the env merge: ``[]`` would
                 # otherwise slip through ``_deep_merge`` (``dict([])`` is
@@ -3187,27 +3292,68 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
 
 
 class ProxyConfigLoader:
-    """mtime-based hot-reload for proxy config file.
+    """mtime- and identity-based hot-reload for proxy config file.
 
     Env overrides captured at construction time are re-applied on every
     reload so ``MEMTOMEM_STM_PROXY__*`` settings continue to win over file
     contents after the agent edits ``stm_proxy.json`` at runtime.
+
+    The path is held as configured — expanded and made absolute at
+    construction, never resolved — and the OS answers for it on every stat
+    and load (#1638): ``resolve()`` would swap ``nope/../proxy.json`` for a
+    readable sibling, and on 3.12 raise on a symlink loop. A change is the
+    file's mtime *or* its identity (device, inode) moving, so a retargeted
+    symlink reloads even when both targets share an mtime. Construction never
+    raises; a path that cannot be expanded is retried on every ``get()``, and
+    one that cannot be examined reads as unloadable, like a broken file.
     """
 
     def __init__(
         self, path: Path, env_overrides: EnvOverlayResult | dict[str, Any] | None = None
     ) -> None:
-        self._path = path.expanduser().resolve()
         self._cached: ProxyConfig | None = None
         self._mtime: float = 0.0
+        self._identity: tuple[int, int] | None = None
         self._env_overrides = env_overrides if env_overrides else None
+        self._given = path
+        self._path = self._anchor(path)
+
+    @staticmethod
+    def _anchor(path: Path) -> Path | None:
+        """*path* expanded and absolute, or ``None`` when it cannot be expanded.
+
+        ``None`` rather than *path* itself: ``absolute()`` of an unexpanded
+        ``~nosuchuser/c.json`` would name a literal directory under the cwd.
+        """
+        try:
+            expanded = path.expanduser()
+        except _PATH_ERRORS:
+            return None
+        try:
+            return expanded.absolute()
+        except _PATH_ERRORS:
+            # A relative path under a deleted working directory.
+            return expanded
+
+    def _file_state(self) -> tuple[float, tuple[int, int]] | None:
+        """``(mtime, (device, inode))`` of the configured file, or ``None``."""
+        if self._path is None:
+            self._path = self._anchor(self._given)
+            if self._path is None:
+                return None
+        try:
+            st = self._path.stat()
+        except _PATH_ERRORS:
+            return None
+        return st.st_mtime, (st.st_dev, st.st_ino)
 
     def seed(self, config: ProxyConfig) -> None:
         self._cached = config
-        try:
-            self._mtime = self._path.stat().st_mtime
-        except OSError:
-            self._mtime = -1.0
+        state = self._file_state()
+        if state is None:
+            self._mtime, self._identity = -1.0, None
+        else:
+            self._mtime, self._identity = state
 
     @property
     def current(self) -> ProxyConfig | None:
@@ -3230,20 +3376,25 @@ class ProxyConfigLoader:
         return self._cached
 
     def get(self) -> ProxyConfig:
-        try:
-            mtime = self._path.stat().st_mtime
-        except OSError:
+        state = self._file_state()
+        if state is None:
             if self._cached is not None:
                 return self._cached
             return (
-                ProxyConfig.load_from_file(self._path, env_overrides=self._env_overrides)
-                or ProxyConfig()
+                ProxyConfig.load_from_file(
+                    self._path or self._given, env_overrides=self._env_overrides
+                )
+                or self._env_only_config()
             )
-        if mtime != self._mtime or self._cached is None:
-            loaded = ProxyConfig.load_from_file(self._path, env_overrides=self._env_overrides)
+        mtime, identity = state
+        if mtime != self._mtime or identity != self._identity or self._cached is None:
+            loaded = ProxyConfig.load_from_file(
+                self._path or self._given, env_overrides=self._env_overrides
+            )
             if loaded is not None:
                 self._cached = loaded
                 self._mtime = mtime
+                self._identity = identity
             else:
                 # Don't advance _mtime on parse failure: the next get() must
                 # retry instead of treating the broken file as up-to-date,

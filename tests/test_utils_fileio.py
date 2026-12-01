@@ -1,13 +1,14 @@
-"""Tests for ``memtomem_stm.utils.fileio.atomic_write_text``.
+"""Tests for ``memtomem_stm.utils.fileio``.
 
-Codifies the contract the proxy depends on: callers (CLI ``_save``,
-``memory_ops.auto_index_response`` and ``extract_and_store``) need both
-crash-safety (no partial file ever observable on the target path) and
-proper cleanup of the temp file on failure.
+``atomic_write_text``: callers (CLI ``_save``, ``memory_ops.auto_index_response``
+and ``extract_and_store``) need both crash-safety (no partial file ever
+observable on the target path) and proper cleanup of the temp file on failure.
+``read_regular_file``: a special file at the path is refused, never blocked on.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import threading
@@ -16,7 +17,59 @@ from pathlib import Path
 
 import pytest
 
-from memtomem_stm.utils.fileio import _WIN_REPLACE_ATTEMPTS, atomic_write_text
+from memtomem_stm.utils.fileio import (
+    _WIN_REPLACE_ATTEMPTS,
+    atomic_write_text,
+    read_regular_file,
+)
+
+
+def _bounded_read(path: Path) -> BaseException | bytes:
+    """``read_regular_file`` in a daemon thread, so a blocking open fails the test."""
+    outcome: list[BaseException | bytes] = []
+
+    def _run() -> None:
+        try:
+            outcome.append(read_regular_file(path))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "blocked on a non-regular path"
+    (result,) = outcome
+    return result
+
+
+class TestReadRegularFile:
+    def test_a_regular_file_is_read(self, tmp_path: Path):
+        path = tmp_path / "data.bin"
+        path.write_bytes(b"\x00payload\n")
+        assert _bounded_read(path) == b"\x00payload\n"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_a_fifo_is_refused_instead_of_blocking(self, tmp_path: Path):
+        path = tmp_path / "data.json"
+        os.mkfifo(path)
+        result = _bounded_read(path)
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX character device")
+    def test_a_device_is_refused_without_being_opened(self, monkeypatch):
+        device = Path(os.devnull)
+        real_open = os.open
+        opened: list[str] = []
+
+        def _spy(file, *args, **kwargs):
+            if os.fspath(file) == os.fspath(device):
+                opened.append(os.fspath(file))
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _spy)
+        result = _bounded_read(device)
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+        assert opened == []
 
 
 class TestAtomicWriteText:
