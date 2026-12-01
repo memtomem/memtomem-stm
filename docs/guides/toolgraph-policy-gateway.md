@@ -51,6 +51,23 @@ uv run toolgraph policy compile \
   --output ~/.memtomem/toolgraph/policy-bundle.json
 ```
 
+STM enforces a bundle only for the agent it is configured as. That is
+`toolgraph.agent_id`, which defaults to `stm-proxy`, and `mms gateway mode`
+leaves it as it is. Set it to the bundle's agent in the config file `mms add`
+wrote in step 1 (`~/.memtomem/stm_proxy.json` by default). A config fresh from
+`mms add` has no `toolgraph` object, so add the top-level `toolgraph` member
+shown here next to the file's other members; if the file already has one, add
+the key to it:
+
+```json
+{
+  "toolgraph": {"agent_id": "vibe-coder"}
+}
+```
+
+Without it, `status` reports the bundle invalid: `bundle agent 'vibe-coder'
+does not match 'stm-proxy'`.
+
 Then apply the matching STM profile:
 
 ```bash
@@ -97,17 +114,38 @@ The counter records policy decisions, not raw arguments or results.
 
 ## 4. Move to strict
 
-Compile the strict artifact before changing STM's mode, so the bundle profile
-and active gateway profile never disagree:
+Compile the strict artifact to a new path, then switch STM to it. Compiling
+over the review bundle would leave a strict bundle under the active `review`
+profile until the mode changes, and `status` reports that as a profile
+mismatch. `mode --apply` writes the profile and the bundle path in one config
+write:
 
 ```bash
 uv run toolgraph policy compile \
   --agent vibe-coder \
   --profile strict \
-  --output ~/.memtomem/toolgraph/policy-bundle.json
-mms gateway mode strict --apply
+  --output ~/.memtomem/toolgraph/policy-bundle.strict.json
+```
+
+Switch only after the compile succeeded: `mode --apply` saves the config
+before it looks for a usable file at the bundle path, and it does not
+validate the bundle's contents; `mms gateway status` below does. A strict
+mode pointing at a missing file withholds the proxied tools and fails
+startup.
+
+```bash
+mms gateway mode strict \
+  --bundle ~/.memtomem/toolgraph/policy-bundle.strict.json \
+  --apply
 mms gateway status
 ```
+
+Before restarting, check that `status` prints `active:` with profile `strict`
+and the new bundle path, not `INVALID:`.
+
+From here on, compile strict updates to
+`~/.memtomem/toolgraph/policy-bundle.strict.json`: it is now the bundle STM
+reads, and the review path is no longer active.
 
 Restart the MCP client again. Rejected, missing, unmapped, or contract-drifted
 tools are no longer advertised, and direct calls through an already registered

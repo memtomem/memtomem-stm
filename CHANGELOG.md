@@ -173,6 +173,13 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The Toolgraph policy gateway guide's walkthrough now sets `toolgraph.agent_id`
+  to the bundle's agent before applying the review bundle (it defaults to
+  `stm-proxy`, so the bundle was reported invalid), and compiles the strict
+  bundle to its own path and switches to it with `mms gateway mode strict
+  --bundle … --apply`, instead of overwriting the active review bundle first.
+  `docs/use-cases.md`'s shared-daemon scenario now says which proxy state is
+  kept in memory and which is shared on disk. Documentation only. (issue #1582)
 - Closing an upstream connection that has a `stack` and no owner (one handed to
   the proxy manager by a library caller or a test; the connections STM opens
   itself are owner-managed and were already covered by #1568 and #1572) now

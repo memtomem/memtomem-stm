@@ -61,9 +61,12 @@ compare private surfacing children with
 `MEMTOMEM_STM_SURFACING__USE_DAEMON=true`. Measure child count, total RSS,
 warm-up time, pass-through during warm-up, and surfacing p95.
 
-The daemon shares the LTM connection. Response caches, feedback, rate limits,
-and tuning remain local to each proxy; this is not remote HA or multi-tenant
-infrastructure.
+The daemon shares the LTM connection. Each proxy still runs its own surfacing
+engine and keeps its rate limits and surfacing result cache in its own memory.
+On disk, proxies on the default paths share the response cache and feedback
+database files when those stores are enabled, and tuned surfacing thresholds
+are saved in the feedback database and read back when a proxy starts its
+auto-tuner. This is not remote HA or multi-tenant infrastructure.
 
 Use `mms daemon status --json` to record `queue.active`, `queue.queued`,
 `queue.in_flight`, `queue.concurrency`, queue capacity, and cumulative busy
