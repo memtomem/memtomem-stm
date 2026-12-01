@@ -2723,7 +2723,9 @@ class ProxyManager:
         shielded owner task; the legacy/injected stack gets the same treatment
         here, because ``AsyncExitStack.aclose()`` pops a callback before
         awaiting it and a retry would otherwise unwind an emptied stack (#963).
-        Both paths report a failed unwind by ``_unwind_failure_wrapper``.
+        Both paths report a failed unwind by the same rule: an unwind's own
+        cancellation as ``ConnectionError``, anything else through
+        ``_unwind_failure_wrapper``.
         """
         if resources.owner is not None:
             await resources.owner.close()
