@@ -147,6 +147,27 @@ def test_a_failing_summary_and_a_failing_sink_reach_neither_the_default_handler_
     assert _handler_lines(capture.records) == [FALLBACK_LINE]
 
 
+class _UnreadableContext(dict):
+    def get(self, *_a: Any, **_k: Any) -> Any:
+        raise RuntimeError(CANARY)
+
+
+def test_the_fallback_survives_an_unreadable_context_after_the_handler_is_reset(capture, capsys):
+    """With the custom handler reset, asyncio sends every report to the loop's
+    ``default_exception_handler``, and logs an exception escaping it with its
+    traceback — here, one whose message is the canary."""
+    loop = new_redacting_loop()
+    loop.set_exception_handler(None)
+    try:
+        loop.call_exception_handler(_UnreadableContext(message="x"))
+    finally:
+        loop.close()
+
+    assert _handler_lines(capture.records) == [FALLBACK_LINE]
+    assert not _leaks(capture.records)
+    assert CANARY not in capsys.readouterr().err
+
+
 class _FailingStream(io.StringIO):
     def write(self, s: str) -> int:
         raise OSError("disk full")

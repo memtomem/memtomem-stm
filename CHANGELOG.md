@@ -251,9 +251,13 @@ changes inline only. See the deprecation policy in
   **Behavior change**: these reports move from the `asyncio` logger to
   `memtomem_stm.utils.loop_exceptions` and no longer carry the task, future or
   callback `repr()`, the traceback, or the exception's message; what remains
-  is the summary other STM errors show (type name, status or error code, and
-  the text of an STM-written response-shape error). A host that mounts STM's
-  lifespan on its own event loop keeps its own handler.
+  is the summary other STM errors show (type name, status or error code,
+  pydantic validation error types, and the text of an STM-written
+  response-shape error). A host that mounts STM's lifespan on its own event
+  loop keeps its own handler. Not covered: in asyncio's debug mode
+  (`PYTHONASYNCIODEBUG=1`), the slow-callback warning, which asyncio logs
+  directly with the slow task's repr (for a finished task, its exception
+  included).
 - A background task that fails now logs its failure without a traceback
   (issue #1644). The `Background <stage> task failed for <server>/<tool>`
   warning used to attach one, and a traceback can include the messages of an

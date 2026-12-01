@@ -24,6 +24,13 @@ lifespan — an operation abandoned at teardown, a task failing at
 ``asyncio.run()`` shutdown — is still covered. An embedding host that runs
 ``app_lifespan`` on its own loop keeps its own handler; this one is importable
 for such a host.
+
+Not covered: what asyncio logs without going through the exception handler.
+In debug mode (``PYTHONASYNCIODEBUG=1`` or ``loop.set_debug(True)``), its
+slow-callback warning names the slow callback directly on the ``asyncio``
+logger: as the task's repr when the callback is a task step, which for a
+finished task includes its exception, and otherwise as the handle. Debug-mode
+reports that do go through the exception handler are still redacted.
 """
 
 from __future__ import annotations
@@ -176,10 +183,16 @@ def _redacting_default(loop: asyncio.AbstractEventLoop, context: dict[str, Any])
     the exception and the task repr included. The original report is what is
     summarized.
     """
-    message = context.get("message")
-    inner = context.get("context")
-    if type(message) is str and message == _HANDLER_FAILED and type(inner) is dict:
-        context = inner
+    try:
+        message = context.get("message")
+        inner = context.get("context")
+        if type(message) is str and message == _HANDLER_FAILED and type(inner) is dict:
+            context = inner
+    except BaseException:
+        # Left as it is: the handler's own guards turn an unreadable context
+        # into the fixed fallback line. Raising here would make asyncio log
+        # the escaping exception with its traceback.
+        pass
     redacting_exception_handler(loop, context)
 
 
