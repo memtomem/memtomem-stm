@@ -375,8 +375,6 @@ class TestManagerWireIn:
         assert selection["ranker_version"] == "v0-passthrough"
 
     async def test_upstream_error_still_mirrors_ranker_version(self, tmp_path):
-        import pytest
-
         mgr, log = _make_manager(tmp_path)
         mgr._connections["srv"].session.call_tool.side_effect = RuntimeError("boom")
 
@@ -400,16 +398,32 @@ VALID_SOURCES = {
 }
 
 
-def _contract_inputs() -> tuple[
-    list[ProxyToolInfo], dict[str, float], dict[str, str], dict[str, dict[str, Any]]
-]:
-    penalties = {"test__send_message": 0.123456789, "test__read_file": 0.5}
-    sources = {
-        "test__send_message": PENALTY_SOURCE_GRAPH,
-        "test__read_file": PENALTY_SOURCE_REVIEW,
-    }
-    facts: dict[str, dict[str, Any]] = {"test__send_message": dict(GRAPH_FACT_ROW)}
+# The three kinds of call the proxy makes: no penalty, native review penalty
+# only, and graph provenance (with facts). Stamps differ between them, so the
+# contract is checked on each.
+CONTRACT_SCENARIOS = ("unpenalized", "native", "graph")
+
+
+def _contract_inputs(
+    scenario: str,
+) -> tuple[list[ProxyToolInfo], dict[str, float], dict[str, str], dict[str, dict[str, Any]]]:
+    penalties: dict[str, float] = {}
+    sources: dict[str, str] = {}
+    facts: dict[str, dict[str, Any]] = {}
+    if scenario in ("native", "graph"):
+        penalties["test__read_file"] = 0.5
+        sources["test__read_file"] = PENALTY_SOURCE_REVIEW
+    if scenario == "graph":
+        penalties["test__send_message"] = 0.123456789
+        sources["test__send_message"] = PENALTY_SOURCE_GRAPH
+        facts["test__send_message"] = dict(GRAPH_FACT_ROW)
     return list(CANDIDATES), penalties, sources, facts
+
+
+def _as_json(value: Any) -> str:
+    # Type-sensitive: equality alone accepts False for 0 and 1.0 for 1, which
+    # serialize differently in a record.
+    return json.dumps(value, sort_keys=True)
 
 
 def _contract_violations(name: str, factory: Any) -> list[str]:
@@ -421,14 +435,16 @@ def _contract_violations(name: str, factory: Any) -> list[str]:
     problems: list[str] = []
     # top_n below the candidate count exercises the cut; top_n covering every
     # candidate puts rows with and without graph facts in the output.
-    for top_n in (2, len(CANDIDATES)):
-        problems.extend(_contract_violations_at(name, factory, top_n))
+    for scenario in CONTRACT_SCENARIOS:
+        for top_n in (2, len(CANDIDATES)):
+            problems.extend(_contract_violations_at(name, factory, scenario, top_n))
     return sorted(set(problems))
 
 
-def _contract_violations_at(name: str, factory: Any, top_n: int) -> list[str]:
-    candidates, penalties, sources, facts = _contract_inputs()
+def _contract_violations_at(name: str, factory: Any, scenario: str, top_n: int) -> list[str]:
+    candidates, penalties, sources, facts = _contract_inputs(scenario)
     snapshot = copy.deepcopy((candidates, penalties, sources, facts))
+    snapshot_maps = _as_json([penalties, sources, facts])
     allowed = {c.prefixed_name for c in snapshot[0]}
     expected_facts = snapshot[3]
     ranker = factory(top_n=top_n)
@@ -460,12 +476,8 @@ def _contract_violations_at(name: str, factory: Any, top_n: int) -> list[str]:
                 problems.append(f"non_finite_{key}")
         if entry.get("risk_penalty_source") not in VALID_SOURCES:
             problems.append("penalty_source")
-        # Compared as JSON: equality alone accepts False for 0, which the
-        # record would serialize differently.
         expected = expected_facts.get(str(entry.get("tool")))
-        if json.dumps(entry.get("graph_facts"), sort_keys=True) != json.dumps(
-            expected, sort_keys=True
-        ):
+        if _as_json(entry.get("graph_facts")) != _as_json(expected):
             problems.append("graph_facts")
     if SENTINEL_QUERY in json.dumps(ranked) or SENTINEL_QUERY in str(stamp):
         problems.append("query_leak")
@@ -474,7 +486,7 @@ def _contract_violations_at(name: str, factory: Any, top_n: int) -> list[str]:
         problems.append("empty_stamp")
     elif stamp not in RANKER_COHORTS.get(name, frozenset()):
         problems.append("undeclared_stamp")
-    if (candidates, penalties, sources, facts) != snapshot:
+    if candidates != snapshot[0] or _as_json([penalties, sources, facts]) != snapshot_maps:
         problems.append("mutated_inputs")
     return problems
 
@@ -583,12 +595,17 @@ class TestRankerContract:
             ("query_in_value", ["penalty_source", "query_leak"]),
             ("undeclared_stamp", ["undeclared_stamp"]),
             ("empty_stamp", ["empty_stamp"]),
+            # Valid stamps on penalized calls hide nothing: the unpenalized
+            # scenario alone exposes this one.
+            ("empty_stamp_when_unpenalized", ["empty_stamp"]),
             ("empty_ranking", ["row_count"]),
             ("false_for_zero", ["graph_facts"]),
             ("out_of_set", ["out_of_set_tool"]),
             ("bool_rank", ["rank_sequence"]),
             ("float_rank", ["rank_sequence"]),
             ("mutates", ["mutated_inputs"]),
+            # Equal under ==, but the caller's row would now serialize false.
+            ("mutates_type_only", ["mutated_inputs"]),
         ],
     )
     def test_contract_catches_each_defect_on_its_own(self, monkeypatch, defect, expected):
@@ -618,12 +635,17 @@ class TestRankerContract:
                             entry["graph_facts"]["deny_path_count"] = False
                 elif defect == "mutates":
                     candidates.pop()
+                elif defect == "mutates_type_only":
+                    for row in (args[2] if len(args) > 2 else {}).values():
+                        row["deny_path_count"] = False
                 return ranked
 
             def cohort_version(self, risk_penalties, risk_penalty_sources):
                 if defect == "undeclared_stamp":
                     return "v9-undeclared"
                 if defect == "empty_stamp":
+                    return ""
+                if defect == "empty_stamp_when_unpenalized" and not risk_penalties:
                     return ""
                 return super().cohort_version(risk_penalties, risk_penalty_sources)
 
