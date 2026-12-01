@@ -6,6 +6,7 @@ holds plain functions that are easier to grep for and call inline.
 
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import sys
@@ -276,6 +277,30 @@ def seed_foreign_feedback_vocabulary(db_path: Path) -> None:
         db.commit()
     finally:
         db.close()
+
+
+def bounded_outcome(
+    source: str, *args: str, env: dict[str, str] | None = None, timeout: float = 30.0
+) -> str:
+    """Run *source* in a fresh interpreter and return its stripped stdout.
+
+    For a call that may block forever on a FIFO: a thread cannot be stopped,
+    but a child can, so a regression fails the test instead of hanging the
+    suite. *args* reach the child as ``sys.argv[1:]``; *env* is added to this
+    process's environment.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", source, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, **(env or {})},
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"still blocked after {timeout}s")
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
 
 
 _EMPTY_LOCK_HOLDER = """

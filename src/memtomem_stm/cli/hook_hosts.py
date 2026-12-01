@@ -99,7 +99,7 @@ from memtomem_stm.mms.host_homes import (
     HostHomeUnknown,
     host_home_override,
 )
-from memtomem_stm.utils.fileio import atomic_write_text
+from memtomem_stm.utils.fileio import atomic_write_text, read_regular_text
 
 # Executable basenames that mark a command as naming STM's hook, for the
 # look-alike notice and ``mms doctor``: ``mms ≡ memtomem-stm ≡
@@ -588,7 +588,8 @@ def _read_current(path: Path, fmt: str) -> tuple[dict[str, Any], str] | None:
         # 3.14 returns False and the file reads as absent (#1285).
         if not path.exists():
             return None
-        raw = path.read_text(encoding="utf-8")
+        # Not ``read_text``: a FIFO with no writer blocks the open (#1349).
+        raw = read_regular_text(path)
     except UnicodeDecodeError as exc:
         # The exception's own text quotes the offending byte; give the offset only.
         raise HookInstallError(
@@ -1045,7 +1046,7 @@ def apply_change(change: HookChange) -> Path | None:
         return None
     path = change.path
     try:
-        on_disk = path.read_text(encoding="utf-8") if path.exists() else None
+        on_disk = read_regular_text(path) if path.exists() else None
     except UnicodeDecodeError as exc:
         raise HookInstallError(
             f"{path} changed after this change was planned and is no longer valid UTF-8 "

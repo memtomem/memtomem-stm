@@ -454,6 +454,26 @@ def is_regular_file(path: Path) -> bool:
     return stat.S_ISREG(mode)
 
 
+def _present(path: Path) -> bool:
+    """Whether a state file whose absence means "empty" is there to read.
+
+    False only when it is missing (a non-directory parent counts as missing,
+    as in :func:`is_regular_file`). A directory, FIFO or other non-regular
+    file is a ``CorruptedConfig`` (#1349): read as absent, it was an empty
+    state that the next save would try to write over. One ``stat`` decides,
+    so a change between two inspections cannot mix their answers.
+    """
+    try:
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise CorruptedConfig(path, f"cannot inspect ({type(exc).__name__})") from exc
+    if not stat.S_ISREG(mode):
+        raise CorruptedConfig(path, "expected a regular file; repair this path")
+    return True
+
+
 def _check_schema_version(
     path: Path, raw: dict, expected: int, *, readable: tuple[int, ...] = ()
 ) -> None:
@@ -478,7 +498,7 @@ def _check_schema_version(
 def load_registry(path: Path | None = None) -> RegistryConfig:
     """Load ``registry.toml``. Returns empty config if file is missing."""
     p = path or registry_path()
-    if not is_regular_file(p):
+    if not _present(p):
         return RegistryConfig()
     raw = _load_toml_dict(p)
     _check_schema_version(p, raw, SCHEMA_VERSION)
@@ -536,7 +556,7 @@ def load_import_state(path: Path | None = None) -> ImportState:
     install, or pre-W2 user upgrading) — same idiom as :func:`load_registry`.
     """
     p = path or import_state_path()
-    if not is_regular_file(p):
+    if not _present(p):
         return ImportState()
     raw = _load_toml_dict(p)
     _check_schema_version(
