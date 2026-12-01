@@ -615,3 +615,76 @@ async def test_block_metadata_is_prepared_only_for_a_published_key(tmp_path, mon
 
     await _publish(proxy, session, "progressive", "legacy", _block())
     assert len(calls) == 1
+
+
+# ── merged annotated blocks (#1120) ────────────────────────────────────────
+
+# Two blocks sharing annotations-only metadata are merged into one annotated
+# block, so their continuations behave as one annotated block's do. A long
+# ``lastModified`` makes the copied annotations outgrow a structured frame
+# that the same text without annotations fits in.
+_BIG_ANNOTATIONS = Annotations(audience=["assistant"], lastModified="z" * 3000)
+_PARTS = ("## A\n" + "alpha " * 600, "## B\n" + "beta " * 100)
+
+
+async def _publish_merged(proxy, session, strategy, annotations):
+    blocks = [TextContent(type="text", text=t, annotations=annotations) for t in _PARTS]
+    session.call_tool.return_value = CallToolResult(content=blocks)
+    initial = await proxy.call_tool("srv", "read", {})
+    assert isinstance(initial, (str, CallToolResult))
+    if annotations is not None:
+        # One block: the two were merged, not passed through the bypass.
+        assert isinstance(initial, CallToolResult)
+        [block] = initial.content
+        assert block.annotations == annotations
+    return _key(initial, strategy, "legacy")
+
+
+@pytest.mark.asyncio
+async def test_merged_progressive_key_structured_read_counts_the_annotations(tmp_path):
+    from memtomem_stm.proxy.delivery import DeliveryError
+
+    # Control: the same text without annotations fits a structured read.
+    proxy, session = _manager(tmp_path, "progressive", "legacy", budget=2500)
+    key, offset = await _publish_merged(proxy, session, "progressive", None)
+    fits = _continue(proxy, "progressive", key, offset, response_format="structured")
+    assert not fits.is_error
+    assert fits.structured_content["stm"]["kind"] == "progressive"
+
+    proxy, session = _manager(tmp_path, "progressive", "legacy", budget=2500)
+    key, offset = await _publish_merged(proxy, session, "progressive", _BIG_ANNOTATIONS)
+    with pytest.raises(DeliveryError) as refused:
+        proxy.read_more(key, offset, response_format="structured")
+    assert refused.value.code == "budget_exceeded"
+
+    more = _continue(proxy, "progressive", key, offset, response_format="legacy")
+    assert more.content[0].annotations == _BIG_ANNOTATIONS
+    assert "alpha alpha" in more.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_merged_selective_key_structured_select_counts_the_annotations(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from memtomem_stm.server import stm_proxy_select_chunks
+
+    results = {}
+    for name, tag in (("plain", None), ("annotated", _BIG_ANNOTATIONS)):
+        proxy, session = _manager(tmp_path, "selective", "legacy", budget=2500)
+        key, _ = await _publish_merged(proxy, session, "selective", tag)
+        monkeypatch.setattr(
+            "memtomem_stm.server._get_ctx", lambda ctx, p=proxy: SimpleNamespace(proxy_manager=p)
+        )
+        structured = await stm_proxy_select_chunks(key, ["B"], response_format="structured")
+        legacy = await stm_proxy_select_chunks(key, ["B"], response_format="legacy")
+        results[name] = (structured, legacy)
+
+    plain_structured, _ = results["plain"]
+    assert not plain_structured.is_error
+    assert plain_structured.structured_content["stm"]["kind"] == "selection"
+
+    refused, legacy = results["annotated"]
+    assert refused.is_error
+    assert refused.structured_content["stm"]["payload"]["code"] == "budget_exceeded"
+    assert legacy.content[0].annotations == _BIG_ANNOTATIONS
+    assert "beta beta" in legacy.content[0].text
