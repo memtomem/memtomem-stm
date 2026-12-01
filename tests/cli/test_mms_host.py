@@ -2833,6 +2833,231 @@ class TestNotInspected:
         assert out.index("without --from") < out.index("not inspected:")
 
 
+_LONE = "\ud800"
+_REFUSED_REASON = "the host entry has a value that is not valid UTF-8 (value withheld)"
+
+
+def _import_from_cursor(runner) -> None:
+    res = runner.invoke(import_command, ["--from", "cursor", "--apply"])
+    assert res.exit_code == 0, res.output
+
+
+def _assert_value_withheld(res) -> None:
+    """The lone surrogate reaches neither stream, raw or as its JSON escape."""
+    assert _LONE not in res.output
+    # Either escape: JSON writes ``\\ud800``, ``_disp`` writes ``\\uD800``.
+    assert "\\ud800" not in res.stdout.lower()
+
+
+class TestUnencodableEntry:
+    """A host entry with a lone surrogate (#1349 §4).
+
+    ``json.loads`` accepts the ``\\ud800`` escape, and hashing the entry raised
+    ``UnicodeEncodeError``, so ``status`` and ``sync`` aborted. Such an entry is
+    refused the way ``mms import`` refuses it (#761), and the registry entry it
+    would decide is kept as ``not_inspected``: dropped as ``mms import`` drops
+    it, the entry would read as removed at its host and ``sync --apply`` would
+    delete it.
+    """
+
+    @pytest.mark.parametrize(
+        ("raw", "field"),
+        [
+            ({"command": "npx", "args": ["fs", _LONE]}, "args[1]"),
+            ({"command": "npx", "env": {"TOK": _LONE}}, "env['TOK']"),
+            ({"command": f"npx{_LONE}"}, "command"),
+        ],
+        ids=["args", "env", "command"],
+    )
+    def test_status_keeps_a_baselined_entry_and_withholds_the_value(
+        self, runner, sandbox, raw, field
+    ):
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _seed_cursor_user(sandbox, {"fs": raw})
+
+        res = _status(runner, "--json")
+
+        assert res.exit_code == 0, res.output
+        [row] = json.loads(res.stdout)["entries"]
+        assert (row["name"], row["state"], row["reason"]) == (
+            "fs",
+            "not_inspected",
+            "unencodable_entry",
+        )
+        assert row["current_hash"] is None
+        note = f"Note: skipping 'fs' from Cursor (user) — {field} is not valid UTF-8"
+        assert res.stderr.splitlines() == [f"{note} (value withheld)."]
+        _assert_value_withheld(res)
+
+        text = _status(runner)
+        assert text.exit_code == 0, text.output
+        assert f"1 entry not inspected (kept): {_REFUSED_REASON}" in text.stdout
+        _assert_value_withheld(text)
+
+    @pytest.mark.parametrize("force", [False, True], ids=["apply", "apply-force"])
+    def test_sync_keeps_the_entry_and_its_baseline(self, runner, sandbox, force):
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+        registry = state.registry_path().read_bytes()
+        sidecar = state.import_state_path().read_bytes()
+
+        plan = _sync(runner, "--plan", *(["--force"] if force else []))
+        assert plan.exit_code == 0, plan.output
+        assert f"1 entry not inspected (kept): {_REFUSED_REASON}" in plan.stdout
+        res = _sync(runner, "--apply", *(["--force"] if force else []), "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert [(r["name"], r["reason"]) for r in payload["plan"]["not_inspected"]] == [
+            ("fs", "unencodable_entry")
+        ]
+        for bucket in ("add", "remove", "backfill", "skipped_changed", "conflicts"):
+            assert payload["plan"][bucket] == [], bucket
+        assert payload["summary"]["restamped"] == 0
+        assert state.registry_path().read_bytes() == registry
+        assert state.import_state_path().read_bytes() == sidecar
+        _assert_value_withheld(plan)
+        _assert_value_withheld(res)
+
+    def test_a_clean_entry_at_an_earlier_host_does_not_decide_it(self, runner, sandbox):
+        """#1403's rule: the baseline's own source decides; Claude Code comes
+        first in discovery order, so first-seen selection would bind it."""
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+        _seed_claude_code(sandbox, {"fs": {"command": "uvx"}})
+        sidecar = state.import_state_path().read_bytes()
+
+        res = _sync(runner, "--apply", "--force", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert [(r["name"], r["reason"]) for r in plan["not_inspected"]] == [
+            ("fs", "unencodable_entry")
+        ]
+        assert plan["skipped_changed"] == []
+        assert state.load_registry().servers["fs"].command == "npx"
+        assert state.import_state_path().read_bytes() == sidecar
+
+    def test_a_refusal_at_another_host_leaves_a_valid_binding_alone(self, runner, sandbox):
+        """Control: the baseline's own source is clean, so it decides (unchanged)."""
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _seed_claude_code(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+
+        res = _status(runner, "--json")
+
+        assert res.exit_code == 0, res.output
+        [row] = json.loads(res.stdout)["entries"]
+        assert (row["name"], row["state"]) == ("fs", "unchanged")
+        assert "from Claude Code (user)" in res.stderr
+
+    def test_an_entry_gone_from_its_source_but_refused_elsewhere_is_kept(self, runner, sandbox):
+        """Without the refused one, nothing names ``fs`` and it reads as removed."""
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _seed_cursor_user(sandbox, {})
+        _seed_claude_code(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["remove"] == []
+        assert [(r["name"], r["reason"]) for r in plan["not_inspected"]] == [
+            ("fs", "unencodable_entry")
+        ]
+        assert "fs" in state.load_registry().servers
+        assert "fs" in state.load_import_state().entries
+
+    def test_no_backfill_from_a_host_that_did_not_win_discovery(self, runner, sandbox):
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        state.save_import_state(state.ImportState())
+        _seed_claude_code(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+        sidecar = state.import_state_path().read_bytes()
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["backfill"] == []
+        assert [(r["name"], r["reason"]) for r in plan["not_inspected"]] == [
+            ("fs", "unencodable_entry")
+        ]
+        assert state.import_state_path().read_bytes() == sidecar
+
+    def test_a_legacy_baseline_is_rekeyed_from_its_stored_digest_only(self, runner, sandbox):
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx"}})
+        _import_from_cursor(runner)
+        _write_v1_sidecar()
+        old = state.load_import_state().entries["fs"]
+        assert old.drift_hash_version == 1
+        _seed_cursor_user(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert [r["name"] for r in plan["not_inspected"]] == ["fs"]
+        new = state.load_import_state().entries["fs"]
+        key = drift.load_drift_key()
+        assert key is not None
+        assert new == drift.promote(old, key)
+        assert (new.source_label, new.last_imported) == (old.source_label, old.last_imported)
+
+    def test_an_unregistered_refused_entry_is_not_added(self, runner, sandbox):
+        _seed_cursor_user(sandbox, {"nn": {"command": "npx", "env": {"TOK": _LONE}}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["add"] == [] and plan["conflicts"] == []
+        assert state.load_registry().servers == {}
+        assert "skipping 'nn' from Cursor (user)" in res.stderr
+        _assert_value_withheld(res)
+
+    def test_a_refused_first_definition_is_not_replaced_by_a_later_one(self, runner, sandbox):
+        """First-import-wins: Claude Code's ``fs`` wins discovery; refusing it
+        does not hand the name to Cursor's different ``fs``."""
+        _seed_claude_code(sandbox, {"fs": {"command": "npx", "args": [_LONE]}})
+        _seed_cursor_user(sandbox, {"fs": {"command": "uvx"}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["add"] == []
+        assert plan["conflicts"] == [
+            {
+                "name": "fs",
+                "host": "Cursor (user)",
+                "reason": "an earlier definition from Claude Code (user) was refused "
+                "(not valid UTF-8)",
+            }
+        ]
+        assert state.load_registry().servers == {}
+
+    @pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+    def test_a_refused_name_never_reaches_stdout(self, runner, sandbox, json_output):
+        name = f"x{_LONE}"
+        _seed_claude_code(sandbox, {name: {"command": "npx"}})
+        _seed_cursor_user(sandbox, {name: {"command": "uvx"}})
+
+        res = _sync(runner, "--plan", *(["--json"] if json_output else []))
+
+        assert res.exit_code == 0, res.output
+        if json_output:
+            plan = json.loads(res.stdout)["plan"]
+            assert plan["add"] == [] and plan["conflicts"] == []
+        assert res.stderr.count("Note: skipping 'x\\ud800' from ") == 2
+        assert _LONE not in res.output
+        assert "x\\ud800" not in res.stdout.lower()
+
+
 class TestClaudeConfigLocation:
     """The scanner reads the file and slot Claude Code 2.1.316 uses (#1271)."""
 

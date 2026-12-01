@@ -1767,6 +1767,22 @@ and their count in `summary.not_inspected`. `reason` is one of `custom_oauth`,
 `mcp_json_unreadable`. Other scanners still read an unreadable file as an empty
 one, as the Codex scanner does an unreadable `config.toml`.
 
+A host entry whose name, `command`, `args` or `env` holds a value that is not
+valid UTF-8 (a lone surrogate such as the JSON escape `\ud800`) cannot be
+hashed or stored. `status` and `sync` print `Note: skipping '<name>' from
+<source> — <field> is not valid UTF-8 (value withheld).` on stderr, as
+[`mms import`](#mms-import--populate-the-registry-from-host-configs) does, and
+leave that entry out of every printed bucket. A registry entry the scan matches
+to such an entry is `not_inspected` with the entry-level reason
+`unencodable_entry` (status and sync rows only; `scan`'s `not_inspected` list
+names sources, not entries). When the baseline's own source was skipped, the
+row carries that source's reason instead. Either way the entry is kept as it
+is, and its baseline is neither re-stamped nor
+backfilled from another host; an unkeyed (version 1) baseline is re-keyed from
+its stored digest, as for any kept row. An unregistered name whose first
+definition in discovery order is such an entry is not added, even when a later
+host defines the name cleanly; that later definition is listed as a conflict.
+
 ## MCP Tools (5 default + 2 opt-in + proxied)
 
 These are exposed by the `memtomem-stm` MCP server and become available to your agent once it's connected.

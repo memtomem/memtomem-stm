@@ -173,6 +173,16 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms host status` and `mms host sync` no longer abort with an unhandled
+  `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
+  JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
+  issue #1349). They skip that entry with the same stderr note as `mms import`,
+  which names the field and never the value. A registry entry the scan matches
+  to it is reported `not_inspected` (reason `unencodable_entry`, or the skipped
+  source's reason when its baseline's own source was skipped) and kept:
+  `sync --apply` neither removes it nor re-stamps or backfills its baseline from
+  another host. An unregistered name whose first definition is skipped is not
+  added from a later host.
 - Two processes that write the same metrics source with different
   `metrics.max_history` values no longer leave it untrimmed for thousands of
   rows (#1674, issue #1664). Examples are two hook hosts with different
