@@ -34,8 +34,11 @@ reason:
    ``review+graph``), or the provenance is missing or a value this version does
    not know, which cannot be told apart from one.
 7. ``unbacked_edges`` — ``has_unbacked_edges`` not exactly ``False``.
-8. ``maybe_destructive`` — the tool declares ``destructive_hint: true``, or
-   declares neither ``read_only_hint: true`` nor ``destructive_hint: false``.
+8. ``maybe_destructive`` — the pair (``read_only_hint``, ``destructive_hint``)
+   is not one of four exact pairs: ``(True, None)``, ``(True, False)``,
+   ``(None, False)``, ``(False, False)``. Both keys must be present and each
+   value a real ``bool`` or ``None``; anything else — ``1``, ``"true"``, a
+   missing key — is excluded rather than read for truthiness.
    This follows MCP annotation semantics: an absent ``destructiveHint`` means
    the tool *may* be destructive, and toolgraph leaves every hint ``None`` for a
    tool that sent no annotations — so an unannotated tool never enters the pool.
@@ -66,10 +69,11 @@ before anything acts on the pool:
 4. *A current eligibility verdict.* ``eligible_tools`` and ``rank_features`` are
    separate calls; a tool the graph rejected can still be advertised under
    ``explore`` with a clean-looking rank row.
-5. *Malformed or missing enums.* The sanitizer maps a non-string
-   ``classification``, and an upstream row that omits the key, to ``None`` —
-   the same value as an explicit null — so check 3's presence test only catches
-   rows that bypassed the sanitizer.
+5. *Malformed or missing values read as unknown.* The sanitizer maps a
+   non-string ``classification``, or an omitted one, to ``None`` — the clean
+   value for check 3 — and maps a non-bool annotation hint (``"true"``, ``1``)
+   to ``None``, which check 8 accepts beside a qualifying companion hint. The
+   presence and type tests here only catch rows that bypassed the sanitizer.
 6. *An actual DENY-path list.* The sanitizer falls back to a supplied
    ``deny_path_count`` when ``deny_paths`` is not a list, so an upstream row
    carrying only ``deny_path_count: 0`` reads as "no DENY paths".
@@ -123,6 +127,12 @@ EXCLUSION_REASONS: tuple[str, ...] = (
 # Allowlist, not denylist: provenance that is missing or new to this version
 # may hide a review demotion, so only the two tags without one pass.
 _CLEAN_SOURCES = frozenset({PENALTY_SOURCE_NONE, PENALTY_SOURCE_GRAPH})
+
+# (read_only_hint, destructive_hint) pairs that declare a non-destructive tool:
+# read-only without a contradicting destructive claim, or explicitly
+# non-destructive. Matched only after both values are checked to be a real
+# bool or None, since ``(1, None) in`` this set is true by equality.
+_SAFE_HINT_PAIRS = frozenset({(True, None), (True, False), (None, False), (False, False)})
 
 
 @dataclass(frozen=True)
@@ -224,7 +234,11 @@ def _exclusion_reason(row: Mapping[str, Any], ceiling: float) -> str | None:
         return REASON_REVIEW_DEMOTED
     if facts.get("has_unbacked_edges") is not False:
         return REASON_UNBACKED_EDGES
-    destructive = facts.get("destructive_hint")
-    if destructive is True or not (facts.get("read_only_hint") is True or destructive is False):
+    if "read_only_hint" not in facts or "destructive_hint" not in facts:
+        return REASON_MAYBE_DESTRUCTIVE
+    hints = (facts["read_only_hint"], facts["destructive_hint"])
+    if any(h is not None and type(h) is not bool for h in hints):
+        return REASON_MAYBE_DESTRUCTIVE
+    if hints not in _SAFE_HINT_PAIRS:
         return REASON_MAYBE_DESTRUCTIVE
     return None

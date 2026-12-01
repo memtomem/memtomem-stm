@@ -275,6 +275,31 @@ def test_read_only_hint_must_be_a_real_bool() -> None:
     assert decision.exclusions == {"srv__tool": REASON_MAYBE_DESTRUCTIVE}
 
 
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"read_only_hint": True, "destructive_hint": 1},
+        {"read_only_hint": True, "destructive_hint": "true"},
+        {"read_only_hint": True, "destructive_hint": "false"},
+        {"read_only_hint": 1, "destructive_hint": False},
+        {"read_only_hint": "bad", "destructive_hint": False},
+        {"read_only_hint": True, "destructive_hint": 0},
+    ],
+)
+def test_hints_must_be_real_bools_or_none(hints: dict[str, Any]) -> None:
+    facts = {**_case({})["graph_facts"], **hints}
+    decision = exploration_pool([_ranked_row("srv__tool", facts)], max_risk_score=CEILING)
+    assert decision.exclusions == {"srv__tool": REASON_MAYBE_DESTRUCTIVE}
+
+
+@pytest.mark.parametrize("missing", ["read_only_hint", "destructive_hint"])
+def test_hint_keys_must_be_present(missing: str) -> None:
+    facts = {**_case({})["graph_facts"], "read_only_hint": True, "destructive_hint": False}
+    del facts[missing]
+    decision = exploration_pool([_ranked_row("srv__tool", facts)], max_risk_score=CEILING)
+    assert decision.exclusions == {"srv__tool": REASON_MAYBE_DESTRUCTIVE}
+
+
 def test_missing_classification_key_is_not_clean() -> None:
     facts = dict(_case({})["graph_facts"])
     del facts["classification"]
@@ -466,6 +491,17 @@ def test_precondition_5_malformed_classification_reads_as_none() -> None:
 def test_precondition_5_omitted_classification_reads_as_none() -> None:
     row = {**_CLEAN_UPSTREAM, "candidate": "srv::alpha"}
     del row["classification"]
+    decision = exploration_pool(_rank_with([row]), max_risk_score=CEILING)
+    assert "srv__alpha" in decision.pool
+
+
+def test_precondition_5_malformed_hint_reads_as_none() -> None:
+    row = {
+        **_CLEAN_UPSTREAM,
+        "candidate": "srv::alpha",
+        "read_only_hint": True,
+        "destructive_hint": "true",
+    }
     decision = exploration_pool(_rank_with([row]), max_risk_score=CEILING)
     assert "srv__alpha" in decision.pool
 
