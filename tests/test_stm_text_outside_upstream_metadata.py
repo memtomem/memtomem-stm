@@ -271,8 +271,8 @@ async def test_index_notice_gets_its_own_plain_block(build, background, engine):
     try:
         res = await mgr.call_tool("srv", "tool", {"q": 1})
     finally:
-        # A background run is scheduled off the request path; let it finish
-        # before the fixture closes the stores.
+        # A background run is scheduled off the request path; stop() cancels
+        # it and drains it before the fixture closes the stores.
         await mgr.stop()
     shape = _shape(res)
     notice = shape[0]
