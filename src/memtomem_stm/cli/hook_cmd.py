@@ -118,6 +118,7 @@ from memtomem_stm.cli.host_runtime import (
     runtime_env_overrides,
     writable_seconds,
 )
+from memtomem_stm.utils.loop_exceptions import new_redacting_loop
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1230,7 +1231,8 @@ def hook_command(
                             allow_output_replacement=host_authorizes_replacement(host),
                             notices=notices,
                             use_daemon=_parse_bool(runtime_use_daemon),
-                        )
+                        ),
+                        loop_factory=new_redacting_loop,
                     )
                 except Exception:
                     logger.warning(

@@ -94,6 +94,7 @@ from memtomem_stm.utils import child_reaper
 from memtomem_stm.utils.anyio_shutdown import await_or_warn, is_clean_cancel_scope_shutdown
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.json_out import escape_lone_surrogates, require_utf8_identifier
+from memtomem_stm.utils.loop_exceptions import new_redacting_loop
 from memtomem_stm.utils.parent_liveness import ParentLivenessWatcher
 from memtomem_stm.utils.redact import exception_summary
 from memtomem_stm.utils.signal_shutdown import (
@@ -934,7 +935,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
                 watchdog.disarm()
                 if shutdown_was_signalled():
                     # Here, not in ``main``: cancelling the lifespan does not
-                    # make ``mcp.run()`` return — the SDK's ``anyio.run`` is
+                    # make ``_run_stdio()`` return — the SDK's ``anyio.run`` is
                     # still waiting on the stdin reader, blocked on a pipe the
                     # client (alive; it only signalled us) still holds open. So
                     # this is the last line of ours that runs, whether or not
@@ -3253,6 +3254,21 @@ def _set_feedback_tool_loading(server: MCPServer, enabled: bool) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _run_stdio() -> None:
+    """Serve stdio on a loop that reports failures without their text.
+
+    What ``mcp.run()`` does for stdio — ``anyio.run(mcp.run_stdio_async)`` —
+    with the loop built by :func:`new_redacting_loop`, so everything this
+    process runs, teardown leftovers and runner shutdown included, reaches the
+    loop's exception handler in redacted form (#1663).
+    """
+    anyio.run(
+        mcp.run_stdio_async,
+        backend="asyncio",
+        backend_options={"loop_factory": new_redacting_loop},
+    )
+
+
 def main() -> None:
     """Run the STM MCP server."""
     # Also reached without the CLI group (direct callers), and it starts the
@@ -3329,12 +3345,12 @@ def _serve(flags: Mapping[str, str] | None) -> None:
     configure_server_logging(startup_config)
     _set_feedback_tool_loading(mcp, startup_config.always_load_feedback_tool)
     # Exception barrier (#209): without this, an unhandled exception from
-    # ``mcp.run()`` (e.g. a background task crashing the event loop) ends the
+    # ``_run_stdio()`` (e.g. a background task crashing the event loop) ends the
     # process with only stderr output — operators get no ERROR-level log, and
     # clients see stdio EOF without any signal about WHY STM died. Re-raise
     # after logging so the process still terminates; we only add observability.
     try:
-        mcp.run()
+        _run_stdio()
         if shutdown_was_signalled():
             # Reached only when the lifespan never got to its own exit — a
             # signal before startup finished, say. The unwind can also come
