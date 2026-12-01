@@ -329,8 +329,8 @@ def test_a_file_removed_after_the_stamp_keeps_the_seeded_config_until_it_is_back
     stamp = ProxyConfigLoader.stamp(path)
     loader = ProxyConfigLoader(path)
     seeded = _loaded(path, _STARTUP)
-    loader.seed(seeded, stamp=stamp)
     path.unlink()
+    loader.seed(seeded, stamp=stamp)
 
     assert loader.get() is seeded
 
@@ -344,13 +344,15 @@ def test_a_file_broken_after_the_stamp_keeps_the_seeded_config_and_picks_up_the_
     stamp = ProxyConfigLoader.stamp(path)
     loader = ProxyConfigLoader(path)
     seeded = _loaded(path, _STARTUP)
-    loader.seed(seeded, stamp=stamp)
+    # Broken between the stamp and the seed: a seed that stat()ed the file now
+    # would record the broken file's state as loaded.
     _put(path, None, mtime=_T2, raw="{ not json")
+    loader.seed(seeded, stamp=stamp)
 
     assert loader.get() is seeded
 
-    # Repaired in place under the mtime the broken file had: only a failed load
-    # that left the recorded state alone is retried and sees it.
+    # Repaired in place under the mtime the broken file had: only a seed that
+    # kept the stamped state, and a failed load that left it alone, see it.
     _put(path, _CHANGED, mtime=_T2)
 
     assert loader.get().max_description_chars == _CHANGED

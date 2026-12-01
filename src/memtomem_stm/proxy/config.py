@@ -3413,7 +3413,7 @@ class ProxyConfigLoader:
         if stamp is None or (stamp.path is not None and stamp.path != self._path):
             state = self._file_state()
         else:
-            state = stamp.state
+            state = None if stamp.path is None else stamp.state
         if state is None:
             self._mtime, self._identity = -1.0, None
         else:
