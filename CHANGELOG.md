@@ -173,6 +173,23 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A background task that fails now logs its failure without a traceback
+  (issue #1644). The `Background <stage> task failed for <server>/<tool>`
+  warning used to attach one, and a traceback can include the messages of an
+  exception and of an exception group's members; a transport error's message
+  can quote a credentialed upstream URL. A background reconnect that ends in a
+  group holding a `KeyboardInterrupt` or `SystemExit` beside such an error is no
+  longer also raised from its done-callback into asyncio's exception handler,
+  which logged the group with its traceback. Nor is it handed to that handler
+  when a tool call stops waiting for that reconnect at its deadline (or reaches
+  the wait with its deadline already spent): the call used to wait through
+  `asyncio.shield`, which could hand the reconnect's later failure to that
+  handler, and the handler could log the transport error's text.
+  **Behavior change**: that warning no longer carries a traceback (#498 added
+  one), and its message now shows the failure as the awaited paths' messages
+  do: the text of an error STM wrote itself (a policy denial, a lock timeout)
+  when there is one, otherwise the same fixed summary as before (the type,
+  and an HTTP status where there is one), capped at 500 characters.
 - `mms selection replay` no longer blocks when `--dataset` or the telemetry log
   (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
   #1649). With a FIFO that had no writer, replay did not return;

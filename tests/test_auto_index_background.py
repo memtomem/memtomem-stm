@@ -274,7 +274,7 @@ class TestBackgroundAutoIndex:
             # The callback dropped the finished task from the tracking set ...
             assert mgr._background_tasks == set()
             # ... and surfaced the escaped exception as a structured WARNING
-            # (with traceback) instead of a gc-time un-retrieved warning.
+            # instead of a gc-time un-retrieved warning.
             matching = [
                 r
                 for r in caplog.records
@@ -283,7 +283,8 @@ class TestBackgroundAutoIndex:
             assert matching, "escaped background exception was not logged"
             # The exception renders as its type, never its message (#1082).
             assert matching[0].getMessage().endswith(": RuntimeError")
-            assert matching[0].exc_info is not None
+            # No traceback either: it would repeat the message (#1644).
+            assert matching[0].exc_info is None
         finally:
             await mgr.stop()
 
