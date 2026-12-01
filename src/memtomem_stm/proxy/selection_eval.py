@@ -37,13 +37,13 @@ from memtomem_stm.proxy.selection_log import (
 from memtomem_stm.proxy.tool_eligibility import ExposureCandidate, filter_tools
 from memtomem_stm.utils import json_out
 from memtomem_stm.utils.display import _disp
+from memtomem_stm.utils.fileio import read_regular_file
 from memtomem_stm.utils.numeric import finite_number
 from memtomem_stm.proxy.tool_relevance import (
-    RANKER_VERSION_BM25,
-    RANKER_VERSION_BM25_GRAPH_RISK,
-    RANKER_VERSION_BM25_RISK,
-    ToolRelevanceRanker,
+    RANKER_BM25,
+    RANKER_COHORTS,
     compose_risk_penalty,
+    make_ranker,
     penalty_source,
 )
 
@@ -52,9 +52,9 @@ DATASET_SCHEMA_VERSION = 1
 EVALUATOR_VERSION = "v1"
 GRID_REVIEW = (0.0, 0.25, 0.5, 0.75, 1.0)
 GRID_GRAPH = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
-PARITY_RANKER_VERSIONS = frozenset(
-    (RANKER_VERSION_BM25, RANKER_VERSION_BM25_RISK, RANKER_VERSION_BM25_GRAPH_RISK)
-)
+# The final = relevance * (1 - penalty) parity check is BM25's math, so it
+# applies to exactly the cohorts the BM25 implementation stamps.
+PARITY_RANKER_VERSIONS = RANKER_COHORTS[RANKER_BM25]
 
 
 class SelectionEvaluationError(ValueError):
@@ -151,7 +151,8 @@ def _percentile(values: list[float], percentile: float) -> float | None:
 
 def _dataset_bytes(path: Path) -> bytes:
     try:
-        raw = path.read_bytes()
+        # A FIFO or device at the path is refused, not read (#1649).
+        raw = read_regular_file(path)
     except OSError as exc:
         raise SelectionEvaluationError(f"cannot read dataset: {path.name}: {exc}") from exc
     if contains_sensitive_content(raw.decode("utf-8", errors="replace")):
@@ -418,7 +419,9 @@ def _rank_case(case: dict[str, Any], review_penalty: float, graph_scale: float) 
         if combined > 0.0:
             penalties[info.prefixed_name] = combined
             sources[info.prefixed_name] = penalty_source(native, graph)
-    ranked = ToolRelevanceRanker(top_n=20).rank(case["query"], verdict.eligible, penalties, sources)
+    ranked = make_ranker(RANKER_BM25, top_n=20).rank(
+        case["query"], verdict.eligible, penalties, sources
+    )
     label_by_tool: dict[str, dict[str, Any]] = {}
     for candidate, raw in pairs:
         label_by_tool[candidate.info.prefixed_name] = raw["labels"]

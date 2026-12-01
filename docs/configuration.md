@@ -467,7 +467,8 @@ Representative configuration (see the linked reference for omitted fields):
   },
   "tool_relevance": {
     "enabled": true,
-    "top_n": 20
+    "top_n": 20,
+    "ranker": "bm25"
   },
   "exposure": {
     "profile": "strict",
@@ -580,7 +581,12 @@ startup, like `metrics.enabled` — toggling it requires a restart.
 (deterministic BM25) and records the result into the selection event's
 `candidate_features` — telemetry input only, exposure never changes. It is
 inert unless `selection_telemetry` is enabled, hot-reloadable, and bounded
-by `top_n`. Details in [selection-telemetry.md](selection-telemetry.md).
+by `top_n`. `ranker` names the implementation (`bm25`, the only one today);
+because it is read per call, switching back is a config edit unless the
+environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`, or
+the `MEMTOMEM_STM_PROXY` / `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE` JSON blocks),
+which overrides the file. Details in
+[selection-telemetry.md](selection-telemetry.md).
 
 `exposure` configures the tool-exposure hard filter: at advertisement time
 the proxy rejects tools that are config-hidden, scoped out of the active

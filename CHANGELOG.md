@@ -13,11 +13,39 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `tool_relevance.ranker` (default `bm25`, the only implementation so far)
+  selects the tool-relevance ranking implementation from a registry. The proxy
+  constructs its ranker through that registry by the configured name;
+  `mms selection replay` goes through the same registry but always asks for
+  `bm25`. Each implementation stamps its own `ranker_version` values. With the
+  default, every selection record and stamp is unchanged. This is the seam a
+  learned ranker would plug into, so that going back to BM25 is a config edit,
+  unless the environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`,
+  or the JSON block variables), which overrides the file (part of #469).
 - `mms try` runs a local issue thread through direct MCP and through STM, verifies
   its decision and evidence, and reports text sizes including follow-ups.
 - A single-server guided import previews the destination and prefix, asks for
   confirmation in a terminal, then prints
   client-specific registration, a first lookup, verification and rollback.
+- `mms stats --all-time` now covers the **Surfacing** counts too: surfaced and
+  withheld events, distinct tools, opportunities and feedback ratings include
+  the rows that `surfacing.stats_retention_days` purged, through a
+  never-pruned `surfacing_rollup` table fed by database triggers on
+  `surfacing_events`, `surfacing_opportunities` and `surfacing_feedback`. Fault
+  and diagnostic lines keep their 7-day window. Rows purged before the rollup
+  was installed cannot be counted; on a feedback DB surfacing had already
+  written to, a **Possibly incomplete before** line gives the installation
+  time. (#1650)
+  **Behavior change**: the first time this version's surfacing feedback store
+  opens `stm_feedback.db` (MCP server or daemon, when they persist surfacing
+  data) it adds `surfacing_rollup`, `surfacing_rollup_meta` and three
+  triggers; reverting does not remove them, and older versions keep feeding
+  the rollup through the triggers. To reset the history, delete from the
+  three tables before `surfacing_rollup` in one transaction (recipe in
+  `docs/cli.md`); never drop `surfacing_rollup` while the triggers exist.
+  `--json` gains `surfacing_scope` and `surfacing.scope`. A stored rating or
+  gate decision that is not valid UTF-8 now counts under `other` instead of
+  making the surfacing summary unreadable.
 - `mms stats --week` shows per-tool activity for the last seven UTC dates and
   native hook observations. With read telemetry enabled, successful selective
   follow-ups now increment a local daily per-tool count.
@@ -145,6 +173,50 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms selection replay` no longer blocks when `--dataset` or the telemetry log
+  (`--log`, or `selection_telemetry.path`) names a FIFO or a device (issue
+  #1649). With a FIFO that had no writer, replay did not return;
+  `mms selection feedback` reads the log through the same reader.
+  **Behavior change**: such a path is now refused when the dataset or log
+  reader reaches it. Replay exits 1 with
+  `cannot read dataset: <name>: [Errno 22] not a regular file` or
+  `cannot read telemetry: <name>: [Errno 22] not a regular file`, and feedback
+  reports `log_unreadable`. A device used to be read; it is now refused without
+  being opened. A directory given as `--dataset` or `--log` is unchanged: Click
+  rejects it with exit 2 before either reader runs. These two readers now use
+  the same regular-file read as the Toolgraph bundle loader (#1622) and the
+  proxy config loader (#1638).
+- A proxy config path that the OS cannot examine now loads as unreadable
+  instead of stopping the server (issue #1638). A symlink loop in the path
+  (`RuntimeError`, Python 3.12) or a directory without search permission
+  (`PermissionError`, Python 3.12 and 3.13) escaped the loader, so the server
+  did not start. The failure is now reported like a file that cannot be read:
+  the server starts on env/default config and `stm_proxy_health` names the
+  exception class. The loader now asks the OS about the path as written and
+  resolves it only to name it in log lines, and reads only a regular file: a
+  FIFO or device at the config path is refused as unreadable instead of
+  blocking that read, as the policy bundle already was (#1622).
+  `mms config validate` reads the path the same way, so it no longer passes a
+  spelling the server treats as missing or unreadable.
+  **Behavior change**: where these layouts did not escape — the loop on Python
+  3.13, both on 3.14 — they used to read as a missing file, and now read as
+  unreadable, so commands that use the shared loader report a config error
+  instead of using defaults. A path like `loop/../proxy.json`,
+  `file/../proxy.json` or `missing/../proxy.json` used to load the `proxy.json`
+  next to it, and now reads as unreadable or missing, which is what the OS
+  reports for it; `mms config validate` now reports such a path as `missing` or
+  `invalid` (exit 1) instead of validating the sibling. A config path naming a
+  FIFO used to block the config load at startup and on reload, and
+  `mms config validate`; those now read it as unreadable, and a running server
+  keeps its last good config. A running server's config reload now follows the
+  configured path, so a symlink retargeted after startup is reloaded, where it
+  used to keep reading the file it resolved to at startup. The
+  `stm_proxy_health` warning now reads `proxy config file could not be loaded`.
+  Not changed: when a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*`
+  variable is set, the settings parse reads the file once more on its own, and a
+  FIFO there still blocks startup; and the checks `mms` commands make on the
+  path themselves (before the shared loader runs), so a looped path can still
+  stop such a command on Python 3.12.
 - Upstream connection setup no longer turns a `KeyboardInterrupt` or
   `SystemExit` raised while a cancelled setup is unwound into a connection
   error; it propagates, as it already does when a connection is closed
