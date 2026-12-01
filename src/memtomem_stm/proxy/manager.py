@@ -8605,18 +8605,22 @@ class ProxyManager:
             # text-only content (an image keeps the caption beside it), and no
             # result-level structuredContent or _meta, read before any
             # narrowing (either may point at a block position the join
-            # removes). These are checked before any block metadata is
-            # dumped, so a large block _meta is never copied to decide, and
-            # the comparison dumps one block at a time and stops at the first
-            # that differs. A mismatch means some block carries metadata;
-            # blocks that all carry none compare equal and take the normal
-            # path as before.
-            if (
+            # removes). A block carrying _meta decides the bypass before any
+            # metadata is dumped, so its _meta is never copied; the other
+            # gates are checked next, and the comparison dumps one block at a
+            # time and stops at the first that differs. A mismatch means some
+            # block carries annotations; blocks that all carry none compare
+            # equal and take the normal path as before.
+            if any(
+                isinstance(block, mcp_types.TextContent) and block.meta is not None
+                for block in text_blocks
+            ):
+                metadata_bypass = True
+            elif (
                 tc.delivery_format == "legacy"
                 and len(text_blocks) == len(result.content or [])
                 and raw_structured is None
                 and raw_meta is None
-                and all(getattr(block, "meta", None) is None for block in text_blocks)
             ):
                 metadata_bypass = not _shared_block_independent_metadata(
                     _text_block_metadata(block) for block in text_blocks

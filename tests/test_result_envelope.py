@@ -1003,6 +1003,29 @@ class TestIdenticalAnnotationMerge:
         assert cache.stats()["total_entries"] == 0
         assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
 
+    @pytest.mark.parametrize("meta_at", [0, 1])
+    async def test_block_meta_bypasses_without_being_dumped(self, make_mgr, monkeypatch, meta_at):
+        # A block carrying _meta decides the bypass on its own, so the gate
+        # never copies that _meta (which max_upstream_chars does not bound).
+        from memtomem_stm.proxy import manager as manager_module
+
+        dumped: list = []
+        real = manager_module._text_block_metadata
+
+        def spy(block):
+            dumped.append(block)
+            return real(block)
+
+        monkeypatch.setattr(manager_module, "_text_block_metadata", spy)
+        mgr, store, _ = make_mgr()
+        blocks = [TextContent(type="text", text=f"block {i}", annotations=_SHARED) for i in "AB"]
+        blocks[meta_at] = blocks[meta_at].model_copy(update={"meta": {"blob": "z" * 1000}})
+        _set_upstream(mgr, CallToolResult(content=blocks))
+        res = await mgr.call_tool("srv", "tool", {})
+        assert res.content == blocks
+        assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
+        assert not [b for b in dumped if b.meta is not None]
+
 
 class TestMaxUpstreamBytes:
     @pytest.mark.parametrize(
