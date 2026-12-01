@@ -60,8 +60,9 @@ identifiers and policy-evidence paths out of the record.
 
 Implementations are chosen by name (#469): ``tool_relevance.ranker`` in the
 proxy config selects an entry of :data:`RANKERS`, read per call, so switching
-back to a previous implementation is a config edit (unless the matching
-environment variable is set, which overrides the file). Each implementation
+back to a previous implementation is a config edit (unless the environment
+sets ``ranker``, through the leaf variable or a JSON block variable, which
+overrides the file). Each implementation
 owns its ``ranker_version`` cohort stamps and declares them in
 :data:`RANKER_COHORTS`; stamps are never shared, so replay can still split
 cohorts by that field alone. The registry is closed — the config value is a

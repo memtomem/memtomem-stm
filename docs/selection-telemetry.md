@@ -240,8 +240,9 @@ query signal and recorded in `candidate_features`:
   is already in `candidate_tools`.
 - `ranker` (default `bm25`, the only implementation today) names the ranking
   implementation (#469). It is read per call, so switching back to an earlier
-  implementation is a config-file edit, unless
-  `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER` is set, which overrides the
+  implementation is a config-file edit, unless the environment sets `ranker`
+  (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`, or the `MEMTOMEM_STM_PROXY` /
+  `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE` JSON blocks), which overrides the
   file. Each implementation stamps its own `ranker_version` values, never
   another's, so cohorts stay separable by that field. Every implementation
   ranks the advertised set; in the `review` and `explore` profiles that set

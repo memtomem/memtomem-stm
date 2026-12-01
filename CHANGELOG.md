@@ -18,10 +18,10 @@ changes inline only. See the deprecation policy in
   constructs its ranker through that registry by the configured name;
   `mms selection replay` goes through the same registry but always asks for
   `bm25`. Each implementation stamps its own `ranker_version` values. With the
-  default, every selection record and stamp is unchanged. This is the seam a learned ranker would plug
-  into, so that going back to BM25 is a config edit, unless
-  `MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER` overrides the file
-  (part of #469).
+  default, every selection record and stamp is unchanged. This is the seam a
+  learned ranker would plug into, so that going back to BM25 is a config edit,
+  unless the environment sets `ranker` (`MEMTOMEM_STM_PROXY__TOOL_RELEVANCE__RANKER`,
+  or the JSON block variables), which overrides the file (part of #469).
 - `mms try` runs a local issue thread through direct MCP and through STM, verifies
   its decision and evidence, and reports text sizes including follow-ups.
 - A single-server guided import previews the destination and prefix, asks for
