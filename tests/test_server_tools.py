@@ -5390,7 +5390,9 @@ class TestMainExceptionBarrier:
         caplog.clear()
         with (
             caplog.at_level(logging.ERROR, logger="memtomem_stm.server"),
-            patch.object(server.mcp, "run", side_effect=_ServerBoom("event loop crashed")),
+            patch.object(
+                server.mcp, "run_stdio_async", side_effect=_ServerBoom("event loop crashed")
+            ),
         ):
             try:
                 server.main()
@@ -5455,7 +5457,7 @@ class TestMainExceptionBarrier:
         caplog.clear()
         with (
             caplog.at_level(logging.ERROR, logger="memtomem_stm.server"),
-            patch.object(server.mcp, "run", return_value=None),
+            patch.object(server.mcp, "run_stdio_async", return_value=None),
         ):
             server.main()
 
@@ -5576,7 +5578,7 @@ asyncio.run(main())
             caplog.clear()
             with (
                 caplog.at_level(logging.DEBUG, logger="memtomem_stm.server"),
-                patch.object(server.mcp, "run", side_effect=err),
+                patch.object(server.mcp, "run_stdio_async", side_effect=err),
             ):
                 server.main()
 
@@ -5614,7 +5616,7 @@ asyncio.run(main())
             caplog.clear()
             with (
                 caplog.at_level(logging.DEBUG, logger="memtomem_stm.server"),
-                patch.object(server.mcp, "run", side_effect=group),
+                patch.object(server.mcp, "run_stdio_async", side_effect=group),
             ):
                 server.main()
 
@@ -5650,7 +5652,7 @@ asyncio.run(main())
         caplog.clear()
         with (
             caplog.at_level(logging.ERROR, logger="memtomem_stm.server"),
-            patch.object(server.mcp, "run", side_effect=group),
+            patch.object(server.mcp, "run_stdio_async", side_effect=group),
         ):
             try:
                 server.main()

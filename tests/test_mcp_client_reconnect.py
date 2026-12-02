@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import sys
@@ -1259,7 +1260,7 @@ class _OkSession:
         if gate is not None:
             await gate.wait()
         if self._record.pop("init_raise_once", False):
-            raise RuntimeError("initialize failed once")
+            raise RuntimeError(self._record.get("init_raise_text", "initialize failed once"))
 
     async def call_tool(self, _name, _args):
         self._record["call_tool_count"] = self._record.get("call_tool_count", 0) + 1
@@ -1776,6 +1777,78 @@ class TestOwnerTaskLifecycle:
 
         await adapter.stop()
         assert sorted(record["exited_ids"]) == [1, 2]
+
+    @pytest.mark.asyncio
+    async def test_abandoned_start_failure_reaches_the_loop_handler_redacted(
+        self, monkeypatch, caplog, capsys
+    ):
+        """The routine #1663 path: a surfacing timeout cancels the caller of an
+        in-flight start, then the start fails. ``_submit`` retrieves the failure,
+        but Python 3.14's ``shield`` still hands it to the loop's exception
+        handler; the redacting handler must report it without its text."""
+        from memtomem_stm.utils.loop_exceptions import redacting_exception_handler
+
+        canary = "CANARY-start-token=s3cr3t"
+        caplog.set_level(logging.DEBUG)
+        loop = asyncio.get_running_loop()
+        calls: list[dict] = []
+
+        def handler(loop_: asyncio.AbstractEventLoop, context: dict) -> None:
+            calls.append(context)
+            redacting_exception_handler(loop_, context)
+
+        saved = loop.get_exception_handler()
+        loop.set_exception_handler(handler)
+        try:
+            record: dict = {"init_raise_once": True, "init_raise_text": canary}
+            init_gate = asyncio.Event()
+            record["init_gate"] = init_gate
+            adapter = self._adapter(monkeypatch, record)
+
+            caller = asyncio.create_task(adapter.search("q"))
+            # Cancel only once the owner is inside the op, so the in-flight
+            # (abandoned) branch runs rather than the queued-skip one.
+            for _ in range(200):
+                if "last_entered_id" in record:
+                    break
+                await asyncio.sleep(0)
+            else:
+                pytest.fail("owner never entered the start op")
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+            first_id = record["last_entered_id"]
+            init_gate.set()
+            for _ in range(200):
+                if first_id in record.get("exited_ids", []):
+                    break
+                await asyncio.sleep(0)
+            else:
+                pytest.fail("failed abandoned start never rolled back its transport")
+            for _ in range(5):
+                await asyncio.sleep(0)
+            await adapter.stop()
+        finally:
+            loop.set_exception_handler(saved)
+
+        if sys.version_info >= (3, 14):
+            # The injected failure did reach the handler, through shield's report.
+            shielded = [
+                c for c in calls if str(c.get("message", "")).endswith("in shielded future")
+            ]
+            assert [str(c.get("exception")) for c in shielded] == [canary]
+            assert "exception in shielded future: RuntimeError" in [
+                r.getMessage()
+                for r in caplog.records
+                if r.name == "memtomem_stm.utils.loop_exceptions"
+            ]
+        texts = [
+            r.getMessage() + (logging.Formatter().formatException(r.exc_info) if r.exc_info else "")
+            for r in caplog.records
+        ]
+        assert not any(canary in t for t in texts)
+        assert canary not in capsys.readouterr().err
 
     @pytest.mark.asyncio
     async def test_cancelled_mid_reconnect_clears_flag_owner_side(self, monkeypatch):

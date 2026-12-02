@@ -3189,10 +3189,12 @@ def _file_upstream_servers(path: Path) -> dict[str, Any]:
     Deliberately raw and forgiving: this runs during ``STMConfig()``, where a
     broken file must not become a construction failure. Every diagnostic about
     the file — unknown keys, permissions, parse errors — belongs to
-    ``load_from_file_with_status``, which reads it again for real.
+    ``load_from_file_with_status``, which reads it again for real. Like that
+    read, this one refuses anything but a regular file, so a FIFO at the path
+    does not block construction.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_regular_file(path).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
@@ -3291,6 +3293,53 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
         return {"proxy": {"upstream_servers": completion}}
 
 
+#: ``(mtime, (device, inode))`` of a config file: what ``ProxyConfigLoader``
+#: compares to decide the file changed.
+ConfigFileState = tuple[float, tuple[int, int]]
+
+
+def _stat_config_file(path: Path | None) -> ConfigFileState | None:
+    """The state of *path* now, or ``None`` when there is nothing to stat."""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except _PATH_ERRORS:
+        return None
+    return st.st_mtime, (st.st_dev, st.st_ino)
+
+
+@dataclass(frozen=True)
+class ConfigFileStamp:
+    """The state of a config file, taken at one moment, for ``seed()`` (#1652).
+
+    ``seed()`` used to stat the file when it ran, which records a change that
+    landed between the load that produced the seeded config and the seed as
+    already loaded. A stamp taken around the load says what the file was when
+    that config was read.
+
+    *path* is the path under ``ProxyConfigLoader``'s anchoring rules
+    (``None`` when it cannot be expanded); *state* is ``None`` when there was
+    nothing to stat, which ``seed()`` records as "not loaded".
+    """
+
+    path: Path | None
+    state: ConfigFileState | None
+
+    @staticmethod
+    def bracket(before: ConfigFileStamp, after: ConfigFileStamp) -> ConfigFileStamp:
+        """The stamp to seed with for a load that ran between *before* and *after*.
+
+        *before* when the file did not move. Otherwise it changed while it was
+        being read, and a change undone since would leave a state equal to
+        *before* next to content the load may have read from the other side:
+        "not loaded", so the first ``get()`` reads the file again.
+        """
+        if before == after:
+            return before
+        return ConfigFileStamp(before.path, None)
+
+
 class ProxyConfigLoader:
     """mtime- and identity-based hot-reload for proxy config file.
 
@@ -3335,21 +3384,38 @@ class ProxyConfigLoader:
             # A relative path under a deleted working directory.
             return expanded
 
-    def _file_state(self) -> tuple[float, tuple[int, int]] | None:
+    def _file_state(self) -> ConfigFileState | None:
         """``(mtime, (device, inode))`` of the configured file, or ``None``."""
         if self._path is None:
             self._path = self._anchor(self._given)
-            if self._path is None:
-                return None
-        try:
-            st = self._path.stat()
-        except _PATH_ERRORS:
-            return None
-        return st.st_mtime, (st.st_dev, st.st_ino)
+        return _stat_config_file(self._path)
 
-    def seed(self, config: ProxyConfig) -> None:
+    @staticmethod
+    def stamp(path: Path) -> ConfigFileStamp:
+        """The state of *path* now, for ``seed(..., stamp=...)``.
+
+        Taken the way ``get()`` takes it, so the two cannot record different
+        things; never raises.
+        """
+        anchored = ProxyConfigLoader._anchor(path)
+        return ConfigFileStamp(anchored, _stat_config_file(anchored))
+
+    def seed(self, config: ProxyConfig, *, stamp: ConfigFileStamp | None = None) -> None:
+        """Adopt *config* as the loaded generation.
+
+        Without a *stamp* the file's state is read now, which assumes *config*
+        is as new as the file. A *stamp* of the file *config* was loaded from
+        (``stamp.path`` is this loader's path) is recorded instead, so a change
+        since that load is seen by the next ``get()`` (#1652). A stamp of
+        another path says nothing about the file this loader watches and is
+        ignored. A stamp whose path could not be expanded records "not loaded":
+        that load read nothing, and the path may expand by now.
+        """
         self._cached = config
-        state = self._file_state()
+        if stamp is None or (stamp.path is not None and stamp.path != self._path):
+            state = self._file_state()
+        else:
+            state = None if stamp.path is None else stamp.state
         if state is None:
             self._mtime, self._identity = -1.0, None
         else:
@@ -3388,11 +3454,17 @@ class ProxyConfigLoader:
             )
         mtime, identity = state
         if mtime != self._mtime or identity != self._identity or self._cached is None:
-            loaded = ProxyConfig.load_from_file(
-                self._path or self._given, env_overrides=self._env_overrides
+            # missing_ok=False: the file existed at the stat above, so a load
+            # that finds it gone must not hand back the env/default rebuild —
+            # it would be cached under the stat()ed state, and the same file
+            # coming back unchanged would read as already loaded (#1653).
+            result = ProxyConfig.load_from_file_with_status(
+                self._path or self._given,
+                env_overrides=self._env_overrides,
+                missing_ok=False,
             )
-            if loaded is not None:
-                self._cached = loaded
+            if result.config is not None:
+                self._cached = result.config
                 self._mtime = mtime
                 self._identity = identity
             else:
@@ -3400,7 +3472,10 @@ class ProxyConfigLoader:
                 # retry instead of treating the broken file as up-to-date,
                 # otherwise a fix that lands within filesystem mtime
                 # granularity (or before any other write) would be ignored.
-                logger.warning("Proxy config parse failed; keeping previous config")
+                # The same holds for a file the load found missing, which
+                # carries no error and so no warning here.
+                if result.error is not None:
+                    logger.warning("Proxy config parse failed; keeping previous config")
         # An unseeded loader whose first load failed has nothing cached, and
         # every caller does attribute access on the result — hand back a config
         # rather than None. _mtime stays unadvanced above, so the next get()

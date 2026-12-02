@@ -41,6 +41,41 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A selection-log writer no longer rotates a log that another writer has just
+  rotated while the fresh log is still below its `max_bytes`. The size was read
+  before the rotation lock and not again, so with two writers on one log that
+  stale decision could rotate the fresh log the other writer had left: with
+  `max_backups: 0` that removed a record whose write had already been reported
+  as succeeding, and with every backup slot full it evicted the oldest backup a
+  rotation early. The size is now read again under the lock (#1681).
+- A config hot reload that finds the file gone while loading it no longer replaces the running
+  config with env/default settings (issue #1653). If the file disappeared between the reload's
+  change check and the load's own check that the file exists (a symlink briefly removed, a
+  non-atomic replace), the env/default rebuild was cached under the vanished file's state, so
+  the same file coming back unchanged was not read again. The previous config is now kept
+  (#1687).
+  **Behavior change**: in that window the proxy keeps the previous config instead of switching
+  to env/default settings.
+- `mms host sync --apply` no longer deletes the registry entries imported from a
+  Cursor, Codex or Claude Desktop config that exists but cannot be read (part of
+  issue #1680). The scan read such a file as an empty one. It now reports the
+  source as not inspected (new reason `host_config_unreadable`) and keeps the
+  entry and its baseline, with or without `--force`. This covers a file that is
+  not a regular file, does not parse or is not an object, and a server
+  collection of the wrong type. A Codex user config whose servers, or trust
+  entry for the current directory, cannot be read keeps the project layer's
+  entries too. A missing config, and a readable one without the entry, follow
+  the existing matching and removal rules. A FIFO at one of these paths no
+  longer blocks `mms import` or `mms host`. Nor does a Cursor, Claude Desktop
+  or `.mcp.json` FIFO block the discovery in `mms init`,
+  `mms add --from-clients` and `mms prune`, and a FIFO `.mcp.json` makes
+  `mms init` / `mms register` refuse to write it instead of blocking. Still
+  unchanged: `~/.claude.json` (a FIFO there blocks, and a wrong-type
+  `mcpServers` reads as empty).
+  **Behavior change**: `mms import` prints a `not inspected` note for each such
+  source, and a Codex user config that parses but whose servers or trust entry
+  for the current directory are malformed no longer contributes the entries it
+  holds (neither to the scan nor to the `codex mcp list` comparison).
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
@@ -51,6 +86,66 @@ changes inline only. See the deprecation policy in
   `sync --apply` neither removes it nor re-stamps or backfills its baseline from
   another host. An unregistered name whose first definition is skipped is not
   added from a later host.
+- Selection-log rotation checks the file at `selection_telemetry.path` under
+  its lock, and moves nothing when it is not a regular file or cannot be
+  checked. A FIFO that replaced the log after the size check was renamed into
+  the newest backup slot (with `max_backups: 0`, unlinked), a directory could be
+  renamed the same way, and the event was then written to a fresh log and
+  counted as written; a non-regular file still there at the append is now
+  refused and counted as a write error. A symlink to a regular log still
+  rotates; one to a missing file is no longer moved, and the append creates its
+  target where it can. A file swapped in after the check may still be renamed or
+  unlinked (#1673).
+- A change to the proxy config file after the server's startup load but before
+  the hot-reload loader is built is now seen by the first read, as a change
+  made after startup is, instead of being ignored until the file changes again
+  (#1652). The loader recorded the file's modification time and identity as
+  they were when it was built, next to the config loaded earlier, so an edit, a
+  symlink retargeted to a file with the same modification time, a file created
+  after a start without one, or an invalid file rewritten in that window left
+  the server on its startup config. The server now takes the file's state
+  before and after the startup load and seeds the loader with the one from
+  before the load, or as not loaded when the two differ. Change detection is
+  unchanged: a change that leaves both the modification time and the identity
+  as they were is not seen, nor is one made and undone within the load itself
+  that leaves the two states equal. A file whose own `config_path` names
+  another path keeps the old behavior.
+- A failure that reaches asyncio's exception handler is now logged without its
+  text on the event loops STM runs: the stdio MCP server's, the daemon's and
+  the standalone hook's (issue #1663). asyncio's own handler put the `repr()` of
+  the failed task or future in the log message, and a task's repr ends in
+  `exception=<the exception's repr>`. That is how an upstream error's text — a
+  URL query, an argument, part of a header — could reach the log even though
+  STM's log handlers withhold traceback messages by default (#1086). Python
+  3.14's `asyncio.shield` adds a path: a shared operation that fails after its
+  waiter stopped waiting is reported there even when STM retrieved the
+  failure — for example an LTM start that fails after surfacing's timeout
+  already gave up on it. The record now names the
+  kind of report (`exception was never retrieved`, `exception in shielded
+  future`, …) and the exception in the fixed vocabulary STM errors use
+  elsewhere, at ERROR on `memtomem_stm.utils.loop_exceptions`.
+  **Behavior change**: these reports move from the `asyncio` logger to
+  `memtomem_stm.utils.loop_exceptions` and no longer carry the task, future or
+  callback `repr()`, the traceback, or the exception's message; what remains
+  is the summary other STM errors show (type name, status or error code,
+  pydantic validation error types, and the text of an STM-written
+  response-shape error). A host that mounts STM's lifespan on its own event
+  loop keeps its own handler. Not covered: in asyncio's debug mode
+  (`PYTHONASYNCIODEBUG=1`), the slow-callback warning, which asyncio logs
+  directly with the slow task's repr (for a finished task, its exception
+  included).
+- With a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*` variable set, a FIFO
+  with no writer at the proxy config path no longer blocks startup. The settings
+  parse reads the file once more on its own to complete that server, and 0.8.0
+  left that read as it was (issue #1651).
+  **Behavior change**: that read now refuses a FIFO or device already at the
+  path before opening it, and such a path contributes nothing to the override.
+  Unless another settings source supplies them, fields the environment omits
+  take their defaults, and an override without the required `prefix` fails
+  validation. A FIFO whose writer sent a config with a matching entry used to
+  supply the omitted fields, when the combined entry validated, and is now
+  refused: with no other source, a `COMMAND`-only override fails validation,
+  and one that sets `PREFIX` gets defaults instead of the FIFO's values.
 - The Toolgraph policy gateway guide's walkthrough follows the layout Toolgraph's
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a

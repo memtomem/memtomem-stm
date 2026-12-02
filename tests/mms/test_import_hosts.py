@@ -261,6 +261,8 @@ class TestDerivePrefix:
 @pytest.fixture
 def sandbox_home(tmp_path, monkeypatch):
     set_home(monkeypatch, tmp_path)
+    # Claude Desktop's path on Windows comes from APPDATA, which HOME does not cover.
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     return tmp_path
 
 
@@ -462,6 +464,71 @@ class TestScanClaudeCode:
 
         assert outcome == "(None, True)"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink and ENOTDIR")
+    def test_mcp_json_symlink_under_a_file_is_still_a_gap(self, sandbox_home, tmp_path):
+        """``ENOTDIR`` is absence for the Cursor, Codex and Desktop paths only:
+        here the link exists and its target could not be read (#1680)."""
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "regular").write_text("", encoding="utf-8")
+        (tmp_path / ".mcp.json").symlink_to(tmp_path / "regular" / "child")
+        gaps: dict[str, str] = {}
+
+        ih.scan_claude_code(tmp_path, gaps)
+
+        assert gaps == {".mcp.json (project)": "mcp_json_unreadable"}
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    @pytest.mark.parametrize(
+        "case", ["cursor", "cursor-project", "codex", "codex-project", "desktop"]
+    )
+    def test_a_fifo_host_config_is_a_gap_instead_of_blocking(self, sandbox_home, tmp_path, case):
+        """Through ``discover_with_gaps`` in a child with a timeout (#1680)."""
+        cwd = tmp_path / "repo"
+        cwd.mkdir()
+        (sandbox_home / ".codex").mkdir()
+        host, path, labels = {
+            "cursor": ("cursor", sandbox_home / ".cursor" / "mcp.json", ["Cursor (user)"]),
+            "cursor-project": ("cursor", cwd / ".cursor" / "mcp.json", ["Cursor (project)"]),
+            "codex": (
+                "codex",
+                sandbox_home / ".codex" / "config.toml",
+                ["Codex CLI", "Codex CLI (project)"],
+            ),
+            "codex-project": ("codex", cwd / ".codex" / "config.toml", ["Codex CLI (project)"]),
+            "desktop": ("claude-desktop", ih._desktop_config_path(), ["Claude Desktop"]),
+        }[case]
+        if case == "codex-project":
+            (sandbox_home / ".codex" / "config.toml").write_text(
+                f'[projects.{json.dumps(str(cwd.resolve()), ensure_ascii=False)}]\ntrust_level = "trusted"\n',
+                encoding="utf-8",
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+
+        outcome = bounded_outcome(
+            "import json, sys; from pathlib import Path\n"
+            "from memtomem_stm.mms.import_hosts import discover_with_gaps\n"
+            "print(json.dumps(discover_with_gaps(sys.argv[1], Path(sys.argv[2]))))",
+            host,
+            str(cwd),
+        )
+
+        assert json.loads(outcome) == [[], dict.fromkeys(labels, "host_config_unreadable")]
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_the_best_effort_reader_returns_on_a_fifo(self, tmp_path):
+        path = tmp_path / "mcp.json"
+        os.mkfifo(path)
+
+        outcome = bounded_outcome(
+            "import sys; from pathlib import Path\n"
+            "from memtomem_stm.mms.import_hosts import _read_json_safely\n"
+            "print(_read_json_safely(Path(sys.argv[1])))",
+            str(path),
+        )
+
+        assert outcome == "None"
+
     def test_discover_with_gaps_collects_them(self, sandbox_home, tmp_path):
         (tmp_path / ".git").mkdir()
         (sandbox_home / ".claude.json").write_text("{not json", encoding="utf-8")
@@ -558,7 +625,7 @@ class TestScanCodex:
         codex_dir = sandbox_home / ".codex"
         codex_dir.mkdir()
         (codex_dir / "config.toml").write_bytes(b"[mcp_servers]\n\xff\xfe")
-        assert ih._read_toml_safely(codex_dir / "config.toml") is None
+        assert ih._read_toml_or_gap(codex_dir / "config.toml") == (None, True)
         assert ih.scan_codex(tmp_path) == []
 
     @pytest.mark.parametrize(
@@ -573,7 +640,7 @@ class TestScanCodex:
         codex_dir = sandbox_home / ".codex"
         codex_dir.mkdir()
         (codex_dir / "config.toml").write_text(text, encoding="utf-8")
-        assert ih._read_toml_safely(codex_dir / "config.toml") is None
+        assert ih._read_toml_or_gap(codex_dir / "config.toml") == (None, True)
         assert ih.scan_codex(tmp_path) == []
         assert ih.codex_declared_names(tmp_path) == set()
 
@@ -586,7 +653,41 @@ class TestScanCodex:
             raise exc("private-canary")
 
         monkeypatch.setattr(ih.tomllib, "load", fail)
-        assert ih._read_toml_safely(path) is None
+        assert ih._read_toml_or_gap(path) == (None, True)
+
+    def test_bare_cr_toml_is_still_rejected(self, sandbox_home, tmp_path):
+        """A text read would turn the CR into a newline, and this config, which
+        TOML rejects, would parse and vouch for the project (#1680)."""
+        cwd = tmp_path / "repo"
+        self._seed_cwd_codex_files(cwd)
+        user = sandbox_home / ".codex" / "config.toml"
+        user.parent.mkdir()
+        trust = f"[projects.{json.dumps(str(cwd.resolve()), ensure_ascii=False)}]\rtrust_level = 'trusted'\r"
+        user.write_bytes(trust.encode("utf-8"))
+        gaps: dict[str, str] = {}
+
+        assert ih.scan_codex(cwd, gaps) == []
+        assert gaps == dict.fromkeys(["Codex CLI", "Codex CLI (project)"], "host_config_unreadable")
+
+        # Control: the same bytes with newlines do admit the project layer.
+        user.write_bytes(trust.replace("\r", "\n").encode("utf-8"))
+        gaps.clear()
+        assert [c.name for c in ih.scan_codex(cwd, gaps)] == ["from_project"]
+        assert gaps == {}
+
+    def test_unreadable_server_table_declares_no_names(self, sandbox_home, tmp_path):
+        """The advisory report follows the scan: a user config whose servers
+        cannot be read vouches for no project layer either."""
+        cwd = tmp_path / "repo"
+        self._seed_cwd_codex_files(cwd)
+        user = sandbox_home / ".codex" / "config.toml"
+        user.parent.mkdir()
+        trust = f'[projects.{json.dumps(str(cwd.resolve()), ensure_ascii=False)}]\ntrust_level = "trusted"\n'
+        user.write_text(trust, encoding="utf-8")
+        assert ih.codex_declared_names(cwd) == {"from_project"}
+
+        user.write_text("mcp_servers = []\n" + trust, encoding="utf-8")
+        assert ih.codex_declared_names(cwd) == set()
 
     def test_honors_codex_home(self, sandbox_home, tmp_path, monkeypatch):
         codex_home = tmp_path / "portable-codex"
@@ -705,13 +806,12 @@ class TestScanClaudeDesktop:
 class TestNonDictMcpServers:
     """Structurally-valid JSON whose ``mcpServers`` is a list/str/number is
     truthy, so an ``(config.get("mcpServers") or {})`` guard passes it
-    straight to ``.items()`` — AttributeError. The module docstring contract
-    treats unreadable configs as "no candidates (silent)"; a wrong-typed
-    ``mcpServers`` (another tool's schema, or a hand-edit) must behave like
-    missing, not crash ``mms import`` / ``mms host status`` / ``mms host
-    scan`` / ``mms host sync``. ``scan_codex`` already guards with
-    ``isinstance``; these pin the four JSON scanner sites to the same
-    behavior.
+    straight to ``.items()`` — AttributeError. Such a config
+    yields no candidates; a wrong-typed ``mcpServers``
+    (another tool's schema, or a hand-edit) must not crash ``mms import`` /
+    ``mms host status`` / ``mms host scan`` / ``mms host sync``. These pin the
+    JSON scanner sites. That the Cursor and Desktop ones also report a gap is
+    pinned through ``mms host`` in ``tests/cli/test_mms_host.py`` (#1680).
     """
 
     BAD_VALUES = pytest.mark.parametrize(

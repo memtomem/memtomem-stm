@@ -63,6 +63,7 @@ from memtomem_stm.proxy.compression import (
 from memtomem_stm.proxy.config import (
     CleaningConfig,
     CompressionStrategy,
+    ConfigFileStamp,
     EnvOverlayResult,
     ExposureProfile,
     ExtractionConfig,
@@ -1155,9 +1156,12 @@ class ProxyManager:
         env_overrides: EnvOverlayResult | dict[str, Any] | None = None,
         progressive_reads_tracker: ProgressiveReadsTracker | None = None,
         selection_log: SelectionTelemetryLog | None = None,
+        config_file_stamp: ConfigFileStamp | None = None,
     ) -> None:
         self._config_loader = ProxyConfigLoader(config.config_path, env_overrides=env_overrides)
-        self._config_loader.seed(config)
+        # The state of the file *config* was loaded from, when the caller took
+        # it around that load; without it the file is stat()ed here (#1652).
+        self._config_loader.seed(config, stamp=config_file_stamp)
         self.tracker = tracker
         self._index_engine = index_engine
         self._surfacing_engine = surfacing_engine
