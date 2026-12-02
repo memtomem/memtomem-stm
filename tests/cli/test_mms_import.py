@@ -1015,6 +1015,12 @@ def _gap_codex_home(sandbox, monkeypatch):
     return [(_CODEX_USER, "codex_home"), (_CODEX_PROJECT, "codex_home")]
 
 
+def _gap_host_config_unreadable(sandbox, monkeypatch):
+    (sandbox["home"] / ".cursor").mkdir()
+    (sandbox["home"] / ".cursor" / "mcp.json").write_text("{not json", encoding="utf-8")
+    return [("Cursor (user)", "host_config_unreadable")]
+
+
 _GAP_CASES = {
     "custom_oauth": ("claude-code", _gap_custom_oauth),
     "home": ("claude-code", _gap_home),
@@ -1024,6 +1030,7 @@ _GAP_CASES = {
     "no_key": ("claude-code", _gap_no_key),
     "mcp_json_unreadable": ("claude-code", _gap_mcp_json_unreadable),
     "codex_home": ("codex", _gap_codex_home),
+    "host_config_unreadable": ("cursor", _gap_host_config_unreadable),
 }
 
 

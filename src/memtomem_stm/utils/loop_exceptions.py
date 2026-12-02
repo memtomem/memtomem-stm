@@ -127,16 +127,17 @@ class _Detached(Exception):
     """Stands in for whatever exception is being handled while the record is logged."""
 
 
-def _emit(line: str) -> None:
-    """Log *line* with no exception of the caller's in reach of the log.
+def log_detached(log: logging.Logger, level: int, msg: str, *args: object) -> None:
+    """Log without chaining the exception being handled to a sink's error, and never raise.
 
-    asyncio calls its handler inside the ``except`` that caught a callback's
-    failure, and ``asyncio.run()`` itself may be running inside a caller's
-    ``except``. If a log sink fails, ``logging.Handler.handleError`` prints the
-    sink's error, and Python chains whatever was being handled to it as
-    ``__context__`` — so the failure this handler redacts would be printed in
-    full. Logging inside the handling of a fresh exception whose own context is
-    cut makes that chain end here.
+    If a log sink fails, ``logging.Handler.handleError`` prints the sink's
+    error (while ``logging.raiseExceptions`` is true, the default), and Python
+    chains whatever was being handled to it as ``__context__`` — so a failure a
+    caller logs only as a summary, from inside the ``except`` that caught it,
+    would be printed in full. Logging inside the handling of a fresh exception
+    whose own context is cut makes that chain end here. A log call that raises
+    is swallowed: the callers are an exception handler and threads whose
+    escaping exception is printed with its text.
     """
     try:
         raise _Detached
@@ -144,11 +145,18 @@ def _emit(line: str) -> None:
         detached.__context__ = None
         detached.__traceback__ = None
         try:
-            logger.error("%s", line)
+            log.log(level, msg, *args, stacklevel=2)
         except BaseException:
-            # A raising log call must not reach the loop: its fallback would
-            # log the raw context this handler exists to keep out.
             pass
+
+
+def _emit(line: str) -> None:
+    """Log *line* for the handler: asyncio calls it inside the ``except`` that
+    caught a callback's failure, and ``asyncio.run()`` itself may be running
+    inside a caller's ``except`` (see :func:`log_detached`). A raising log call
+    must not reach the loop: its fallback would log the raw context this
+    handler exists to keep out."""
+    log_detached(logger, logging.ERROR, "%s", line)
 
 
 def redacting_exception_handler(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:

@@ -1670,7 +1670,7 @@ Where each host config lives:
 | `codex` | `$CODEX_HOME/config.toml` plus trusted `<cwd>/.codex/config.toml` (an empty `CODEX_HOME` means `~/.codex`; one that is relative or has a `.` or `..` component skips both: `mms import` names them on stderr, and `mms host status`/`sync` report their entries as `not_inspected`) |
 | `claude-desktop` | macOS `~/Library/Application Support/Claude/...`; Windows `%APPDATA%\Claude\...`; Linux `~/.config/Claude/...` |
 
-Missing configs are silently treated as "no candidates" so `--from all` works across native Windows, macOS, Linux, and WSL2. A source STM skips for one of the reasons below is different — it may hold servers STM did not see — so `mms import` prints one `Note: <source> not inspected: <reason>.` line on stderr for each such source, ahead of any skipped-entry notes and the result, and when nothing was found it says `No MCP definitions found from --from=<host>; 1 source was not inspected.` (or `<n> sources were`) rather than asking whether the host config is in place. The reasons are the Claude Code ones listed under [Which Claude Code config STM reads](#which-claude-code-config-stm-reads) (a legacy `.config.json` counts there when it exists and also when STM cannot check whether it does, for example after a permission error), the `CODEX_HOME` case in the `codex` row above, and a `.mcp.json` that exists but is not a readable JSON object. Other skipped files get no note: Cursor, Claude Desktop and Codex configs that cannot be read are treated as missing, and an untrusted `<cwd>/.codex/config.toml` is not read.
+Missing configs are silently treated as "no candidates" so `--from all` works across native Windows, macOS, Linux, and WSL2. A source STM skips for one of the reasons below is different — it may hold servers STM did not see — so `mms import` prints one `Note: <source> not inspected: <reason>.` line on stderr for each such source, ahead of any skipped-entry notes and the result, and when nothing was found it says `No MCP definitions found from --from=<host>; 1 source was not inspected.` (or `<n> sources were`) rather than asking whether the host config is in place. The reasons are the Claude Code ones listed under [Which Claude Code config STM reads](#which-claude-code-config-stm-reads) (a legacy `.config.json` counts there when it exists and also when STM cannot check whether it does, for example after a permission error), the `CODEX_HOME` case in the `codex` row above, a `.mcp.json` that exists but is not a readable JSON object, and a Cursor, Claude Desktop or Codex config that exists but cannot be read. Such a Cursor, Claude Desktop or Codex config counts as unreadable when it is not a regular file, does not parse, is not an object, or holds an `mcpServers` / `mcp_servers` of another type (JSON `null` included); for the Codex user config, also when its `projects`, its entry for the current directory, or that entry's `trust_level` (other than `trusted`, `untrusted` or absent) cannot be read. An unreadable Codex user config skips the project config too, since it is what trusts it. An untrusted `<cwd>/.codex/config.toml` is not read and gets no note.
 
 ### Secret classification
 
@@ -1753,8 +1753,10 @@ not hold a key, is an error naming the file; it is never overwritten.
 A source the scan could not inspect is not read as empty. When STM cannot tell
 which [Claude Code config](#which-claude-code-config-stm-reads) or project
 entry is in use, or that file or `<cwd>/.mcp.json` exists but is not a readable
-JSON object, or when `CODEX_HOME` cannot be placed, a registry entry whose
-baseline came from that source is `not_inspected`. That holds even when another
+JSON object, or when `CODEX_HOME` cannot be placed, or when a Cursor, Claude
+Desktop or Codex config exists but
+[cannot be read](#mms-import--populate-the-registry-from-host-configs), a registry
+entry whose baseline came from that source is `not_inspected`. That holds even when another
 host has an entry with the same name, or the baseline cannot be compared (an
 unknown hash version, or a drift-hash key that was lost): the entry is not
 compared with the other host, and `sync --apply`, with or without `--force`,
@@ -1762,10 +1764,13 @@ neither removes it nor re-stamps its baseline. `status` shows the state with a f
 reason (`--json`: the row's `reason`, and a `not_inspected` count in
 `summary`); `scan --json` lists the skipped sources as `not_inspected:
 [{"source", "reason"}]`; `sync --json` carries the rows in `plan.not_inspected`
-and their count in `summary.not_inspected`. `reason` is one of `custom_oauth`,
+and their count in `summary.not_inspected`. For a skipped source, `reason` is one of `custom_oauth`,
 `config_dir`, `home`, `legacy_config`, `unreadable`, `codex_home`, `no_key`,
-`mcp_json_unreadable`. Other scanners still read an unreadable file as an empty
-one, as the Codex scanner does an unreadable `config.toml`.
+`mcp_json_unreadable`, `host_config_unreadable`. A missing config, and a readable
+one without the entry, are inspected, and the usual matching and baseline rules
+apply: the entry can still be `removed_at_host`. One entry of the wrong type inside
+a readable server table counts as absent. Not covered yet: in Claude Code's global config
+and `.mcp.json`, an `mcpServers` of the wrong type is read as empty.
 
 A host entry whose name, `command`, `args` or `env` holds a value that is not
 valid UTF-8 (a lone surrogate such as the JSON escape `\ud800`) cannot be
