@@ -41,6 +41,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Two feedback-store failures that nobody awaits are now logged with the
+  summary other STM errors show instead of the exception's message (issue
+  #1678). A write the caller stopped waiting for logged its exception's
+  message at DEBUG, and a failure callback that raised an `Exception` logged
+  its traceback; both are now summary lines on `memtomem_stm.surfacing.store_io`. A store
+  close that teardown handed to a background thread, because the worker was
+  still busy, let its failure escape to `threading.excepthook`, whose default
+  prints the traceback with every message in it to stderr regardless of STM's
+  log settings; it is now a WARNING with the summary. A message can quote what
+  the failing statement carried. Not covered: on Python 3.14, a write
+  abandoned on an event loop STM does not own can still be reported by that
+  loop's own exception handler.
 - A selection-log writer no longer rotates a log that another writer has just
   rotated while the fresh log is still below its `max_bytes`. The size was read
   before the rotation lock and not again, so with two writers on one log that
