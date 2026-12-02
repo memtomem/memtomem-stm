@@ -65,6 +65,7 @@ from memtomem_stm.utils import child_reaper
 from memtomem_stm.utils.anyio_shutdown import is_clean_cancel_scope_shutdown
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.local_key import LocalKeyError
+from memtomem_stm.utils.loop_exceptions import new_redacting_loop
 from memtomem_stm.daemon.protocol import (
     MAX_CONTEXT_COMPOSE_SCHEMA,
     MAX_MESSAGE_BYTES,
@@ -1137,7 +1138,7 @@ def run(config: STMConfig | None = None) -> int:
             )
         cfg = load.config
     try:
-        return asyncio.run(DaemonServer(cfg).serve())
+        return asyncio.run(DaemonServer(cfg).serve(), loop_factory=new_redacting_loop)
     except LocalKeyError as exc:
         # In the message, not the traceback: the log formatter withholds
         # exception text, and the file name is what the operator has to fix.
