@@ -3452,11 +3452,17 @@ class ProxyConfigLoader:
             )
         mtime, identity = state
         if mtime != self._mtime or identity != self._identity or self._cached is None:
-            loaded = ProxyConfig.load_from_file(
-                self._path or self._given, env_overrides=self._env_overrides
+            # missing_ok=False: the file existed at the stat above, so a load
+            # that finds it gone must not hand back the env/default rebuild —
+            # it would be cached under the stat()ed state, and the same file
+            # coming back unchanged would read as already loaded (#1653).
+            result = ProxyConfig.load_from_file_with_status(
+                self._path or self._given,
+                env_overrides=self._env_overrides,
+                missing_ok=False,
             )
-            if loaded is not None:
-                self._cached = loaded
+            if result.config is not None:
+                self._cached = result.config
                 self._mtime = mtime
                 self._identity = identity
             else:
@@ -3464,7 +3470,10 @@ class ProxyConfigLoader:
                 # retry instead of treating the broken file as up-to-date,
                 # otherwise a fix that lands within filesystem mtime
                 # granularity (or before any other write) would be ignored.
-                logger.warning("Proxy config parse failed; keeping previous config")
+                # The same holds for a file the load found missing, which
+                # carries no error and so no warning here.
+                if result.error is not None:
+                    logger.warning("Proxy config parse failed; keeping previous config")
         # An unseeded loader whose first load failed has nothing cached, and
         # every caller does attribute access on the result — hand back a config
         # rather than None. _mtime stays unadvanced above, so the next get()
