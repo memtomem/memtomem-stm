@@ -738,7 +738,26 @@ def _text_block_metadata(block: Any) -> dict[str, Any]:
 # Annotation fields that describe a block's text as a whole, so one value can
 # describe the joined text of blocks that all carry it. Opaque block ``_meta``
 # is never shared: equal values may still be block-relative (offsets, spans).
-_BLOCK_INDEPENDENT_ANNOTATIONS = frozenset({"audience", "priority", "lastModified"})
+# Python field names, in the order a block's annotations are compared.
+_BLOCK_INDEPENDENT_ANNOTATIONS = ("audience", "priority", "last_modified")
+
+
+def _block_shape_is_known(block_cls: Any, annotations_cls: Any) -> bool:
+    """Whether the two classes model exactly the fields the gate reads."""
+    return (
+        frozenset(block_cls.model_fields) == {"type", "text", "annotations", "meta"}
+        and frozenset(annotations_cls.model_fields) == set(_BLOCK_INDEPENDENT_ANNOTATIONS)
+        and not block_cls.model_computed_fields
+        and not annotations_cls.model_computed_fields
+    )
+
+
+# The same for the installed SDK, evaluated once at import from attribute reads
+# only: nothing is serialized, so the gate never dumps a block, cold or warm. A
+# field the SDK adds to either class (or computes on it) turns the merge off
+# until the allowlist is updated, instead of letting the gate join blocks that
+# differ in a field it does not read.
+_SDK_BLOCK_SHAPE_KNOWN = _block_shape_is_known(mcp_types.TextContent, mcp_types.Annotations)
 
 
 def _strictly_equal(a: Any, b: Any) -> bool:
@@ -758,33 +777,67 @@ def _strictly_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _shared_block_independent_metadata(metas: Iterable[dict[str, Any]]) -> bool:
-    """Whether every dumped text-block metadata is the same annotations-only value.
+_NOT_INDEPENDENT: Any = object()
+_UNSET: Any = object()
 
-    Values must be equal in type as well as value (``_strictly_equal``), so
-    ``True`` and ``1``, or ``1`` and ``1.0``, stay distinct; list order counts.
-    The values are the SDK's dump, not the upstream's bytes: the SDK has
-    already dropped annotation keys it does not model and coerced the ones it
-    does.
 
-    ``metas`` is read one item at a time and the first mismatch ends the
-    check, so a lazy iterable leaves the blocks after it undumped. Blocks with
-    no metadata at all compare equal (``{}``) and count as shared.
+def _independent_annotations(block: Any) -> Any:
+    """What ``block`` carries that one value could describe for a joined text.
+
+    ``None`` for a block with no annotations, a list of the allowlisted values
+    (``None`` for an unset one) for an annotated block, or ``_NOT_INDEPENDENT``
+    for anything the gate does not read: a subclass of the SDK's ``TextContent``
+    or ``Annotations`` (it can alias, compute, hide or serialize a field
+    differently), a block ``_meta``, or a field the instance retained beyond
+    the modeled ones. Nothing is copied or serialized.
+
+    A block that is not a ``TextContent`` at all carries no metadata, as
+    ``_text_block_metadata`` and every other reader in this module take it.
     """
-    first: dict[str, Any] | None = None
-    for meta in metas:
-        if not meta.keys() <= {"annotations"}:
+    if not isinstance(block, mcp_types.TextContent):
+        return None
+    if type(block) is not mcp_types.TextContent or block.meta is not None or block.model_extra:
+        return _NOT_INDEPENDENT
+    annotations = block.annotations
+    if annotations is None:
+        return None
+    if type(annotations) is not mcp_types.Annotations or annotations.model_extra:
+        return _NOT_INDEPENDENT
+    return [getattr(annotations, name) for name in _BLOCK_INDEPENDENT_ANNOTATIONS]
+
+
+def _shared_block_independent_metadata(blocks: Iterable[Any]) -> bool:
+    """Whether every text block carries the same annotations and nothing else.
+
+    Reads the SDK objects and dumps nothing, so a very large ``audience`` is
+    walked, not copied. Values must be equal in type as well as value
+    (``_strictly_equal``), so ``True`` and ``1``, or ``1`` and ``1.0``, stay
+    distinct; list order counts. They are the SDK's validated values, not the
+    upstream's bytes: the SDK has already dropped annotation keys it does not
+    model and coerced the ones it does. An unannotated block is a value of its
+    own, distinct from one whose ``Annotations`` has every field unset.
+
+    The first mismatch ends the check, so a lazy iterable leaves the blocks
+    after it unread. A subclass of the SDK's classes, a retained extra, a block
+    ``_meta`` or an SDK shape other than the one read here
+    (``_independent_annotations``, ``_SDK_BLOCK_SHAPE_KNOWN``) is not shared,
+    which can only move a response from merged to bypassed. Blocks that pass
+    those checks and all carry no annotations compare equal and count as
+    shared, and so do blocks that are not ``TextContent`` at all (upstream
+    doubles): they carry no metadata, as everywhere else in this module.
+    """
+    if not _SDK_BLOCK_SHAPE_KNOWN:
+        return False
+    first: Any = _UNSET
+    for block in blocks:
+        signature = _independent_annotations(block)
+        if signature is _NOT_INDEPENDENT:
             return False
-        annotations = meta.get("annotations", {})
-        if not isinstance(annotations, dict):
+        if first is _UNSET:
+            first = signature
+        elif not _strictly_equal(signature, first):
             return False
-        if not annotations.keys() <= _BLOCK_INDEPENDENT_ANNOTATIONS:
-            return False
-        if first is None:
-            first = meta
-        elif not _strictly_equal(meta, first):
-            return False
-    return first is not None
+    return first is not _UNSET
 
 
 # Approximate largest text block metadata a pending entry keeps for its
@@ -8627,11 +8680,12 @@ class ProxyManager:
             # result-level structuredContent or _meta, read before any
             # narrowing (either may point at a block position the join
             # removes). A block carrying _meta decides the bypass before any
-            # metadata is dumped, so its _meta is never copied; the other
-            # gates are checked next, and the comparison dumps one block at a
-            # time and stops at the first that differs. A mismatch means some
-            # block carries annotations; blocks that all carry none compare
-            # equal and take the normal path as before.
+            # annotation is read, so its _meta is never copied; the other
+            # gates are checked next, and the comparison reads each block's
+            # annotation fields without dumping or copying anything and stops
+            # at the first block that differs. A mismatch means some block
+            # carries annotations; blocks that pass the gate's shape checks and
+            # all carry none compare equal and take the normal path as before.
             if any(
                 isinstance(block, mcp_types.TextContent) and block.meta is not None
                 for block in text_blocks
@@ -8643,9 +8697,7 @@ class ProxyManager:
                 and raw_structured is None
                 and raw_meta is None
             ):
-                metadata_bypass = not _shared_block_independent_metadata(
-                    _text_block_metadata(block) for block in text_blocks
-                )
+                metadata_bypass = not _shared_block_independent_metadata(text_blocks)
             else:
                 metadata_bypass = any(_text_block_metadata(block) for block in text_blocks)
         if text_blocks and (native_bypass or metadata_bypass):
