@@ -85,7 +85,7 @@ from memtomem_stm.mms.import_hosts import (
 from memtomem_stm.mms.secrets import REDACTED_DISPLAY
 from memtomem_stm.proxy import prefixes, tool_name_budget
 from memtomem_stm.proxy.staged_status import ProbeStage, StagedProbeResult
-from memtomem_stm.utils.fileio import atomic_write_text
+from memtomem_stm.utils.fileio import atomic_write_text, read_regular_text
 from memtomem_stm.utils.redact import (
     diagnostic_url as _diagnostic_url,
     exception_summary,
@@ -1548,9 +1548,9 @@ def _write_mcp_json_for_stm(
     existing: dict[str, Any]
     if mcp_path.exists():
         try:
-            raw = mcp_path.read_text(encoding="utf-8")
+            raw = read_regular_text(mcp_path)
         except UnicodeDecodeError as exc:
-            # Not an OSError — read_text raises it from the decode step.
+            # Not an OSError — the read raises it from the decode step.
             click.echo(f"{_err('Error:')} {mcp_path} is not valid UTF-8: {exc}", err=True)
             click.echo("    Registration aborted; the file was not modified.", err=True)
             raise SystemExit(1) from exc

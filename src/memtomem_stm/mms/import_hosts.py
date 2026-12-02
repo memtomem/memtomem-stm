@@ -12,9 +12,9 @@ Hosts:
 * ``codex`` — ``$CODEX_HOME/config.toml`` plus trusted project config
 * ``claude-desktop`` — native macOS, Windows, or Linux config path
 
-Missing files are
-treated as "no candidates" (silent), and the ``mms import`` command
-prints which hosts were scanned vs found.
+Missing files are treated as "no candidates" (silent). A source that exists
+but cannot be read is reported as a gap (:data:`SOURCE_GAP_REASONS`), so that
+its entries are not read as removed at the host.
 
 This module also owns the small set of *shape-agnostic* helpers that
 were previously private to ``cli/proxy.py``:
@@ -33,7 +33,7 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
@@ -46,7 +46,7 @@ from memtomem_stm.mms.host_homes import (
     host_home_override,
 )
 from memtomem_stm.mms.secrets import Classification, classify_env
-from memtomem_stm.utils.fileio import read_regular_text
+from memtomem_stm.utils.fileio import open_regular_file, read_regular_text
 from memtomem_stm.utils.json_out import unencodable_field
 
 if TYPE_CHECKING:
@@ -156,30 +156,57 @@ def _desktop_config_path() -> Path:
     return Path("~/.config/Claude/claude_desktop_config.json").expanduser()
 
 
+# A path one of these is raised for has no file at it. The Cursor, Codex and
+# Claude Desktop scanners also read a path under a regular file as absent.
+_ABSENT = (FileNotFoundError,)
+_ABSENT_OR_UNDER_A_FILE = (FileNotFoundError, NotADirectoryError)
+
+
+def _read_json_or_gap(
+    path: Path, absent: tuple[type[OSError], ...] = _ABSENT
+) -> tuple[dict[str, Any] | None, bool]:
+    """``(data, unread)``: a missing file is ``(None, False)``, inspected and empty.
+
+    Anything else that yields no object — an I/O or decode error, invalid
+    JSON, a non-object top level — is ``(None, True)``: not inspected.
+    """
+    try:
+        # A non-regular file (a FIFO would block the open, #1349) is an
+        # ``OSError`` here, so it is reported, not read as absent.
+        raw = read_regular_text(path)
+    except absent:
+        return None, False
+    except (OSError, ValueError):
+        return None, True
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, True
+    return (data, False) if isinstance(data, dict) else (None, True)
+
+
 def _read_json_safely(path: Path) -> dict[str, Any] | None:
     """Read JSON, return None on any I/O or parse error (best-effort discovery)."""
-    try:
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError, RecursionError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _read_json_or_gap(path)[0]
 
 
-def _read_toml_safely(path: Path) -> dict[str, Any] | None:
-    """Read TOML, return None on any I/O or parse error (Codex config)."""
+def _read_toml_or_gap(path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """:func:`_read_json_or_gap` for a Codex config.
+
+    Bytes, not text: universal newlines would turn a bare CR, which TOML
+    rejects, into a newline, and a config Codex refuses could then parse and
+    vouch for a project.
+    """
     try:
-        if not path.exists():
-            return None
-        with path.open("rb") as f:
-            data = tomllib.load(f)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        # ``ValueError`` covers ``TOMLDecodeError`` (a subclass) and the
-        # plain one ``int()`` raises past its digit limit; ``tomllib``
-        # recurses per nesting level (#1285).
-        return None
-    return data if isinstance(data, dict) else None
+        with open_regular_file(path) as f:
+            return tomllib.load(f), False
+    except _ABSENT_OR_UNDER_A_FILE:
+        return None, False
+    except (OSError, ValueError, RecursionError):
+        # ``ValueError`` covers ``TOMLDecodeError`` and ``UnicodeDecodeError``
+        # (subclasses) and the plain one ``int()`` raises past its digit limit;
+        # ``tomllib`` recurses per nesting level (#1285).
+        return None, True
 
 
 def _is_self_reference(entry: dict[str, Any]) -> bool:
@@ -350,12 +377,22 @@ def _mcp_servers(config: dict[str, Any]) -> dict[str, Any]:
 
     A structurally-valid JSON whose ``mcpServers`` is a list/str/number is
     truthy, so an ``or {}`` guard would pass it straight to ``.items()`` and
-    crash the scan with an AttributeError. Wrong-typed entries follow the
-    module contract for unreadable configs — no candidates, silent — same as
-    ``scan_codex``'s ``isinstance`` guard on ``mcp_servers``.
+    crash the scan with an AttributeError. A wrong-typed value yields no
+    candidates; a caller that must tell it from an empty one uses
+    :func:`_table_or_gap`.
     """
     servers = config.get("mcpServers")
     return servers if isinstance(servers, dict) else {}
+
+
+def _table_or_gap(config: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
+    """``(table, unread)`` for ``config[key]``; a missing key is an empty table.
+
+    A value of any other type, ``null`` included, is ``({}, True)``: what it
+    was meant to hold is unknown, so it is not read as holding nothing.
+    """
+    value = config.get(key, {})
+    return (value, False) if isinstance(value, dict) else ({}, True)
 
 
 # Why a source was not inspected, keyed by the code a scanner records in its
@@ -369,28 +406,10 @@ SOURCE_GAP_REASONS: dict[str, str] = {
         "(e.g. a linked worktree, a submodule or a symlinked .git)"
     ),
     "mcp_json_unreadable": ".mcp.json in this directory could not be read as a JSON object",
+    "host_config_unreadable": (
+        "a config file that decides its entries, or a section of one, could not be read"
+    ),
 }
-
-
-def _read_json_or_gap(path: Path) -> tuple[dict[str, Any] | None, bool]:
-    """``(data, unread)``: a missing file is ``(None, False)``, inspected and empty.
-
-    Anything else that yields no object — an I/O or decode error, invalid
-    JSON, a non-object top level — is ``(None, True)``: not inspected.
-    """
-    try:
-        # A non-regular file (a FIFO would block the open, #1349) is an
-        # ``OSError`` here, so it is reported, not read as absent.
-        raw = read_regular_text(path)
-    except FileNotFoundError:
-        return None, False
-    except (OSError, ValueError):
-        return None, True
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
-        return None, True
-    return (data, False) if isinstance(data, dict) else (None, True)
 
 
 def scan_claude_code(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]:
@@ -448,29 +467,56 @@ def scan_claude_code(cwd: Path, gaps: dict[str, str] | None = None) -> list[Impo
     return candidates
 
 
-def scan_cursor(cwd: Path) -> list[ImportCandidate]:
-    """Scan ``~/.cursor/mcp.json`` (user) and ``<cwd>/.cursor/mcp.json`` (project)."""
-    candidates: list[ImportCandidate] = []
-
-    for path, label, repo_local in [
-        (Path("~/.cursor/mcp.json").expanduser(), "Cursor (user)", False),
-        (cwd / ".cursor" / "mcp.json", "Cursor (project)", True),
-    ]:
-        config = _read_json_safely(path)
-        if not config:
+def _scan_json_file(
+    path: Path, label: str, gaps: dict[str, str] | None, *, is_repo_local: bool = False
+) -> list[ImportCandidate]:
+    """Candidates of one Cursor-shaped JSON config, or a gap for ``label`` (#1680)."""
+    config, unread = _read_json_or_gap(path, _ABSENT_OR_UNDER_A_FILE)
+    servers, bad_table = _table_or_gap(config or {}, "mcpServers")
+    if unread or bad_table:
+        if gaps is not None:
+            gaps[label] = "host_config_unreadable"
+        return []
+    out: list[ImportCandidate] = []
+    for name, raw in servers.items():
+        if not isinstance(raw, dict):
             continue
-        for name, raw in _mcp_servers(config).items():
-            if not isinstance(raw, dict):
-                continue
-            cand = _wrap(name, raw, label, is_repo_local=repo_local)
-            if cand:
-                candidates.append(cand)
+        cand = _wrap(name, raw, label, is_repo_local=is_repo_local)
+        if cand:
+            out.append(cand)
+    return out
 
-    return candidates
+
+def scan_cursor(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]:
+    """Scan ``~/.cursor/mcp.json`` (user) and ``<cwd>/.cursor/mcp.json`` (project).
+
+    Each file that exists but cannot be read is recorded in ``gaps``.
+    """
+    user = Path("~/.cursor/mcp.json").expanduser()
+    project = cwd / ".cursor" / "mcp.json"
+    return [
+        *_scan_json_file(user, "Cursor (user)", gaps),
+        *_scan_json_file(project, "Cursor (project)", gaps, is_repo_local=True),
+    ]
 
 
 _CODEX_USER_LABEL = "Codex CLI"
 _CODEX_PROJECT_LABEL = "Codex CLI (project)"
+
+
+def _codex_project_trusted(config: dict[str, Any], cwd: Path) -> bool | None:
+    """Whether a Codex user config trusts ``cwd``; ``None`` when that is malformed.
+
+    ``False`` for a missing entry or level and for ``"untrusted"``. ``None`` for
+    any other level, or an entry or ``projects`` that is not a table; Codex
+    0.172.0 fails to load the ones tried (an unknown string, a list, an integer).
+    """
+    projects, bad_projects = _table_or_gap(config, "projects")
+    project, bad_project = _table_or_gap(projects, str(cwd.resolve()))
+    level = project.get("trust_level", "untrusted")
+    if bad_projects or bad_project or level not in ("trusted", "untrusted"):
+        return None
+    return level == "trusted"
 
 
 def _codex_config_sources(
@@ -478,56 +524,57 @@ def _codex_config_sources(
 ) -> list[tuple[dict[str, Any], str, bool]]:
     """Share the file scan's layers and trust boundary with advisory reports.
 
-    When STM cannot tell where ``CODEX_HOME`` points, neither layer is read:
-    the project layer is admitted by a trust entry in the user layer. Both
-    labels then go in ``gaps``, so no entry imported from either is read as
-    removed at the host.
+    Returns each readable layer's ``mcp_servers`` table. The project layer is
+    admitted by a trust entry in the user layer, so when STM cannot tell where
+    ``CODEX_HOME`` points, or cannot read the user config's servers or its
+    trust entry for ``cwd`` (#1680), neither layer is read and both labels go
+    in ``gaps``: no entry imported from either is read as removed at the host.
+    An unreadable project config is a gap for its own label only.
     """
+    sink: dict[str, str] = gaps if gaps is not None else {}
     codex_home = host_home_override("codex")
     if codex_home is None:
         codex_home = Path("~/.codex").expanduser()
     elif isinstance(codex_home, HostHomeUnknown):
-        if gaps is not None:
-            gaps[_CODEX_USER_LABEL] = codex_home.code
-            gaps[_CODEX_PROJECT_LABEL] = codex_home.code
+        sink[_CODEX_USER_LABEL] = codex_home.code
+        sink[_CODEX_PROJECT_LABEL] = codex_home.code
         return []
-    config = _read_toml_safely(codex_home / "config.toml") or {}
-    sources = [(config, _CODEX_USER_LABEL, False)]
-    projects = config.get("projects") or {}
-    project = projects.get(str(cwd.resolve()), {}) if isinstance(projects, dict) else {}
-    trusted = isinstance(project, dict) and project.get("trust_level") == "trusted"
+    config, unread = _read_toml_or_gap(codex_home / "config.toml")
+    servers, bad_servers = _table_or_gap(config or {}, "mcp_servers")
+    trusted = _codex_project_trusted(config or {}, cwd)
+    if unread or bad_servers or trusted is None:
+        sink[_CODEX_USER_LABEL] = "host_config_unreadable"
+        sink[_CODEX_PROJECT_LABEL] = "host_config_unreadable"
+        return []
+    sources = [(servers, _CODEX_USER_LABEL, False)]
     if trusted:
-        sources.append(
-            (
-                _read_toml_safely(cwd / ".codex" / "config.toml") or {},
-                _CODEX_PROJECT_LABEL,
-                True,
-            )
-        )
+        project, unread = _read_toml_or_gap(cwd / ".codex" / "config.toml")
+        servers, bad_servers = _table_or_gap(project or {}, "mcp_servers")
+        if unread or bad_servers:
+            sink[_CODEX_PROJECT_LABEL] = "host_config_unreadable"
+        else:
+            sources.append((servers, _CODEX_PROJECT_LABEL, True))
     return sources
 
 
 def codex_declared_names(cwd: Path) -> set[str]:
     """Names declared in scanned files, including entries STM cannot import."""
     names: set[str] = set()
-    for source, _, _ in _codex_config_sources(cwd):
-        servers = source.get("mcp_servers")
-        if isinstance(servers, dict):
-            names.update(servers)
+    for servers, _, _ in _codex_config_sources(cwd):
+        names.update(servers)
     return names
 
 
 def scan_codex(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]:
     """Scan CODEX_HOME and the current project's config when it is trusted.
 
-    Sources skipped because ``CODEX_HOME`` cannot be placed are recorded in
-    ``gaps`` (see :func:`_codex_config_sources`).
+    A layer that could not be read, and both layers when ``CODEX_HOME``
+    cannot be placed, are recorded in ``gaps`` (see
+    :func:`_codex_config_sources`). A project layer that is not trusted is
+    not read and is not a gap.
     """
     out: list[ImportCandidate] = []
-    for source, label, repo_local in _codex_config_sources(cwd, gaps):
-        servers = source.get("mcp_servers") or {}
-        if not isinstance(servers, dict):
-            continue
+    for servers, label, repo_local in _codex_config_sources(cwd, gaps):
         for name, raw in servers.items():
             if not isinstance(raw, dict):
                 continue
@@ -537,32 +584,24 @@ def scan_codex(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCand
     return out
 
 
-def scan_claude_desktop(cwd: Path) -> list[ImportCandidate]:
-    """Scan Claude Desktop's platform-native config path."""
-    config = _read_json_safely(_desktop_config_path())
-    if not config:
-        return []
-    out: list[ImportCandidate] = []
-    for name, raw in _mcp_servers(config).items():
-        if not isinstance(raw, dict):
-            continue
-        cand = _wrap(name, raw, "Claude Desktop")
-        if cand:
-            out.append(cand)
-    return out
+def scan_claude_desktop(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]:
+    """Scan Claude Desktop's platform-native config path.
+
+    A file that exists but cannot be read is recorded in ``gaps``.
+    """
+    return _scan_json_file(_desktop_config_path(), "Claude Desktop", gaps)
 
 
-_HOST_SCANNERS: dict[HostId, "_HostScanner"] = {
+class _HostScanner(Protocol):
+    def __call__(self, cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]: ...
+
+
+_HOST_SCANNERS: dict[HostId, _HostScanner] = {
     "claude-code": scan_claude_code,
     "cursor": scan_cursor,
     "codex": scan_codex,
     "claude-desktop": scan_claude_desktop,
 }
-
-# Type alias — declared after the dict so callers see the canonical shape.
-from typing import Callable  # noqa: E402
-
-_HostScanner = Callable[[Path], list[ImportCandidate]]
 
 
 def partition_encodable(
@@ -629,9 +668,9 @@ def discover_with_gaps(
 ) -> tuple[list[ImportCandidate], dict[str, str]]:
     """:func:`discover`, plus ``{source_label: reason}`` for sources not inspected.
 
-    The Claude Code scanner (#1271) and the Codex scanner (an unplaceable
-    ``CODEX_HOME``) report gaps; the others still read an unreadable file as
-    an empty one.
+    Every scanner reports a config that exists but cannot be read (#1271,
+    #1680), and a source STM cannot place. An entry of the wrong type inside a
+    readable server table is skipped, not a gap.
     """
     hosts = list(ALL_HOSTS) if host == "all" else [host]
     gaps: dict[str, str] = {}
@@ -640,10 +679,5 @@ def discover_with_gaps(
         scanner = _HOST_SCANNERS.get(h)
         if scanner is None:
             raise ValueError(f"Unknown host '{host}'. Valid: {', '.join(ALL_HOSTS)}, all")
-        if scanner is scan_claude_code:
-            out.extend(scan_claude_code(cwd, gaps))
-        elif scanner is scan_codex:
-            out.extend(scan_codex(cwd, gaps))
-        else:
-            out.extend(scanner(cwd))
+        out.extend(scanner(cwd, gaps))
     return out, gaps
