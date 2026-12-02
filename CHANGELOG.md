@@ -73,10 +73,9 @@ changes inline only. See the deprecation policy in
   unchanged: `~/.claude.json` (a FIFO there blocks, and a wrong-type
   `mcpServers` reads as empty).
   **Behavior change**: `mms import` prints a `not inspected` note for each such
-  source, and a Codex user config that does not parse, or whose servers or
-  trust entry for the current directory are malformed, no longer contributes
-  the entries that did parse (neither to the scan nor to the `codex mcp list`
-  comparison).
+  source, and a Codex user config that parses but whose servers or trust entry
+  for the current directory are malformed no longer contributes the entries it
+  holds (neither to the scan nor to the `codex mcp list` comparison).
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
