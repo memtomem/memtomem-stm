@@ -16,10 +16,11 @@ observed both at the settings parse and after the lifespan's file merge.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
-from helpers import set_home
+from helpers import bounded_outcome, set_home
 from pydantic import ValidationError
 
 from memtomem_stm.config import STMConfig, stm_config_for_cli
@@ -288,6 +289,34 @@ class TestIncompleteEnvServerStillFailsLoudly:
         )
 
 
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+# Both config steps startup takes, in a child that can be killed: each one reads
+# the FIFO, so either regressing to a blocking open must not hang the suite.
+_STARTUP_STEPS_ON_A_FIFO = """
+import json
+from pydantic import ValidationError
+from memtomem_stm.config import STMConfig
+from memtomem_stm.proxy.config import collect_proxy_env_overrides
+from memtomem_stm.server import _apply_proxy_file_config
+
+def fake(config):
+    server = config.proxy.upstream_servers["fake"]
+    return [server.prefix, server.command]
+
+try:
+    config = STMConfig()
+except ValidationError as exc:
+    first = exc.errors()[0]
+    print(json.dumps({"invalid": [first["type"], list(first["loc"])]}))
+else:
+    parsed = fake(config)
+    error = _apply_proxy_file_config(config, collect_proxy_env_overrides())
+    print(json.dumps({"parsed": parsed, "error": error, "merged": fake(config)}))
+"""
+
+
 class TestCompletionSourceIsInert:
     """Failure modes of the completion all resolve to "contribute nothing",
     leaving the pre-#835 behavior rather than a new way for a config to break."""
@@ -313,9 +342,8 @@ class TestCompletionSourceIsInert:
         ], shape
 
     def test_a_directory_in_place_of_the_file_contributes_nothing(self, tmp_path, monkeypatch):
-        """``read_text`` on a directory raises ``IsADirectoryError`` on POSIX and
-        ``PermissionError`` on Windows — both are ``OSError``, which is why the
-        guard catches the base class."""
+        """A directory is refused as not a regular file, an ``OSError`` like any
+        other failed read of the file."""
         path = tmp_path / "stm_proxy.json"
         path.mkdir()
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
@@ -325,6 +353,41 @@ class TestCompletionSourceIsInert:
             STMConfig()
 
         assert caught.value.errors()[0]["type"] == "missing"
+
+    @_needs_fifo
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [
+            (
+                {"PREFIX": "ev", "COMMAND": "env-server"},
+                {
+                    "parsed": ["ev", "env-server"],
+                    "error": "OSError",
+                    "merged": ["ev", "env-server"],
+                },
+            ),
+            (
+                {"PREFIX": "ev"},
+                {"parsed": ["ev", ""], "error": "OSError", "merged": ["ev", ""]},
+            ),
+            (
+                {"COMMAND": "env-server"},
+                {"invalid": ["missing", ["proxy", "upstream_servers", "fake", "prefix"]]},
+            ),
+        ],
+        ids=["prefix-and-command", "prefix-only", "command-only"],
+    )
+    def test_a_fifo_in_place_of_the_file_contributes_nothing(self, tmp_path, env, expected):
+        """#1651: a FIFO with no writer held ``STMConfig()`` in ``open()``."""
+        path = tmp_path / "stm_proxy.json"
+        os.mkfifo(path)
+        child_env = {"MEMTOMEM_STM_PROXY__CONFIG_PATH": str(path)}
+        for field, value in env.items():
+            child_env[f"MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__{field}"] = value
+
+        outcome = bounded_outcome(_STARTUP_STEPS_ON_A_FIFO, env=child_env)
+
+        assert json.loads(outcome) == expected
 
     def test_explicit_proxy_argument_wins_wholesale(self, tmp_path, monkeypatch):
         """An explicit ``proxy=`` object replaces the field, so there is no env

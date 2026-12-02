@@ -134,6 +134,18 @@ changes inline only. See the deprecation policy in
   (`PYTHONASYNCIODEBUG=1`), the slow-callback warning, which asyncio logs
   directly with the slow task's repr (for a finished task, its exception
   included).
+- With a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*` variable set, a FIFO
+  with no writer at the proxy config path no longer blocks startup. The settings
+  parse reads the file once more on its own to complete that server, and 0.8.0
+  left that read as it was (issue #1651).
+  **Behavior change**: that read now refuses a FIFO or device already at the
+  path before opening it, and such a path contributes nothing to the override.
+  Unless another settings source supplies them, fields the environment omits
+  take their defaults, and an override without the required `prefix` fails
+  validation. A FIFO whose writer sent a config with a matching entry used to
+  supply the omitted fields, when the combined entry validated, and is now
+  refused: with no other source, a `COMMAND`-only override fails validation,
+  and one that sets `PREFIX` gets defaults instead of the FIFO's values.
 
 ## [0.8.0] — 2026-12-01
 
