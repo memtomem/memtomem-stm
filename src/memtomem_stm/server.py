@@ -280,8 +280,10 @@ def _daemon_basis_config(config: STMConfig) -> STMConfig:
     ``daemon`` and ``data_dir``, never ``proxy``; and the file load replaces
     ``config.proxy`` rather than changing it in place. Copying ``proxy`` is
     what failed: an upstream's ``origin.original`` is free-form, any depth
-    validates, and ``copy.deepcopy`` raised ``RecursionError`` on one from the
-    environment (#1621). ``copy.deepcopy`` rather than ``model_copy(update=…)``
+    validates, and ``copy.deepcopy`` raised ``RecursionError`` on a deep one
+    that reached ``STMConfig()`` — set in the environment, or in the file when
+    the environment overrides another field of that server (#1621).
+    ``copy.deepcopy`` rather than ``model_copy(update=…)``
     so the snapshot keeps ``model_fields_set`` as the full copy did.
     """
     return copy.deepcopy(config, {id(config.proxy): config.proxy})
