@@ -20,7 +20,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import anyio
 import pytest
 
 from memtomem_stm.cli.host_runtime import HostRuntimePolicy, hook_flags_scope
@@ -89,9 +88,9 @@ def _restore_root_logging() -> Iterator[None]:
 
 
 def _run_main(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """``server.main()`` with ``mcp.run`` standing in by entering the real
-    lifespan under ``anyio.run``. Returns the startup build and the
-    lifespan's."""
+    """``server.main()`` with ``mcp.run_stdio_async`` standing in by entering
+    the real lifespan under the production runner. Returns the startup build
+    and the lifespan's."""
     from memtomem_stm import server
 
     seen: dict[str, Any] = {}
@@ -104,7 +103,7 @@ def _run_main(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             seen["lifespan"] = ctx.config
 
     monkeypatch.setattr(server, "configure_server_logging", capture_logging)
-    monkeypatch.setattr(server.mcp, "run", lambda: anyio.run(drive))
+    monkeypatch.setattr(server.mcp, "run_stdio_async", drive)
     server.main()
     return seen
 
@@ -230,7 +229,11 @@ def test_a_channel_the_registration_did_not_write_stops_the_server(
 
     registration_env.setenv(CHANNEL, raw)
     ran: list[bool] = []
-    registration_env.setattr(server.mcp, "run", lambda: ran.append(True))
+
+    async def serve() -> None:
+        ran.append(True)
+
+    registration_env.setattr(server.mcp, "run_stdio_async", serve)
 
     with pytest.raises(SystemExit) as exit_:
         server.main()
@@ -262,7 +265,11 @@ def test_a_rejected_channel_value_names_the_channel_and_its_key(
     registration_env.setenv(CHANNEL, json.dumps(flags))
     # A value validation let through must not reach the real stdio transport.
     ran: list[bool] = []
-    registration_env.setattr(server.mcp, "run", lambda: ran.append(True))
+
+    async def serve() -> None:
+        ran.append(True)
+
+    registration_env.setattr(server.mcp, "run_stdio_async", serve)
 
     with pytest.raises(SystemExit) as exit_:
         server.main()

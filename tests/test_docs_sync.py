@@ -418,6 +418,7 @@ _PROXY_MANAGER_EXPECTED_KWARGS = frozenset(
         "env_overrides",
         "progressive_reads_tracker",
         "selection_log",
+        "config_file_stamp",
     }
 )
 
