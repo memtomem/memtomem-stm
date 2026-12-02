@@ -36,6 +36,8 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, TypeVar
 
+from memtomem_stm.utils.loop_exceptions import log_detached
+from memtomem_stm.utils.redact import exception_summary
 from memtomem_stm.utils.sqlite_tuning import BUSY_TIMEOUT_MS
 
 logger = logging.getLogger(__name__)
@@ -157,9 +159,49 @@ async def close_store_on_worker(
         # having to wait for it.
         logger.debug("Feedback store close still queued behind an in-flight write")
         shutdown_worker()
-        threading.Thread(target=close, name=f"{_EXECUTOR_THREAD_PREFIX}-close", daemon=True).start()
+        threading.Thread(
+            target=_close_detached,
+            args=(close,),
+            name=f"{_EXECUTOR_THREAD_PREFIX}-close",
+            daemon=True,
+        ).start()
     else:
         shutdown_worker()
+
+
+_UNSUMMARIZED = "an exception that could not be summarized"
+
+
+def _summary(exc: BaseException) -> str:
+    """:func:`exception_summary`, or a fixed line when summarizing fails.
+
+    The fallback is a literal rather than the type's name: a metaclass can make
+    reading ``__name__`` raise too.
+    """
+    try:
+        return exception_summary(exc)
+    except BaseException:
+        return _UNSUMMARIZED
+
+
+def _close_detached(close: Callable[[], None]) -> None:
+    """Run a handed-off close, logging its failure as a summary.
+
+    An exception escaping a thread goes to ``threading.excepthook``, whose
+    default prints the traceback with every message in it to stderr — the text
+    of a SQLite error or of whatever the closer wraps. ``BaseException`` because a
+    group that mixes a cancellation with a real failure is not an
+    ``Exception``, and the hook would print the failure's message.
+    """
+    try:
+        close()
+    except BaseException as exc:
+        log_detached(
+            logger,
+            logging.WARNING,
+            "Feedback store close failed on its fallback thread: %s",
+            _summary(exc),
+        )
 
 
 def shutdown_worker(*, wait: bool = False) -> None:
@@ -253,8 +295,9 @@ async def await_store_write(
     try:
         return await asyncio.wait_for(asyncio.shield(future), timeout=budget)
     except (asyncio.CancelledError, asyncio.TimeoutError):
-        # Consume whatever it ends up doing so asyncio does not report an
-        # orphaned exception from a write nobody is waiting for any more.
+        # Retrieve whatever it ends up raising, so asyncio does not report it as
+        # a never-retrieved exception. On Python 3.14 the cancelled shield can
+        # still report a late failure to the loop's exception handler.
         future.add_done_callback(
             functools.partial(_consume_abandoned_write, on_failure=on_abandoned_failure)
         )
@@ -268,9 +311,18 @@ def _consume_abandoned_write(
         return
     exc = future.exception()
     if exc is not None:
-        logger.debug("Abandoned feedback-store write failed: %s", exc)
+        # The summary, not the exception: its message can quote the row's
+        # values or a path (#1678).
+        log_detached(
+            logger, logging.DEBUG, "Abandoned feedback-store write failed: %s", _summary(exc)
+        )
         if on_failure is not None:
             try:
                 on_failure()
-            except Exception:
-                logger.debug("Abandoned-write failure callback raised", exc_info=True)
+            except Exception as callback_exc:
+                log_detached(
+                    logger,
+                    logging.DEBUG,
+                    "Abandoned-write failure callback raised: %s",
+                    _summary(callback_exc),
+                )
