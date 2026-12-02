@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
@@ -270,6 +271,22 @@ def _apply_proxy_file_config(
     return result.error
 
 
+def _daemon_basis_config(config: STMConfig) -> STMConfig:
+    """Snapshot of *config* for daemon discovery, taken before the file load.
+
+    Everything is deep-copied except ``proxy``, which the copy shares (the memo
+    maps it to itself). The daemon side — ``DaemonLtmAdapter``,
+    ``config_fingerprint``, ``request_spawn`` — reads ``surfacing``, ``hook``,
+    ``daemon`` and ``data_dir``, never ``proxy``; and the file load replaces
+    ``config.proxy`` rather than changing it in place. Copying ``proxy`` is
+    what failed: an upstream's ``origin.original`` is free-form, any depth
+    validates, and ``copy.deepcopy`` raised ``RecursionError`` on one from the
+    environment (#1621). ``copy.deepcopy`` rather than ``model_copy(update=…)``
+    so the snapshot keeps ``model_fields_set`` as the full copy did.
+    """
+    return copy.deepcopy(config, {id(config.proxy): config.proxy})
+
+
 def _build_ltm_adapter(config: STMConfig, daemon_config: STMConfig) -> Any:
     """Select the standalone surfacing route before lifespan warm-up."""
     if config.surfacing.use_daemon is True:
@@ -354,7 +371,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
     # detached daemon loads. The proxy file may later propagate a file-only
     # consumer_model into surfacing; using that mutated config for discovery
     # would create a fingerprint the detached process can never publish.
-    daemon_config = config.model_copy(deep=True)
+    daemon_config = _daemon_basis_config(config)
     proxy_env_overrides = collect_proxy_env_overrides()
     # The file's state around the load, for the hot-reload loader seeded far
     # below: it must see an edit made after this read, not record it as loaded

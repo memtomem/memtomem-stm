@@ -41,6 +41,25 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- An upstream whose `origin.original` (the host entry an import recorded) is
+  nested very deeply no longer ends `mms list` in a traceback, nor the
+  server's startup copy of its config for daemon discovery (issue #1621).
+  `original` is free-form, so any depth validates.
+  `mms list` and `mms list --json` dumped the validated entries for the table
+  and failed with `ValueError: Maximum serialization depth exceeded` and an
+  empty stdout, from the config file alone (reproduced at 300 levels; 250
+  listed). The server copies its config for daemon discovery before it reads
+  the proxy file, and that copy raised `RecursionError` when `original` reached
+  the settings build: set in the environment (reproduced at 600 levels and
+  deeper), or in the file when the environment overrides another field of that
+  server (reproduced at 700 levels), on Python 3.12 and 3.14. The table now
+  leaves `original` out, as `--json` already did, and the copy shares the
+  `proxy` section, which daemon discovery never reads. The server test for this
+  runs the startup with the proxy disabled; a startup that connects upstreams
+  was not exercised. Still unguarded: the settings library's own merge of
+  a very long variable name with an `_env_file=` argument, and its debug
+  logging under `PYDANTIC_SETTINGS_DEBUG=1`, which no `mms` command or the
+  server passes or sets.
 - Two feedback-store failures that nobody awaits are now logged with the
   summary other STM errors show instead of the exception's message (issue
   #1678). A write the caller stopped waiting for logged its exception's
