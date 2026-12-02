@@ -8684,8 +8684,10 @@ class ProxyManager:
             # gates are checked next, and the comparison reads each block's
             # annotation fields without dumping or copying anything and stops
             # at the first block that differs. A mismatch means some block
-            # carries annotations; blocks that pass the gate's shape checks and
-            # all carry none compare equal and take the normal path as before.
+            # carries annotations the others do not, or a shape the gate does
+            # not read (a subclass, a retained extra); blocks that pass the
+            # gate's shape checks and all carry none compare equal and take the
+            # normal path as before.
             if any(
                 isinstance(block, mcp_types.TextContent) and block.meta is not None
                 for block in text_blocks
