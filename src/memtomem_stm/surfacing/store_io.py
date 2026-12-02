@@ -223,7 +223,9 @@ async def close_store_on_worker(
         # a late failure to the loop's exception handler. This future never
         # carries an exception anyway.
         done, _ = await asyncio.wait({closer.finished}, timeout=timeout)
-    except asyncio.CancelledError:
+    except BaseException:
+        # Cancellation, or anything else unwinding the wait (an interrupt, the
+        # coroutine being closed): the caller is gone either way.
         closer.detach()
         raise
     if not done:
@@ -457,7 +459,9 @@ async def await_store_write(
         # its inner future's late failure to the loop's exception handler, even
         # once that failure has been retrieved (#1695). asyncio.wait cancels
         # nothing, so it keeps the write without a shield.
-        # A budget of zero or less decides at once, as wait_for did.
+        # A budget of zero or less times a pending write out at once. wait_for
+        # yielded once first, so a cancellation already queued could win
+        # there; here the TimeoutError does.
         if budget <= 0 and not future.done():
             raise TimeoutError
         done, _ = await asyncio.wait({future}, timeout=max(budget, 0))

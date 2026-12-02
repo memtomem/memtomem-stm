@@ -582,9 +582,48 @@ async def test_a_job_queued_before_the_teardown_is_not_split_by_the_close(
         later.result(timeout=WATCHDOG)
     except CancelledError:
         pass
+    _join(close_threads)
 
     assert order[:3] == ["first", "second", "close"]
     assert later.cancelled() or order == ["first", "second", "close", "later"]
+
+
+class _InterruptedWait:
+    """``store_io``'s view of ``asyncio``, whose ``wait`` is interrupted once
+    the close has started."""
+
+    def __init__(self, started: threading.Event) -> None:
+        self._started = started
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    async def wait(self, fs: Any, *, timeout: float | None = None) -> Any:
+        await _until(self._started.is_set, "the close to start")
+        raise _Interrupt
+
+
+async def test_a_wait_interrupted_by_something_other_than_cancellation_still_reports(
+    caplog: pytest.LogCaptureFixture,
+    close_threads: list[threading.Thread],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _start_worker()
+    release = threading.Event()
+    close = _Close(release=release, raise_first=RuntimeError(CANARY))
+    with monkeypatch.context() as patch, caplog.at_level(logging.DEBUG, logger=LOGGER):
+        patch.setattr(store_io, "asyncio", _InterruptedWait(close.entered))
+        try:
+            with pytest.raises(_Interrupt):
+                await close_store_on_worker(close, timeout=WATCHDOG)
+        finally:
+            release.set()
+        assert close.finished.wait(timeout=WATCHDOG)
+        _join(close_threads)
+        await _until(lambda: _warnings(caplog), "the failure's warning")
+
+    assert [r.getMessage() for r in _warnings(caplog)] == [FAILED]
+    assert not _leaks(caplog)
 
 
 async def test_an_interrupted_submit_still_lets_the_close_run(
