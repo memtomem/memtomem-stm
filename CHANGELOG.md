@@ -68,6 +68,26 @@ changes inline only. See the deprecation policy in
   (#1687).
   **Behavior change**: in that window the proxy keeps the previous config instead of switching
   to env/default settings.
+- `mms host sync --apply` no longer deletes the registry entries imported from a
+  Cursor, Codex or Claude Desktop config that exists but cannot be read (part of
+  issue #1680). The scan read such a file as an empty one. It now reports the
+  source as not inspected (new reason `host_config_unreadable`) and keeps the
+  entry and its baseline, with or without `--force`. This covers a file that is
+  not a regular file, does not parse or is not an object, and a server
+  collection of the wrong type. A Codex user config whose servers, or trust
+  entry for the current directory, cannot be read keeps the project layer's
+  entries too. A missing config, and a readable one without the entry, follow
+  the existing matching and removal rules. A FIFO at one of these paths no
+  longer blocks `mms import` or `mms host`. Nor does a Cursor, Claude Desktop
+  or `.mcp.json` FIFO block the discovery in `mms init`,
+  `mms add --from-clients` and `mms prune`, and a FIFO `.mcp.json` makes
+  `mms init` / `mms register` refuse to write it instead of blocking. Still
+  unchanged: `~/.claude.json` (a FIFO there blocks, and a wrong-type
+  `mcpServers` reads as empty).
+  **Behavior change**: `mms import` prints a `not inspected` note for each such
+  source, and a Codex user config that parses but whose servers or trust entry
+  for the current directory are malformed no longer contributes the entries it
+  holds (neither to the scan nor to the `codex mcp list` comparison).
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
@@ -126,6 +146,18 @@ changes inline only. See the deprecation policy in
   (`PYTHONASYNCIODEBUG=1`), the slow-callback warning, which asyncio logs
   directly with the slow task's repr (for a finished task, its exception
   included).
+- With a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*` variable set, a FIFO
+  with no writer at the proxy config path no longer blocks startup. The settings
+  parse reads the file once more on its own to complete that server, and 0.8.0
+  left that read as it was (issue #1651).
+  **Behavior change**: that read now refuses a FIFO or device already at the
+  path before opening it, and such a path contributes nothing to the override.
+  Unless another settings source supplies them, fields the environment omits
+  take their defaults, and an override without the required `prefix` fails
+  validation. A FIFO whose writer sent a config with a matching entry used to
+  supply the omitted fields, when the combined entry validated, and is now
+  refused: with no other source, a `COMMAND`-only override fails validation,
+  and one that sets `PREFIX` gets defaults instead of the FIFO's values.
 
 ## [0.8.0] — 2026-12-01
 
