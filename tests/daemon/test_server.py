@@ -1661,6 +1661,82 @@ async def test_teardown_sweeps_leaked_child_on_normal_stop_return(
     assert killed == [{222}]
 
 
+async def test_teardown_sweeps_after_a_stop_whose_owner_keeps_unwinding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #1612: the LTM owner's close stays pending even after ``stop()``
+    # cancels it (an anyio exit that keeps joining). ``stop()`` must return
+    # within its timeout plus grace so the sweep runs then, not when the
+    # watchdog fires.
+    from unittest.mock import MagicMock
+
+    from memtomem_stm.surfacing import mcp_client
+    from memtomem_stm.surfacing.mcp_client import McpClientSearchAdapter
+
+    release = asyncio.Event()
+    closing = asyncio.Event()
+
+    class StubbornTransport:
+        async def __aenter__(self):
+            return (MagicMock(), MagicMock())
+
+        async def __aexit__(self, *_exc_info):
+            closing.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+            return None
+
+    class Session:
+        def __init__(self, *_a, **_k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc_info):
+            return None
+
+        async def initialize(self):
+            return None
+
+    timeout, grace = 0.1, 0.3
+    monkeypatch.setattr(mcp_client, "stdio_client", lambda _params: StubbornTransport())
+    monkeypatch.setattr(mcp_client, "ClientSession", Session)
+    monkeypatch.setattr(McpClientSearchAdapter, "_STOP_TIMEOUT_SECONDS", timeout)
+    monkeypatch.setattr(McpClientSearchAdapter, "_STOP_CANCEL_GRACE_SECONDS", grace, raising=False)
+    adapter = McpClientSearchAdapter(SurfacingConfig(result_format="compact"))
+    await adapter.start()
+
+    server = DaemonServer(_config(tmp_path))
+    server._adapter = adapter
+    snapshots = iter([{111, 222}, {222}])
+    monkeypatch.setattr(daemon_server, "_direct_child_pids", lambda: next(snapshots))
+    killed: list[set[int]] = []
+
+    async def _record(pids: set[int]) -> None:
+        killed.append(pids)
+
+    monkeypatch.setattr(daemon_server, "_terminate_leaked_children", _record)
+    loop = asyncio.get_running_loop()
+    timer = loop.call_later(2.0, release.set)  # well past the bound below
+    owner = adapter._owner_task
+    try:
+        t0 = loop.time()
+        await asyncio.wait_for(server._teardown(), timeout=10.0)
+        elapsed = loop.time() - t0
+        assert closing.is_set()
+        assert elapsed < timeout + grace + 0.3, f"teardown took {elapsed:.2f}s"
+        assert killed == [{222}]
+    finally:
+        timer.cancel()
+        release.set()
+        if owner is not None:
+            await asyncio.wait({owner}, timeout=2.0)
+
+
 def test_direct_child_pids_delegates_to_the_shared_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

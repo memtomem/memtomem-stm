@@ -2348,6 +2348,505 @@ class TestOwnerTaskLifecycle:
         assert adapter._stack is None and adapter._session is None
 
 
+# ── stop() bounds its join with a cancelled owner (#1612) ────────────────
+
+
+def _install_stubborn_exit(
+    monkeypatch, record: dict, release: asyncio.Event, *, raise_after: BaseException | None = None
+) -> None:
+    """Make every ``_TrackingTransport`` exit stay pending until ``release``,
+    swallowing each cancellation that reaches it (counted in
+    ``record["exit_cancels"]``): an anyio exit that keeps joining its children
+    after a cancel. Install before the transport is entered — the exit stack
+    binds ``__aexit__`` at enter time."""
+    original_aexit = _TrackingTransport.__aexit__
+
+    async def stubborn_aexit(self, *args):
+        entered = record.get("exit_entered")
+        if entered is not None:
+            entered.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                record["exit_cancels"] = record.get("exit_cancels", 0) + 1
+        if raise_after is not None:
+            raise raise_after
+        return await original_aexit(self, *args)
+
+    monkeypatch.setattr(_TrackingTransport, "__aexit__", stubborn_aexit)
+
+
+class TestBoundedStopJoin:
+    """``stop()`` returns within ``_STOP_TIMEOUT_SECONDS`` plus
+    ``_STOP_CANCEL_GRACE_SECONDS`` even when the owner it cancelled keeps
+    unwinding, so the teardown and the leaked-child sweep after it are not
+    held until the watchdog fires (#1612).
+
+    Each test releases the stuck exit from a timer set well past the bound,
+    so on code whose join waits for the owner ``stop()`` returns late — the
+    elapsed-time assertion fails — instead of hanging the suite.
+    """
+
+    TIMEOUT = 0.1
+    GRACE = 0.3
+    MARGIN = 0.3
+    RELEASE_AFTER = 2.0
+
+    @property
+    def bound(self) -> float:
+        return self.TIMEOUT + self.GRACE + self.MARGIN
+
+    def _adapter(self, monkeypatch, record: dict, gate: asyncio.Event | None = None):
+        from memtomem_stm.surfacing import mcp_client as mod
+
+        monkeypatch.setattr(mod, "stdio_client", lambda _params: _TrackingTransport(record, gate))
+        monkeypatch.setattr(mod, "ClientSession", lambda *_a, **_k: _OkSession(record))
+        monkeypatch.setattr(McpClientSearchAdapter, "_STOP_TIMEOUT_SECONDS", self.TIMEOUT)
+        # raising=False: absent on the code before #1612, whose run must fail
+        # on the assertions rather than here.
+        monkeypatch.setattr(
+            McpClientSearchAdapter, "_STOP_CANCEL_GRACE_SECONDS", self.GRACE, raising=False
+        )
+        return McpClientSearchAdapter(SurfacingConfig(result_format="compact"))
+
+    def _release_later(self, release: asyncio.Event) -> asyncio.TimerHandle:
+        return asyncio.get_running_loop().call_later(self.RELEASE_AFTER, release.set)
+
+    @staticmethod
+    async def _timed(coro) -> float:
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await asyncio.wait_for(coro, timeout=10.0)
+        return loop.time() - t0
+
+    @staticmethod
+    async def _start_parked(adapter, record: dict) -> asyncio.Task[None]:
+        """A start whose transport is entered and whose ``initialize`` parks
+        on ``record["init_gate"]``; returns the waiting ``start()`` caller."""
+        starter = asyncio.create_task(adapter.start())
+        for _ in range(100):
+            if record.get("enters"):
+                break
+            await asyncio.sleep(0)
+        assert record.get("enters") == 1
+        await asyncio.sleep(0.01)  # past the enter, parked in initialize
+        return starter
+
+    @staticmethod
+    def _spy_queue(adapter) -> list:
+        queued: list = []
+        put = adapter._requests.put_nowait
+
+        def spy(req):
+            queued.append(req)
+            put(req)
+
+        adapter._requests.put_nowait = spy  # type: ignore[method-assign]
+        return queued
+
+    @staticmethod
+    async def _finish(
+        owner: asyncio.Task[None] | None, release: asyncio.Event, *callers: asyncio.Task
+    ) -> None:
+        """Cleanup: release the exit, end the owner, and collect each caller's
+        outcome — a ``start()`` caller fails once the owner stops, and a task
+        whose exception is never retrieved warns in a later test."""
+        release.set()
+        if owner is not None and not owner.done():
+            owner.cancel()
+            await asyncio.wait({owner}, timeout=2.0)
+        stranded: set[asyncio.Task] = set()
+        if callers:
+            _, stranded = await asyncio.wait(callers, timeout=2.0)
+            for caller in stranded:
+                caller.cancel()
+            if stranded:
+                await asyncio.wait(stranded, timeout=2.0)
+        for caller in callers:
+            if caller.done() and not caller.cancelled():
+                caller.exception()
+        assert not stranded, f"callers left waiting: {sorted(t.get_name() for t in stranded)}"
+
+    @pytest.mark.asyncio
+    async def test_stop_is_bounded_while_the_in_task_close_keeps_unwinding(
+        self, monkeypatch, caplog
+    ):
+        """The #1610 path: a signalled shutdown cancels the idle owner, whose
+        in-task close then stays pending past ``stop()``'s own cancellation
+        (the owner's second). ``stop()`` returns within the bound and leaves the
+        close to the owner; once the exit finishes, the owner ends in its own
+        task and nothing is reported unretrieved."""
+        import gc
+
+        record: dict = {"exit_entered": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        owner = await TestOwnerTaskLifecycle._lazy_started_owner(adapter)
+        entered_id = record["last_entered_id"]
+        loop = asyncio.get_running_loop()
+        unhandled: list[dict] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+        timer = self._release_later(release)
+        try:
+            owner.cancel()
+            await asyncio.wait_for(record["exit_entered"].wait(), timeout=1.0)
+            with caplog.at_level("WARNING", logger="memtomem_stm.surfacing.mcp_client"):
+                elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+            assert not owner.done(), "the owner is still unwinding when stop() returns"
+            assert record.get("exit_cancels") == 1, "stop() cancelled the owner once"
+            assert any("still unwinding" in r.getMessage() for r in caplog.records)
+
+            release.set()
+            await asyncio.wait_for(owner, timeout=1.0)
+            assert record["exited_ids"] == [entered_id]
+            assert record["exit_task"] is owner, "the exit ran in the owner task"
+            gc.collect()
+            await asyncio.sleep(0)
+            assert not unhandled, unhandled
+        finally:
+            timer.cancel()
+            loop.set_exception_handler(previous_handler)
+            await self._finish(owner, release)
+
+    @pytest.mark.asyncio
+    async def test_stop_is_bounded_while_a_start_rollback_keeps_unwinding(self, monkeypatch):
+        """The in-op path: ``stop()``'s cancel lands in a parked start, whose
+        rollback exit then stays pending. ``stop()`` returns within the bound;
+        the parked ``start()`` caller is answered once the rollback ends."""
+        record: dict = {"init_gate": asyncio.Event()}  # never set: start parks
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        timer = self._release_later(release)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+            assert owner is not None and not owner.done()
+
+            release.set()
+            with pytest.raises(RuntimeError, match="owner task stopped"):
+                await asyncio.wait_for(starter, timeout=1.0)
+            await asyncio.wait_for(owner, timeout=1.0)
+            assert record["exited_ids"] == [1]
+            assert adapter._stack is None and adapter._session is None
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, starter)
+
+    @pytest.mark.asyncio
+    async def test_stop_leaves_the_stack_and_the_close_to_a_live_owner(self, monkeypatch):
+        """While the owner is alive, ``stop()`` must not drop ``_stack`` (the
+        owner closes by it) nor cancel the queued close (the owner skips a
+        cancelled request). Checked on the rollback path, where the stack is
+        still published when ``stop()`` gives up."""
+        record: dict = {"init_gate": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        stack = adapter._stack
+        assert stack is not None
+        queued = self._spy_queue(adapter)
+        timer = self._release_later(release)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+            [close] = [req for req in queued if req.op == "close"]
+            assert adapter._stack is stack
+            assert not close.fut.done(), "the queued close is the owner's to resolve"
+
+            release.set()
+            assert owner is not None
+            await asyncio.wait_for(owner, timeout=1.0)
+            assert adapter._stack is None
+            assert close.fut.done()
+            with pytest.raises(RuntimeError, match="owner task stopped"):
+                await asyncio.wait_for(starter, timeout=1.0)
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, starter)
+
+    @pytest.mark.asyncio
+    async def test_a_flight_queued_behind_the_stuck_op_does_not_hold_stop(self, monkeypatch):
+        """A reconnect flight whose request waits behind the stuck op cannot
+        finish before the owner drains; ``stop()`` must not wait for it. The
+        search on that flight is answered once the owner is done."""
+        record: dict = {"init_gate": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        queued = self._spy_queue(adapter)
+        adapter._dirty_generation = adapter._generation
+        search = asyncio.create_task(adapter.search("q"))
+        for _ in range(100):
+            if any(req.op == "reconnect" for req in queued):
+                break
+            await asyncio.sleep(0)
+        assert [req.op for req in queued] == ["reconnect"]
+        timer = self._release_later(release)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+            assert not search.done()
+
+            release.set()
+            _, _, outcome = await asyncio.wait_for(search, timeout=1.0)
+            assert outcome == "no_session"
+            assert adapter._reconnect_flights == {}
+            with pytest.raises(RuntimeError, match="owner task stopped"):
+                await asyncio.wait_for(starter, timeout=1.0)
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, starter, search)
+
+    @pytest.mark.asyncio
+    async def test_a_flight_that_outlives_the_owner_does_not_hold_stop(self, monkeypatch):
+        """An owner that finishes inside the grace, with a flight that does not
+        depend on it still pending: ``stop()`` still returns within the bound."""
+        record: dict = {"init_gate": asyncio.Event(), "exit_entered": asyncio.Event()}
+        release = asyncio.Event()
+        flight_release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        flight = asyncio.create_task(flight_release.wait())
+        adapter._reconnect_flights[99] = flight  # type: ignore[assignment]
+
+        async def release_once_cancelled() -> None:
+            # ``stop()``'s cancel sent the owner into its rollback exit: let
+            # it finish early in the grace rather than racing the grace timer.
+            await record["exit_entered"].wait()
+            release.set()
+
+        releaser = asyncio.create_task(release_once_cancelled())
+        timer = asyncio.get_running_loop().call_later(self.RELEASE_AFTER, flight_release.set)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+            assert owner is not None and owner.done()
+            assert not flight.done()
+        finally:
+            timer.cancel()
+            flight_release.set()
+            await flight
+            await self._finish(owner, release, starter, releaser)
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_stop_raises_and_still_cancels_the_owner(self, monkeypatch):
+        """A caller of ``stop()`` cancelled while it waits: ``stop()`` still
+        cancels the owner (so it unwinds in-task), raises the caller's
+        cancellation within the grace, and the search on a flight gets its own
+        outcome rather than a cancellation nobody sent it."""
+        record: dict = {"init_gate": asyncio.Event(), "exit_entered": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        adapter._dirty_generation = adapter._generation
+        search = asyncio.create_task(adapter.search("q"))
+        await asyncio.sleep(0.01)
+        timer = self._release_later(release)
+        loop = asyncio.get_running_loop()
+        try:
+            stopper = asyncio.create_task(adapter.stop())
+            await asyncio.sleep(self.TIMEOUT / 2)
+            t0 = loop.time()
+            stopper.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(stopper, timeout=5.0)
+            elapsed = loop.time() - t0
+            assert elapsed < self.GRACE + self.MARGIN, f"stop() took {elapsed:.2f}s"
+            assert record["exit_entered"].is_set(), "the owner was cancelled into its rollback"
+
+            release.set()
+            _, _, outcome = await asyncio.wait_for(search, timeout=1.0)
+            assert outcome == "no_session"
+            with pytest.raises(RuntimeError, match="owner task stopped"):
+                await asyncio.wait_for(starter, timeout=1.0)
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, starter, search)
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancel_ends_the_grace_wait_at_once(self, monkeypatch):
+        record: dict = {"init_gate": asyncio.Event(), "exit_entered": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        monkeypatch.setattr(
+            McpClientSearchAdapter, "_STOP_CANCEL_GRACE_SECONDS", 1.5, raising=False
+        )
+        _install_stubborn_exit(monkeypatch, record, release)
+        starter = await self._start_parked(adapter, record)
+        owner = adapter._owner_task
+        timer = self._release_later(release)
+        loop = asyncio.get_running_loop()
+        try:
+            stopper = asyncio.create_task(adapter.stop())
+            await asyncio.sleep(self.TIMEOUT / 2)
+            stopper.cancel()
+            await asyncio.wait_for(record["exit_entered"].wait(), timeout=1.0)
+            t0 = loop.time()
+            stopper.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(stopper, timeout=5.0)
+            elapsed = loop.time() - t0
+            assert elapsed < self.MARGIN, f"stop() took {elapsed:.2f}s after the second cancel"
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, starter)
+
+    @pytest.mark.asyncio
+    async def test_a_reconnect_whose_close_outlives_stop_starts_no_transport(self, monkeypatch):
+        """A reconnect's close absorbs ``stop()``'s cancel and returns only
+        after ``stop()`` did. The owner must not go on into the start: a child
+        spawned then would postdate the sweep's snapshot."""
+        record: dict = {"exit_entered": asyncio.Event()}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        owner = await TestOwnerTaskLifecycle._lazy_started_owner(adapter)
+        session = adapter._session
+        assert session is not None
+        adapter._mark_dirty(session, adapter._generation)
+        search = asyncio.create_task(adapter.search("q"))
+        await asyncio.wait_for(record["exit_entered"].wait(), timeout=1.0)
+        timer = self._release_later(release)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+
+            release.set()
+            _, _, outcome = await asyncio.wait_for(search, timeout=1.0)
+            assert outcome == "no_session"
+            await asyncio.wait_for(owner, timeout=1.0)
+            assert record["enters"] == 1, "no transport entered after stop() began"
+        finally:
+            timer.cancel()
+            await self._finish(owner, release, search)
+
+    @pytest.mark.asyncio
+    async def test_a_start_completing_after_stop_began_rolls_back_unpublished(self, monkeypatch):
+        record: dict = {"init_gate": asyncio.Event()}
+        adapter = self._adapter(monkeypatch, record)
+        starter = await self._start_parked(adapter, record)
+        stopper = asyncio.create_task(adapter.stop())
+        await asyncio.sleep(0)
+        record["init_gate"].set()  # the start finishes inside stop()'s timeout
+        await asyncio.wait_for(stopper, timeout=self.bound)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(starter, timeout=1.0)
+        assert adapter._generation == 0, "the session was never published"
+        assert record["exited_ids"] == [1]
+        assert record["exit_task"] is adapter._owner_task
+
+    @pytest.mark.asyncio
+    async def test_no_search_reaches_a_session_whose_close_is_pending(self, monkeypatch):
+        """From the moment ``stop()`` begins, a fresh search gets
+        ``no_session`` without an RPC, also once ``stop()`` has returned while
+        the owner's close is still pending."""
+        record: dict = {}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release)
+        owner = await TestOwnerTaskLifecycle._lazy_started_owner(adapter)
+        calls = record["call_tool_count"]
+        timer = self._release_later(release)
+        try:
+            stopper = asyncio.create_task(adapter.stop())
+            await asyncio.sleep(0.01)  # the close is in the stubborn exit
+            assert not stopper.done()
+            assert adapter.capabilities_ready is False
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+            assert outcome == "no_session"
+
+            await asyncio.wait_for(stopper, timeout=self.bound)
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=1.0)
+            assert outcome == "no_session"
+            assert record["call_tool_count"] == calls
+        finally:
+            timer.cancel()
+            await self._finish(owner, release)
+
+    @pytest.mark.asyncio
+    async def test_a_reconnect_waiter_gets_no_session_published_after_stop(self, monkeypatch):
+        """A search already waiting on a reconnect when ``stop()`` begins: the
+        reconnect's start must not publish, so the waiter makes no RPC."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        searches: list[str] = []
+        ok_call_tool = _OkSession.call_tool
+
+        async def counting_call_tool(self, name, args):
+            # By name: the reconnect's start negotiates over its new session
+            # before it reaches the publish check, and that is not a search.
+            if name == "mem_search":
+                searches.append(name)
+            return await ok_call_tool(self, name, args)
+
+        monkeypatch.setattr(_OkSession, "call_tool", counting_call_tool)
+        await TestOwnerTaskLifecycle._lazy_started_owner(adapter)
+        session = adapter._session
+        assert session is not None
+        assert searches == ["mem_search"]
+        record["init_gate"] = gate = asyncio.Event()
+        adapter._mark_dirty(session, adapter._generation)
+        search = asyncio.create_task(adapter.search("q"))
+        for _ in range(100):
+            if record["enters"] == 2:
+                break
+            await asyncio.sleep(0)
+        assert record["enters"] == 2
+        stopper = asyncio.create_task(adapter.stop())
+        await asyncio.sleep(0)
+        gate.set()
+        _, _, outcome = await asyncio.wait_for(search, timeout=1.0)
+        await asyncio.wait_for(stopper, timeout=self.bound)
+        assert outcome == "no_session"
+        assert searches == ["mem_search"], "no search reached the reconnect's session"
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_caller_after_stop_does_not_wait_on_the_start_lock(self, monkeypatch):
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        await adapter.stop()
+        async with adapter._start_lock:  # held, as by a start stuck behind the owner
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=0.5)
+        assert outcome == "no_session"
+
+    @pytest.mark.asyncio
+    async def test_a_close_that_fails_after_stop_returned_still_ends_the_owner(self, monkeypatch):
+        """The queued close is terminal: an exit that absorbs ``stop()``'s
+        cancel and later raises must still end the owner, which would
+        otherwise wait on an empty queue for good."""
+        record: dict = {}
+        release = asyncio.Event()
+        adapter = self._adapter(monkeypatch, record)
+        _install_stubborn_exit(monkeypatch, record, release, raise_after=RuntimeError("late"))
+        owner = await TestOwnerTaskLifecycle._lazy_started_owner(adapter)
+        timer = self._release_later(release)
+        try:
+            elapsed = await self._timed(adapter.stop())
+            assert elapsed < self.bound, f"stop() took {elapsed:.2f}s"
+
+            release.set()
+            await asyncio.wait({owner}, timeout=1.0)
+            assert owner.done(), "the owner must end after its close, failed or not"
+        finally:
+            timer.cancel()
+            await self._finish(owner, release)
+
+
 # ── Transport task group cancels the owner (#1136) ───────────────────────
 
 
