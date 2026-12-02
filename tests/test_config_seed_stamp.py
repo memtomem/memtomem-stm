@@ -9,7 +9,10 @@ config until the file changed again.
 
 The server now stamps the file before and after the load and seeds with that
 stamp (``ConfigFileStamp``): the state *before* the load, or "not loaded" when
-the file moved during it.
+the file moved during it. A load that read the file also reports the state of
+the descriptor it read (#1692), and a descriptor that disagrees with the path
+stamps seeds "not loaded" too: a file switched in for the read and switched back
+before the second stamp leaves both path stamps equal.
 
 The lifespan tests drive the real ``app_lifespan`` and change the file at
 three points: before the load reads it, right after it has read, and after
@@ -23,8 +26,9 @@ import contextlib
 import json
 import os
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import set_home
@@ -83,10 +87,10 @@ async def _lifespan(
     def apply(config, overrides):  # type: ignore[no-untyped-def]
         if before_read is not None:
             before_read()
-        error = real_apply(config, overrides)
+        result = real_apply(config, overrides)
         if after_read is not None:
             after_read()
-        return error
+        return result
 
     monkeypatch.setattr(server, "_apply_proxy_file_config", apply)
 
@@ -186,7 +190,8 @@ async def test_a_change_during_the_load_that_is_undone_afterwards_is_not_missed(
     """The file reads as B while it is loaded and is A again by ``seed()``.
 
     Its state then matches the one taken before the load, next to B's config.
-    Only the stamp taken after the load tells the two apart.
+    The stamp taken after the load (still B) tells the two apart, as does the
+    read's descriptor.
     """
     _put(config_file, _STARTUP, mtime=_T1)
 
@@ -356,3 +361,267 @@ def test_a_file_broken_after_the_stamp_keeps_the_seeded_config_and_picks_up_the_
     _put(path, _CHANGED, mtime=_T2)
 
     assert loader.get().max_description_chars == _CHANGED
+
+
+# ---------------------------------------------------------------------------
+# A file switched during the read and switched back (#1692)
+# ---------------------------------------------------------------------------
+#
+# Every path stat around such a load describes the file the path names again by
+# then, next to content read from the other one. The descriptor the read used
+# is the one observation that saw the other file.
+
+_T3 = 1_700_000_200
+_T4 = 1_700_000_300
+_T5 = 1_700_000_400
+_OTHER = 3333
+
+
+def _hook_the_loader_read(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    *,
+    on_open: Callable[[], None] | None = None,
+    before_read: Callable[[], None] | None = None,
+    after_read: Callable[[], None] | None = None,
+) -> None:
+    """Run hooks inside the first read of *path* through ``open_regular_file``.
+
+    *on_open* runs once the descriptor is open and before the reader sees the
+    handle; *before_read* / *after_read* run around the handle's ``read()``. Only
+    the first open of *path* is hooked.
+    """
+    import memtomem_stm.utils.fileio as fileio
+
+    real_open = fileio.open_regular_file
+    hooked = [False]
+
+    class _Handle:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fileno(self) -> int:
+            return int(self._inner.fileno())
+
+        def read(self, *args: Any) -> bytes:
+            if before_read is not None:
+                before_read()
+            data = bytes(self._inner.read(*args))
+            if after_read is not None:
+                after_read()
+            return data
+
+    @contextlib.contextmanager
+    def opening(target: Path) -> Iterator[Any]:
+        if hooked[0] or Path(target) != path:
+            with real_open(target) as handle:
+                yield handle
+            return
+        hooked[0] = True
+        with real_open(target) as handle:
+            if on_open is not None:
+                on_open()
+            yield _Handle(handle)
+
+    monkeypatch.setattr(fileio, "open_regular_file", opening)
+
+
+def _switch_around_the_next_load(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    switch: Callable[[], None],
+    restore: Callable[[], None],
+) -> None:
+    """*switch* before the next load of *path* and *restore* right after it returns."""
+    real_load = ProxyConfig.load_from_file_with_status
+    hooked = [False]
+
+    def load(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if hooked[0] or Path(args[0]) != path:
+            return real_load(*args, **kwargs)
+        hooked[0] = True
+        switch()
+        try:
+            return real_load(*args, **kwargs)
+        finally:
+            restore()
+
+    monkeypatch.setattr(ProxyConfig, "load_from_file_with_status", staticmethod(load))
+
+
+def _count_loads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    loads = [0]
+    real_load = ProxyConfig.load_from_file_with_status
+
+    def counting_load(*args, **kwargs):  # type: ignore[no-untyped-def]
+        loads[0] += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(ProxyConfig, "load_from_file_with_status", staticmethod(counting_load))
+    return loads
+
+
+async def test_startup_an_edit_read_and_undone_before_the_stamp_after_is_not_kept(
+    config_file, monkeypatch
+):
+    _put(config_file, _STARTUP, mtime=_T1)
+
+    def change() -> None:
+        _put(config_file, _CHANGED, mtime=_T2)
+
+    def undo() -> None:
+        _put(config_file, _STARTUP, mtime=_T1)
+
+    async with _lifespan(monkeypatch, before_read=change, after_read=undo) as (app, _):
+        # The load did read the change; both path stamps saw the original.
+        assert app.config.proxy.max_description_chars == _CHANGED
+        assert app.proxy_manager._config.max_description_chars == _STARTUP
+
+
+@posix_only
+async def test_startup_a_symlink_switched_for_the_read_and_back_is_not_kept(
+    config_file, tmp_path, monkeypatch
+):
+    """The issue's measurement: same mtime, so only the identity differs."""
+    first = _put(tmp_path / "first.json", _STARTUP, mtime=_T1)
+    second = _put(tmp_path / "second.json", _CHANGED, mtime=_T1)
+    config_file.symlink_to(first)
+
+    def retarget(target: Path) -> Callable[[], None]:
+        def run() -> None:
+            config_file.unlink()
+            config_file.symlink_to(target)
+
+        return run
+
+    async with _lifespan(monkeypatch, before_read=retarget(second), after_read=retarget(first)) as (
+        app,
+        _,
+    ):
+        assert app.config.proxy.max_description_chars == _CHANGED
+        assert app.proxy_manager._config.max_description_chars == _STARTUP
+
+
+@posix_only
+async def test_startup_an_edit_of_the_switched_in_file_undone_after_the_read_is_not_kept(
+    config_file, tmp_path, monkeypatch
+):
+    """Switched to B, B edited to C under the open descriptor, B restored.
+
+    The descriptor's state is B's as it was before the edit, so recording it
+    would pair C with a state the path shows again afterwards. The path stamps
+    (A before, B after) already disagree; the descriptor must not overrule them.
+    """
+    first = _put(tmp_path / "first.json", _STARTUP, mtime=_T1)
+    second = _put(tmp_path / "second.json", _OTHER, mtime=_T4)
+    config_file.symlink_to(first)
+
+    def switch() -> None:
+        config_file.unlink()
+        config_file.symlink_to(second)
+
+    _hook_the_loader_read(
+        monkeypatch,
+        config_file,
+        before_read=lambda: _put(second, _CHANGED, mtime=_T5),
+        after_read=lambda: _put(second, _OTHER, mtime=_T4),
+    )
+    async with _lifespan(monkeypatch, before_read=switch) as (app, _):
+        assert app.config.proxy.max_description_chars == _CHANGED
+        assert app.proxy_manager._config.max_description_chars == _OTHER
+
+
+def _loader_that_will_reload(path: Path) -> ProxyConfigLoader:
+    """A loader that has loaded *path* once, and whose next ``get()`` reloads it."""
+    loader = ProxyConfigLoader(path)
+    assert loader.get().max_description_chars == _STARTUP
+    os.utime(path, (_T3, _T3))
+    return loader
+
+
+def test_hot_reload_an_edit_read_and_undone_after_the_load_is_not_kept(tmp_path, monkeypatch):
+    path = _put(tmp_path / "p.json", _STARTUP, mtime=_T1)
+    loader = _loader_that_will_reload(path)
+    _switch_around_the_next_load(
+        monkeypatch,
+        path,
+        switch=lambda: _put(path, _CHANGED, mtime=_T2),
+        restore=lambda: _put(path, _STARTUP, mtime=_T3),
+    )
+
+    assert loader.get().max_description_chars == _CHANGED
+    assert loader.get().max_description_chars == _STARTUP
+
+
+@posix_only
+def test_hot_reload_a_symlink_switched_for_the_read_and_back_is_not_kept(tmp_path, monkeypatch):
+    first = _put(tmp_path / "first.json", _STARTUP, mtime=_T1)
+    second = _put(tmp_path / "second.json", _CHANGED, mtime=_T3)
+    path = tmp_path / "stm_proxy.json"
+    path.symlink_to(first)
+    loader = _loader_that_will_reload(path)
+    # Only the identity tells the two apart now.
+    assert first.stat().st_mtime == second.stat().st_mtime
+
+    def retarget(target: Path) -> Callable[[], None]:
+        def run() -> None:
+            path.unlink()
+            path.symlink_to(target)
+
+        return run
+
+    _switch_around_the_next_load(
+        monkeypatch, path, switch=retarget(second), restore=retarget(first)
+    )
+
+    assert loader.get().max_description_chars == _CHANGED
+    assert loader.get().max_description_chars == _STARTUP
+
+
+@posix_only
+def test_hot_reload_an_edit_of_the_switched_in_file_undone_after_the_read_is_not_kept(
+    tmp_path, monkeypatch
+):
+    """Switched to B, B edited to C under the open descriptor, B restored."""
+    first = _put(tmp_path / "first.json", _STARTUP, mtime=_T1)
+    second = _put(tmp_path / "second.json", _OTHER, mtime=_T4)
+    path = tmp_path / "stm_proxy.json"
+    path.symlink_to(first)
+    loader = _loader_that_will_reload(path)
+
+    def switch() -> None:
+        path.unlink()
+        path.symlink_to(second)
+
+    _hook_the_loader_read(
+        monkeypatch,
+        path,
+        before_read=lambda: _put(second, _CHANGED, mtime=_T5),
+        after_read=lambda: _put(second, _OTHER, mtime=_T4),
+    )
+    _switch_around_the_next_load(monkeypatch, path, switch=switch, restore=lambda: None)
+
+    assert loader.get().max_description_chars == _CHANGED
+    assert loader.get().max_description_chars == _OTHER
+
+
+def test_hot_reload_a_write_right_after_the_read_is_picked_up(tmp_path, monkeypatch):
+    path = _put(tmp_path / "p.json", _STARTUP, mtime=_T1)
+    loader = _loader_that_will_reload(path)
+    _hook_the_loader_read(monkeypatch, path, after_read=lambda: _put(path, _CHANGED, mtime=_T4))
+
+    assert loader.get().max_description_chars == _STARTUP
+    assert loader.get().max_description_chars == _CHANGED
+
+
+def test_control_a_reloaded_unchanged_file_is_not_loaded_again(tmp_path, monkeypatch):
+    """Runs on every platform: a path stat and the read descriptor's stat of
+    one file must agree, or every ``get()`` would load the file again."""
+    path = _put(tmp_path / "p.json", _STARTUP, mtime=_T1)
+    loader = _loader_that_will_reload(path)
+    loads = _count_loads(monkeypatch)
+
+    reloaded = loader.get()
+    assert loads == [1]
+    assert loader.get() is reloaded
+    assert loads == [1]

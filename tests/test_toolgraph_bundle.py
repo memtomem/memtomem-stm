@@ -1859,10 +1859,10 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
     tmp_path, monkeypatch, action, argv
 ):
     # ``_load`` reads the file first (``Path.read_text``); the startup-shaped
-    # read is the shared loader's, through ``read_regular_file`` (#1638).
+    # read is the shared loader's, through ``read_regular_file_with_stat`` (#1638).
     config, _ = _gateway_file(tmp_path)
     real_read_text = Path.read_text
-    real_read_regular = proxy_config_mod.read_regular_file
+    real_read_regular = proxy_config_mod.read_regular_file_with_stat
     reads = {"cli": 0, "loader": 0}
 
     def read_text(self, *args, **kwargs):
@@ -1877,7 +1877,7 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
         return real_read_regular(path)
 
     monkeypatch.setattr(Path, "read_text", read_text)
-    monkeypatch.setattr(proxy_config_mod, "read_regular_file", read_regular)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", read_regular)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 

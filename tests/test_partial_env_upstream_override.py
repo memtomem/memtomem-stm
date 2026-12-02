@@ -81,7 +81,7 @@ class TestPartialOverrideOfFileDeclaredServer:
 
         config = STMConfig()
         from_parse = config.proxy.upstream_servers["fake"].model_dump()
-        assert _apply_proxy_file_config(config, collect_proxy_env_overrides()) is None
+        assert _apply_proxy_file_config(config, collect_proxy_env_overrides()).error is None
 
         assert config.proxy.upstream_servers["fake"].model_dump() == from_parse
 
@@ -312,7 +312,7 @@ except ValidationError as exc:
     print(json.dumps({"invalid": [first["type"], list(first["loc"])]}))
 else:
     parsed = fake(config)
-    error = _apply_proxy_file_config(config, collect_proxy_env_overrides())
+    error = _apply_proxy_file_config(config, collect_proxy_env_overrides()).error
     print(json.dumps({"parsed": parsed, "error": error, "merged": fake(config)}))
 """
 

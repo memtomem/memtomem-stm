@@ -3916,7 +3916,7 @@ class TestApplyProxyFileConfig:
         config.proxy.config_path = cfg_file
         default_enabled = config.proxy.enabled
 
-        error = _apply_proxy_file_config(config, {})
+        error = _apply_proxy_file_config(config, {}).error
 
         assert error is not None
         assert config.proxy.enabled is default_enabled  # fell back, no swap
@@ -3936,7 +3936,7 @@ class TestApplyProxyFileConfig:
         config = self._config(monkeypatch)
         config.proxy.config_path = cfg_file
 
-        error = _apply_proxy_file_config(config, {})
+        error = _apply_proxy_file_config(config, {}).error
 
         assert error == "1 validation error(s): lock_timeout_seconds (finite_number)"
         assert config.proxy.upstream_servers == {}
@@ -3951,11 +3951,11 @@ class TestApplyProxyFileConfig:
         cfg_file.write_text(json.dumps({"enabled": True}), encoding="utf-8")
         config = self._config(monkeypatch)
         config.proxy.config_path = cfg_file
-        assert _apply_proxy_file_config(config, {}) is None
+        assert _apply_proxy_file_config(config, {}).error is None
 
         config2 = self._config(monkeypatch)
         config2.proxy.config_path = tmp_path / "nonexistent.json"
-        assert _apply_proxy_file_config(config2, {}) is None
+        assert _apply_proxy_file_config(config2, {}).error is None
 
 
 # ── advertise_observability_tools flag ──────────────────────────────────

@@ -31,7 +31,7 @@ from pydantic_settings import (
 
 from memtomem_stm.proxy import prefixes
 from memtomem_stm.utils.display import _disp
-from memtomem_stm.utils.fileio import read_regular_file
+from memtomem_stm.utils.fileio import read_regular_file, read_regular_file_with_stat
 from memtomem_stm.utils.redact import exception_summary
 
 logger = logging.getLogger(__name__)
@@ -2554,6 +2554,14 @@ class ConfigLoadResult:
     behavior ``error`` drives), while a command that WRITES somewhere the
     config names must not act on a path the operator did not choose.
     """
+    file_state: ConfigFileState | None = None
+    """The state of the file ``config`` was read from, taken from the open
+    descriptor before the read (#1692). Set only when ``config`` came from that
+    read; ``None`` for every result that read no file into ``config``. A path
+    stat taken around the load cannot say which file the read opened: the path
+    may name another file during the read and the same one again afterwards.
+    ``ProxyConfigLoader`` compares this with its path stats and does not mark a
+    config as loaded when they disagree."""
 
 
 class ProxyConfig(BaseModel):
@@ -2891,7 +2899,8 @@ class ProxyConfig(BaseModel):
         try:
             # A regular file only: a FIFO with no writer (say, a config symlink
             # retargeted at one while the server runs) would block the read.
-            loaded = json.loads(read_regular_file(expanded).decode("utf-8"))
+            raw, read_stat = read_regular_file_with_stat(expanded)
+            loaded = json.loads(raw.decode("utf-8"))
             if not isinstance(loaded, dict):
                 # Reject non-object roots BEFORE the env merge: ``[]`` would
                 # otherwise slip through ``_deep_merge`` (``dict([])`` is
@@ -2936,7 +2945,11 @@ class ProxyConfig(BaseModel):
                     logger_=logger,
                 )
             return ConfigLoadResult(
-                config=config, error=None, unknown_keys=unknown_keys, env_error=env_rejected
+                config=config,
+                error=None,
+                unknown_keys=unknown_keys,
+                env_error=env_rejected,
+                file_state=_config_file_state(read_stat),
             )
         except (json.JSONDecodeError, Exception) as exc:
             # The parse-failure warning dominates; the unknown-keys warning is
@@ -3298,6 +3311,11 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
 ConfigFileState = tuple[float, tuple[int, int]]
 
 
+def _config_file_state(st: os.stat_result) -> ConfigFileState:
+    """The state in *st*: one reading for a path stat and a descriptor's fstat."""
+    return st.st_mtime, (st.st_dev, st.st_ino)
+
+
 def _stat_config_file(path: Path | None) -> ConfigFileState | None:
     """The state of *path* now, or ``None`` when there is nothing to stat."""
     if path is None:
@@ -3306,7 +3324,7 @@ def _stat_config_file(path: Path | None) -> ConfigFileState | None:
         st = path.stat()
     except _PATH_ERRORS:
         return None
-    return st.st_mtime, (st.st_dev, st.st_ino)
+    return _config_file_state(st)
 
 
 @dataclass(frozen=True)
@@ -3327,15 +3345,27 @@ class ConfigFileStamp:
     state: ConfigFileState | None
 
     @staticmethod
-    def bracket(before: ConfigFileStamp, after: ConfigFileStamp) -> ConfigFileStamp:
+    def bracket(
+        before: ConfigFileStamp,
+        after: ConfigFileStamp,
+        read: ConfigFileState | None = None,
+    ) -> ConfigFileStamp:
         """The stamp to seed with for a load that ran between *before* and *after*.
 
-        *before* when the file did not move. Otherwise it changed while it was
-        being read, and a change undone since would leave a state equal to
-        *before* next to content the load may have read from the other side:
-        "not loaded", so the first ``get()`` reads the file again.
+        *read* is the load's ``ConfigLoadResult.file_state``: the state of the
+        file it read, when it read one into the config.
+
+        *before* when every observation agrees: the path did not move, and the
+        file read (when there was one) is the one the path named. Otherwise the
+        file changed while it was being read, and a change undone since leaves
+        the path's state equal to *before* next to content read from the other
+        side — the path stamps alone cannot see a switch undone before *after*
+        (#1692), which is what *read* is for: "not loaded", so the first
+        ``get()`` reads the file again. *read* is taken before the bytes are
+        read, so an edit made after it and undone, modification time included,
+        before *after* is not seen.
         """
-        if before == after:
+        if before == after and (read is None or read == before.state):
             return before
         return ConfigFileStamp(before.path, None)
 
@@ -3352,7 +3382,10 @@ class ProxyConfigLoader:
     and load (#1638): ``resolve()`` would swap ``nope/../proxy.json`` for a
     readable sibling, and on 3.12 raise on a symlink loop. A change is the
     file's mtime *or* its identity (device, inode) moving, so a retargeted
-    symlink reloads even when both targets share an mtime. Construction never
+    symlink reloads even when both targets share an mtime. A reload is marked
+    as loaded only when the path's state taken before it equals the state of
+    the descriptor it read (#1692); a path that named another file for the
+    read reads as not loaded, and the next ``get()`` reads again. Construction never
     raises; a path that cannot be expanded is retried on every ``get()``, and
     one that cannot be examined reads as unloadable, like a broken file.
     """
@@ -3465,8 +3498,17 @@ class ProxyConfigLoader:
             )
             if result.config is not None:
                 self._cached = result.config
-                self._mtime = mtime
-                self._identity = identity
+                if result.file_state == state:
+                    self._mtime = mtime
+                    self._identity = identity
+                else:
+                    # The file read is not in the state stat()ed above
+                    # (#1692): another file switched in after the stat, or this
+                    # one edited in between — and maybe switched back or undone
+                    # since, which no later stat of the path would see. The
+                    # newest read stays served; only the "loaded" mark is
+                    # withheld, so the next get() reads the file again.
+                    self._mtime, self._identity = -1.0, None
             else:
                 # Don't advance _mtime on parse failure: the next get() must
                 # retry instead of treating the broken file as up-to-date,
