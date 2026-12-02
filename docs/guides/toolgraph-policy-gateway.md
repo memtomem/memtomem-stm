@@ -24,12 +24,17 @@ and authors one eligible and one rejected decision.
 
 ## 1. Keep server identities aligned
 
-The simplest setup uses the same name in both configurations:
+The simplest setup uses the same name in both configurations. For `--command`,
+use the decoded `command` value of the `policy-gateway` entry in the
+quickstart's `servers.yaml`, which is the Python that Toolgraph runs on. Its
+script path is relative to `toolgraph-quickstart`, so give STM the absolute
+path. Keep both layers of quotes around it, because `mms add` splits `--args`
+again:
 
 ```bash
 mms add policy-gateway \
-  --command /absolute/path/to/toolgraph/.venv/bin/python \
-  --args "/absolute/path/to/toolgraph/examples/policy_gateway_server.py" \
+  --command "/absolute/path/to/python" \
+  --args '"/absolute/path/to/toolgraph-quickstart/policy_gateway_server.py"' \
   --prefix demo \
   --compression none \
   --validate
@@ -42,10 +47,14 @@ name, set `toolgraph.server_name_map` explicitly before applying policy.
 
 ## 2. Publish a review bundle first
 
-Run this from the Toolgraph checkout:
+Run this from `toolgraph-quickstart`, because Toolgraph reads
+`.toolgraph/config.json` from the working directory by default. If you
+initialized the graph in a source checkout instead, compile with `uv run
+toolgraph policy compile` from that checkout, here and in section 4, and
+register the fixture your crawl used.
 
 ```bash
-uv run toolgraph policy compile \
+toolgraph policy compile \
   --agent vibe-coder \
   --profile review \
   --output ~/.memtomem/toolgraph/policy-bundle.json
@@ -118,10 +127,10 @@ Compile the strict artifact to a new path, then switch STM to it. Compiling
 over the review bundle would leave a strict bundle under the active `review`
 profile until the mode changes, and `status` reports that as a profile
 mismatch. `mode --apply` writes the profile and the bundle path in one config
-write:
+write. Compile from the same directory as in section 2:
 
 ```bash
-uv run toolgraph policy compile \
+toolgraph policy compile \
   --agent vibe-coder \
   --profile strict \
   --output ~/.memtomem/toolgraph/policy-bundle.strict.json
