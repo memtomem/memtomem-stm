@@ -76,6 +76,20 @@ changes inline only. See the deprecation policy in
   rotates; one to a missing file is no longer moved, and the append creates its
   target where it can. A file swapped in after the check may still be renamed or
   unlinked (#1673).
+- A change to the proxy config file after the server's startup load but before
+  the hot-reload loader is built is now seen by the first read, as a change
+  made after startup is, instead of being ignored until the file changes again
+  (#1652). The loader recorded the file's modification time and identity as
+  they were when it was built, next to the config loaded earlier, so an edit, a
+  symlink retargeted to a file with the same modification time, a file created
+  after a start without one, or an invalid file rewritten in that window left
+  the server on its startup config. The server now takes the file's state
+  before and after the startup load and seeds the loader with the one from
+  before the load, or as not loaded when the two differ. Change detection is
+  unchanged: a change that leaves both the modification time and the identity
+  as they were is not seen, nor is one made and undone within the load itself
+  that leaves the two states equal. A file whose own `config_path` names
+  another path keeps the old behavior.
 
 ## [0.8.0] — 2026-12-01
 

@@ -3291,6 +3291,53 @@ class UpstreamServerCompletionSource(PydanticBaseSettingsSource):
         return {"proxy": {"upstream_servers": completion}}
 
 
+#: ``(mtime, (device, inode))`` of a config file: what ``ProxyConfigLoader``
+#: compares to decide the file changed.
+ConfigFileState = tuple[float, tuple[int, int]]
+
+
+def _stat_config_file(path: Path | None) -> ConfigFileState | None:
+    """The state of *path* now, or ``None`` when there is nothing to stat."""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except _PATH_ERRORS:
+        return None
+    return st.st_mtime, (st.st_dev, st.st_ino)
+
+
+@dataclass(frozen=True)
+class ConfigFileStamp:
+    """The state of a config file, taken at one moment, for ``seed()`` (#1652).
+
+    ``seed()`` used to stat the file when it ran, which records a change that
+    landed between the load that produced the seeded config and the seed as
+    already loaded. A stamp taken around the load says what the file was when
+    that config was read.
+
+    *path* is the path under ``ProxyConfigLoader``'s anchoring rules
+    (``None`` when it cannot be expanded); *state* is ``None`` when there was
+    nothing to stat, which ``seed()`` records as "not loaded".
+    """
+
+    path: Path | None
+    state: ConfigFileState | None
+
+    @staticmethod
+    def bracket(before: ConfigFileStamp, after: ConfigFileStamp) -> ConfigFileStamp:
+        """The stamp to seed with for a load that ran between *before* and *after*.
+
+        *before* when the file did not move. Otherwise it changed while it was
+        being read, and a change undone since would leave a state equal to
+        *before* next to content the load may have read from the other side:
+        "not loaded", so the first ``get()`` reads the file again.
+        """
+        if before == after:
+            return before
+        return ConfigFileStamp(before.path, None)
+
+
 class ProxyConfigLoader:
     """mtime- and identity-based hot-reload for proxy config file.
 
@@ -3335,21 +3382,38 @@ class ProxyConfigLoader:
             # A relative path under a deleted working directory.
             return expanded
 
-    def _file_state(self) -> tuple[float, tuple[int, int]] | None:
+    def _file_state(self) -> ConfigFileState | None:
         """``(mtime, (device, inode))`` of the configured file, or ``None``."""
         if self._path is None:
             self._path = self._anchor(self._given)
-            if self._path is None:
-                return None
-        try:
-            st = self._path.stat()
-        except _PATH_ERRORS:
-            return None
-        return st.st_mtime, (st.st_dev, st.st_ino)
+        return _stat_config_file(self._path)
 
-    def seed(self, config: ProxyConfig) -> None:
+    @staticmethod
+    def stamp(path: Path) -> ConfigFileStamp:
+        """The state of *path* now, for ``seed(..., stamp=...)``.
+
+        Taken the way ``get()`` takes it, so the two cannot record different
+        things; never raises.
+        """
+        anchored = ProxyConfigLoader._anchor(path)
+        return ConfigFileStamp(anchored, _stat_config_file(anchored))
+
+    def seed(self, config: ProxyConfig, *, stamp: ConfigFileStamp | None = None) -> None:
+        """Adopt *config* as the loaded generation.
+
+        Without a *stamp* the file's state is read now, which assumes *config*
+        is as new as the file. A *stamp* of the file *config* was loaded from
+        (``stamp.path`` is this loader's path) is recorded instead, so a change
+        since that load is seen by the next ``get()`` (#1652). A stamp of
+        another path says nothing about the file this loader watches and is
+        ignored. A stamp whose path could not be expanded records "not loaded":
+        that load read nothing, and the path may expand by now.
+        """
         self._cached = config
-        state = self._file_state()
+        if stamp is None or (stamp.path is not None and stamp.path != self._path):
+            state = self._file_state()
+        else:
+            state = None if stamp.path is None else stamp.state
         if state is None:
             self._mtime, self._identity = -1.0, None
         else:
