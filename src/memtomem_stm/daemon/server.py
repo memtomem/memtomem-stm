@@ -394,8 +394,9 @@ class DaemonServer:
             await _quiet(self._engine.stop(), "engine stop")
         if self._tracker is not None:
             try:
-                # Down the same worker the writes went to, so it runs after
-                # them instead of waiting on the lock one of them holds (#996).
+                # Through the same worker the writes went to, so it runs after
+                # them instead of waiting on the lock one of them holds — unless
+                # the teardown's budget runs out first (#996, #1695).
                 await close_store_on_worker(self._tracker.close)
             except Exception:
                 logger.debug("tracker close failed", exc_info=True)
