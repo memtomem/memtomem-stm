@@ -41,8 +41,8 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- The feedback store's close at teardown now runs exactly once and its
-  failures are always accounted for (issue #1695). A close still running when
+- The feedback store's close at teardown now runs at most once, and its
+  failure is reported (issue #1695). A close still running when
   teardown's wait ran out, or one that raised `TimeoutError` itself, was run a
   second time on a background thread. A teardown whose task was cancelled left
   a later close failure unretrieved, and on Python 3.14 a late failure reached
@@ -50,13 +50,20 @@ changes inline only. See the deprecation policy in
   write, which the entry below left open. Two overlapping teardowns could drop
   each other's queued close and leave the store open, or retire a worker that a
   later write had started. The close now runs on one dedicated thread while it
-  holds a slot on the worker, so it still comes after every write queued before
-  it and before every write queued after it. A failure is raised to the
-  teardown when it finishes in time and is otherwise logged once as a summary.
+  holds a slot on the worker: once that slot is reached, the close comes after
+  the writes queued before it on that worker and before those queued after it.
+  When teardown gives up waiting, the queue is dropped as before and the close
+  goes ahead behind the write in flight. A failure is raised to the teardown
+  when the close finishes in time, and both teardown paths now log it as a
+  summary instead of a traceback; otherwise it is logged once as a summary. Not
+  covered: if the host stops its event loop for good before the teardown
+  resumes, a failure is logged only when the loop was already closed as the
+  close finished.
   **Behavior change**: the close never runs on the event loop any more — a
   process that wrote nothing to the store now starts the feedback-I/O thread
-  once at teardown to close it — and its failure log line reads `Feedback store
-  close failed: <summary>`.
+  once at teardown to close it — and its failure log lines read `Feedback store
+  close failed: <summary>`, `Failed to close feedback_tracker: <summary>` and
+  `tracker close failed: <summary>`, without a traceback.
 - Two feedback-store failures that nobody awaits are now logged with the
   summary other STM errors show instead of the exception's message (issue
   #1678). A write the caller stopped waiting for logged its exception's

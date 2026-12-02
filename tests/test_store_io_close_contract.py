@@ -746,3 +746,97 @@ async def test_a_zero_budget_write_still_pending_times_out() -> None:
             await await_store_write(lambda: None, timeout=0)
     finally:
         blocker.set()
+
+
+# ── the teardown callers ─────────────────────────────────────────────────
+
+
+async def test_the_daemon_teardown_logs_a_close_failure_as_its_summary(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A close that raises TimeoutError in time now reaches the caller instead of
+    # being run again; the caller must not log its message with a traceback.
+    from unittest.mock import MagicMock
+
+    from memtomem_stm.daemon import server as daemon_server
+
+    async def failing_close(_close: Any, **_kwargs: Any) -> None:
+        raise TimeoutError(CANARY)
+
+    monkeypatch.setattr(daemon_server, "close_store_on_worker", failing_close)
+    daemon = daemon_server.DaemonServer.__new__(daemon_server.DaemonServer)
+    daemon._engine = None
+    daemon._tracker = MagicMock()
+    daemon._adapter = None
+    daemon._handshake_written = False
+
+    with caplog.at_level(logging.DEBUG, logger=daemon_server.logger.name):
+        await daemon._teardown()
+
+    records = [r for r in caplog.records if r.name == daemon_server.logger.name]
+    assert [r.getMessage() for r in records] == ["tracker close failed: TimeoutError"]
+    assert all(r.exc_info is None and CANARY not in r.getMessage() for r in records)
+
+
+async def test_the_server_teardown_logs_a_close_failure_as_its_summary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from pathlib import Path
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from memtomem_stm import server as stm_server
+
+    manager = MagicMock()
+    manager.start = AsyncMock()
+    manager.stop = AsyncMock()
+    manager.get_proxy_tools.return_value = []
+    adapter = MagicMock()
+    adapter.start = AsyncMock()
+    adapter.stop = AsyncMock()
+    engine = MagicMock()
+    engine.stop = AsyncMock()
+
+    with (
+        patch("memtomem_stm.server.STMConfig") as config_cls,
+        patch("memtomem_stm.server.ProxyManager", return_value=manager),
+        patch("memtomem_stm.surfacing.mcp_client.McpClientSearchAdapter", return_value=adapter),
+        patch("memtomem_stm.server.FeedbackTracker", return_value=MagicMock()),
+        patch("memtomem_stm.server.SurfacingEngine", return_value=engine),
+        patch(
+            "memtomem_stm.server.close_store_on_worker",
+            AsyncMock(side_effect=TimeoutError(CANARY)),
+        ),
+    ):
+        cfg = config_cls.return_value
+        cfg.proxy = MagicMock()
+        cfg.proxy.enabled = True
+        cfg.proxy.config_path = Path("/tmp/proxy.json")
+        cfg.proxy.metrics.enabled = False
+        cfg.proxy.compression_feedback.enabled = False
+        cfg.proxy.progressive_reads.enabled = False
+        cfg.proxy.selection_telemetry.enabled = False
+        cfg.proxy.cache.enabled = False
+        cfg.surfacing = MagicMock()
+        cfg.surfacing.enabled = True
+        cfg.surfacing.feedback_enabled = True
+        cfg.surfacing.warmup_enabled = False
+        cfg.surfacing.holdout_rate = 0.0
+        cfg.surfacing.holdout_rate_requested = None
+        cfg.langfuse = MagicMock()
+        cfg.langfuse.enabled = False
+        cfg.otlp = MagicMock()
+        cfg.otlp.enabled = False
+        cfg.parent_liveness_poll_seconds = 0.0
+        cfg.parent_liveness_grace_seconds = 900.0
+
+        with caplog.at_level(logging.DEBUG, logger=stm_server.logger.name):
+            async with stm_server.app_lifespan(stm_server.mcp) as ctx:
+                assert ctx.feedback_tracker is not None
+
+    closes = [
+        r
+        for r in caplog.records
+        if r.name == stm_server.logger.name and "feedback_tracker" in r.getMessage()
+    ]
+    assert [r.getMessage() for r in closes] == ["Failed to close feedback_tracker: TimeoutError"]
+    assert all(r.exc_info is None and CANARY not in r.getMessage() for r in closes)

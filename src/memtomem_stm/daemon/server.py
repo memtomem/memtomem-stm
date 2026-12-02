@@ -66,6 +66,7 @@ from memtomem_stm.utils.anyio_shutdown import is_clean_cancel_scope_shutdown
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.local_key import LocalKeyError
 from memtomem_stm.utils.loop_exceptions import new_redacting_loop
+from memtomem_stm.utils.redact import exception_summary
 from memtomem_stm.daemon.protocol import (
     MAX_CONTEXT_COMPOSE_SCHEMA,
     MAX_MESSAGE_BYTES,
@@ -398,8 +399,10 @@ class DaemonServer:
                 # them instead of waiting on the lock one of them holds — unless
                 # the teardown's budget runs out first (#996, #1695).
                 await close_store_on_worker(self._tracker.close)
-            except Exception:
-                logger.debug("tracker close failed", exc_info=True)
+            except Exception as exc:
+                # The summary, not the traceback: the close's own exception
+                # reaches here (#1695), and its message can quote a path.
+                logger.debug("tracker close failed: %s", exception_summary(exc))
         if self._adapter is not None:
             await self._stop_adapter()
         if self._handshake_written:

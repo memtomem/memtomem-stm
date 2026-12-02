@@ -865,8 +865,13 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
                         # lock, which an in-flight write holds for as long as its
                         # statement runs (#996).
                         await close_store_on_worker(feedback_tracker.close)
-                    except Exception:
-                        logger.warning("Failed to close feedback_tracker", exc_info=True)
+                    except Exception as exc:
+                        # The summary, not the traceback: the close's own
+                        # exception reaches here (#1695), and its message can
+                        # quote a path.
+                        logger.warning(
+                            "Failed to close feedback_tracker: %s", exception_summary(exc)
+                        )
                 # Cache counts buffered since the last recorded call go out before
                 # the store closes (#1329). The manager has stopped, so no call is
                 # still adding to them. One synchronous write; failure is logged.
