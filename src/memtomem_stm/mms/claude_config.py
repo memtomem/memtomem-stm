@@ -45,6 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from memtomem_stm.utils.fileio import read_regular_text
+
 
 def claude_project_key(cwd: Path) -> str | None:
     """The ``projects`` key Claude Code uses for a session started in ``cwd``.
@@ -183,12 +185,16 @@ class ClaudeConfigRead:
 
 
 def read_claude_global_config() -> ClaudeConfigRead:
-    """Resolve Claude Code's global config with :func:`claude_global_config` and read it."""
+    """Resolve Claude Code's global config with :func:`claude_global_config` and read it.
+
+    Anything but a regular file there (a FIFO would block a plain read, #1698)
+    is ``"unreadable"``.
+    """
     resolved = claude_global_config()
     if isinstance(resolved, ClaudeConfigUnknown):
         return ClaudeConfigRead(None, None, resolved.reason)
     try:
-        raw = resolved.read_text(encoding="utf-8")
+        raw = read_regular_text(resolved)
     except FileNotFoundError:
         return ClaudeConfigRead(resolved, None, None)
     except (OSError, ValueError):

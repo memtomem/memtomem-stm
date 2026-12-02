@@ -97,13 +97,31 @@ changes inline only. See the deprecation policy in
   longer blocks `mms import` or `mms host`. Nor does a Cursor, Claude Desktop
   or `.mcp.json` FIFO block the discovery in `mms init`,
   `mms add --from-clients` and `mms prune`, and a FIFO `.mcp.json` makes
-  `mms init` / `mms register` refuse to write it instead of blocking. Still
-  unchanged: `~/.claude.json` (a FIFO there blocks, and a wrong-type
-  `mcpServers` reads as empty).
+  `mms init` / `mms register` refuse to write it instead of blocking.
+  `~/.claude.json` is covered by the next entry.
   **Behavior change**: `mms import` prints a `not inspected` note for each such
   source, and a Codex user config that parses but whose servers or trust entry
   for the current directory are malformed no longer contributes the entries it
   holds (neither to the scan nor to the `codex mcp list` comparison).
+- `mms host sync --apply` no longer deletes the registry entries imported from
+  Claude Code's global config (`~/.claude.json`, user scope or the current
+  project's entry) or from `<cwd>/.mcp.json` when that source's `mcpServers` is
+  present but not an object (`[]`, a number, `null`), or, for the project
+  entry, when `projects` or the entry itself is not one (issue #1698). The
+  scan read such a section as empty. It now reports that one source as not
+  inspected, with the existing reasons `unreadable` and `mcp_json_unreadable`,
+  and keeps the entry and its baseline, with or without `--force`. An empty
+  `mcpServers` object (`{}`) or a missing project entry still counts as
+  inspected, so the usual matching and removal rules apply. STM's own read of
+  `~/.claude.json` now reports a FIFO there as an unreadable config, as it
+  already did a directory, instead of waiting for a writer. Not covered: the
+  `claude` CLI that some of these commands run (for example
+  `claude plugin list --json`, or `claude mcp get` / `add` in `mms init`) reads
+  the same file; its call times out, and the timed-out `claude` process was
+  seen to stay alive, blocked on the FIFO.
+  **Behavior change**: `mms import` prints a `not inspected` note for such a
+  source, and the text of those two reasons now also names a malformed server
+  section.
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of

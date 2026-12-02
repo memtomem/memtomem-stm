@@ -400,12 +400,22 @@ def _table_or_gap(config: dict[str, Any], key: str) -> tuple[dict[str, Any], boo
 # nothing may read its missing entries as removed at the host.
 SOURCE_GAP_REASONS: dict[str, str] = {
     **CLAUDE_CONFIG_UNKNOWN_REASONS,
+    # A scanner also records these two for one source whose server section has
+    # the wrong type (#1698); the whole-file wording stays in
+    # CLAUDE_CONFIG_UNKNOWN_REASONS for the callers that only see a failed read.
+    "unreadable": (
+        "Claude Code's config file could not be read as a JSON object, "
+        "or its MCP server section for this source is not one"
+    ),
     "codex_home": HOST_HOME_UNKNOWN_REASONS["codex_home"],
     "no_key": (
         "STM cannot tell which project entry Claude Code uses here "
         "(e.g. a linked worktree, a submodule or a symlinked .git)"
     ),
-    "mcp_json_unreadable": ".mcp.json in this directory could not be read as a JSON object",
+    "mcp_json_unreadable": (
+        ".mcp.json in this directory could not be read as a JSON object, "
+        "or its mcpServers is not one"
+    ),
     "host_config_unreadable": (
         "a config file that decides its entries, or a section of one, could not be read"
     ),
@@ -418,7 +428,9 @@ def scan_claude_code(cwd: Path, gaps: dict[str, str] | None = None) -> list[Impo
     The global config is the file Claude Code reads and the project slot the
     key it uses for ``cwd`` (#1271). A source that cannot be inspected — the
     file cannot be placed or read, the slot cannot be named, ``.mcp.json``
-    exists but is unreadable — is recorded in ``gaps`` as
+    exists but is unreadable, or the source's ``mcpServers`` (for the project
+    source also ``projects`` or its slot) is present and not an object — is
+    recorded in ``gaps`` as
     ``{source_label: reason}`` (a key of :data:`SOURCE_GAP_REASONS`).
     """
     candidates: list[ImportCandidate] = []
@@ -429,42 +441,49 @@ def scan_claude_code(cwd: Path, gaps: dict[str, str] | None = None) -> list[Impo
     if claude_read.unread is not None:
         sink["Claude Code (user)"] = claude_read.unread
         sink["Claude Code (project)"] = claude_read.unread
+    # A section of the wrong type (``null`` included) makes its source a gap,
+    # not an empty one: sync would otherwise remove every entry baselined from
+    # it (#1698).
     if user_config:
-        for name, raw in _mcp_servers(user_config).items():
-            if not isinstance(raw, dict):
-                continue
-            cand = _wrap(name, raw, "Claude Code (user)")
-            if cand:
-                candidates.append(cand)
+        user_servers, bad_user = _table_or_gap(user_config, "mcpServers")
+        if bad_user:
+            sink["Claude Code (user)"] = "unreadable"
+        candidates.extend(_wrap_all(user_servers, "Claude Code (user)"))
 
         # Per-project entries live under .projects.<key>.mcpServers, the key
         # being the repository root from a subdirectory.
-        projects = user_config.get("projects") or {}
         key = claude_project_key(cwd)
         if key is None:
             sink["Claude Code (project)"] = "no_key"
-        elif isinstance(projects, dict):
-            project_entry = projects.get(key) or {}
-            if isinstance(project_entry, dict):
-                for name, raw in _mcp_servers(project_entry).items():
-                    if not isinstance(raw, dict):
-                        continue
-                    cand = _wrap(name, raw, "Claude Code (project)")
-                    if cand:
-                        candidates.append(cand)
+        else:
+            projects, bad_projects = _table_or_gap(user_config, "projects")
+            slot, bad_slot = _table_or_gap(projects, key)
+            project_servers, bad_servers = _table_or_gap(slot, "mcpServers")
+            if bad_projects or bad_slot or bad_servers:
+                sink["Claude Code (project)"] = "unreadable"
+            candidates.extend(_wrap_all(project_servers, "Claude Code (project)"))
 
     project_mcp, mcp_unread = _read_json_or_gap(cwd / ".mcp.json")
-    if mcp_unread:
+    mcp_servers, bad_mcp_servers = _table_or_gap(project_mcp or {}, "mcpServers")
+    if mcp_unread or bad_mcp_servers:
         sink[".mcp.json (project)"] = "mcp_json_unreadable"
-    if project_mcp:
-        for name, raw in _mcp_servers(project_mcp).items():
-            if not isinstance(raw, dict):
-                continue
-            cand = _wrap(name, raw, ".mcp.json (project)", is_repo_local=True)
-            if cand:
-                candidates.append(cand)
+    candidates.extend(_wrap_all(mcp_servers, ".mcp.json (project)", is_repo_local=True))
 
     return candidates
+
+
+def _wrap_all(
+    servers: dict[str, Any], label: str, *, is_repo_local: bool = False
+) -> list[ImportCandidate]:
+    """The candidates of one readable server table; a non-object entry is skipped."""
+    out: list[ImportCandidate] = []
+    for name, raw in servers.items():
+        if not isinstance(raw, dict):
+            continue
+        cand = _wrap(name, raw, label, is_repo_local=is_repo_local)
+        if cand:
+            out.append(cand)
+    return out
 
 
 def _scan_json_file(
@@ -477,14 +496,7 @@ def _scan_json_file(
         if gaps is not None:
             gaps[label] = "host_config_unreadable"
         return []
-    out: list[ImportCandidate] = []
-    for name, raw in servers.items():
-        if not isinstance(raw, dict):
-            continue
-        cand = _wrap(name, raw, label, is_repo_local=is_repo_local)
-        if cand:
-            out.append(cand)
-    return out
+    return _wrap_all(servers, label, is_repo_local=is_repo_local)
 
 
 def scan_cursor(cwd: Path, gaps: dict[str, str] | None = None) -> list[ImportCandidate]:

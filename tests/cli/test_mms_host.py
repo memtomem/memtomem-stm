@@ -2646,6 +2646,74 @@ class TestNotInspected:
 
         self._assert_kept(runner, "kept", "mcp_json_unreadable")
 
+    @staticmethod
+    def _baseline_and_break(runner, sandbox, where: str, value) -> None:
+        """Import ``kept`` from one Claude Code source, then set that source's
+        ``mcpServers`` to ``value`` (#1698)."""
+        claude_json = sandbox["home"] / ".claude.json"
+        if where == "user":
+            _seed_claude_code(sandbox, {"kept": {"command": "npx"}})
+            _apply_claude_code(runner)
+            claude_json.write_text(json.dumps({"mcpServers": value}), encoding="utf-8")
+        elif where == "project":
+            cwd = _import_project_scope(runner, sandbox, {"kept": {"command": "npx"}})
+            cfg = {"projects": {claude_key(cwd): {"mcpServers": value}}}
+            claude_json.write_text(json.dumps(cfg), encoding="utf-8")
+        else:
+            _seed_dot_mcp_json(sandbox, {"kept": {"command": "npx"}})
+            res = runner.invoke(
+                import_command, ["--from", "claude-code", "--apply", "--allow-project-configs"]
+            )
+            assert res.exit_code == 0, res.output
+            mcp_json = sandbox["cwd"] / ".mcp.json"
+            mcp_json.write_text(json.dumps({"mcpServers": value}), encoding="utf-8")
+
+    @pytest.mark.parametrize("force", [False, True], ids=["apply", "apply-force"])
+    @pytest.mark.parametrize("value", [[], 0, None], ids=["list", "scalar", "null"])
+    @pytest.mark.parametrize(
+        ("where", "reason"),
+        [("user", "unreadable"), ("project", "unreadable"), ("mcp-json", "mcp_json_unreadable")],
+    )
+    def test_a_wrong_type_server_section_keeps_the_entry(
+        self, runner, sandbox, where, reason, value, force
+    ):
+        self._baseline_and_break(runner, sandbox, where, value)
+
+        res = _sync(runner, "--apply", "--yes", "--json", *(["--force"] if force else []))
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["plan"]["remove"] == []
+        assert payload["summary"]["removed"] == 0
+        [row] = payload["plan"]["not_inspected"]
+        assert (row["name"], row["reason"]) == ("kept", reason)
+        assert "kept" in state.load_registry().servers
+        assert "kept" in state.load_import_state().entries
+
+    @pytest.mark.parametrize("where", ["user", "project", "mcp-json"])
+    def test_an_empty_server_section_still_removes_the_entry(self, runner, sandbox, where):
+        self._baseline_and_break(runner, sandbox, where, {})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert [row["name"] for row in payload["plan"]["remove"]] == ["kept"]
+        assert payload["plan"]["not_inspected"] == []
+        assert "kept" not in state.load_registry().servers
+        assert "kept" not in state.load_import_state().entries
+
+    def test_a_missing_project_slot_still_removes_the_entry(self, runner, sandbox):
+        _import_project_scope(runner, sandbox, {"kept": {"command": "npx"}})
+        (sandbox["home"] / ".claude.json").write_text('{"projects": {}}', encoding="utf-8")
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert [row["name"] for row in payload["plan"]["remove"]] == ["kept"]
+        assert payload["plan"]["not_inspected"] == []
+
     def test_unknown_project_key_keeps_project_entries_only(self, runner, sandbox):
         cwd = _import_project_scope(runner, sandbox, {"proj-srv": {"command": "npx"}})
         cfg = json.loads((sandbox["home"] / ".claude.json").read_text(encoding="utf-8"))
