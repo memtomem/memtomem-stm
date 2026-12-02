@@ -438,6 +438,83 @@ class TestScanClaudeCode:
         assert [c.name for c in ih.scan_claude_code(cwd, gaps)] == ["u"]
         assert gaps == {"Claude Code (project)": "no_key"}
 
+    @pytest.mark.parametrize("value", [[], 0, None], ids=["list", "scalar", "null"])
+    @pytest.mark.parametrize("where", ["user", "project", "mcp-json"])
+    def test_a_wrong_type_server_section_is_a_gap_for_its_source_only(
+        self, sandbox_home, tmp_path, where, value
+    ):
+        """A present ``mcpServers`` that is not an object is not an empty one
+        (#1698): what it held is unknown, so that one source is not inspected."""
+        (tmp_path / ".git").mkdir()
+        user: dict[str, object] = {"mcpServers": {"u": {"command": "npx"}}}
+        slot: dict[str, object] = {"mcpServers": {"p": {"command": "npx"}}}
+        mcp_json: dict[str, object] = {"mcpServers": {"m": {"command": "npx"}}}
+        bad = {"user": user, "project": slot, "mcp-json": mcp_json}[where]
+        bad["mcpServers"] = value
+        user["projects"] = {claude_key(tmp_path): slot}
+        (sandbox_home / ".claude.json").write_text(json.dumps(user), encoding="utf-8")
+        (tmp_path / ".mcp.json").write_text(json.dumps(mcp_json), encoding="utf-8")
+        gaps: dict[str, str] = {}
+
+        names = {c.name for c in ih.scan_claude_code(tmp_path, gaps)}
+
+        label, reason, lost = {
+            "user": ("Claude Code (user)", "unreadable", "u"),
+            "project": ("Claude Code (project)", "unreadable", "p"),
+            "mcp-json": (".mcp.json (project)", "mcp_json_unreadable", "m"),
+        }[where]
+        assert gaps == {label: reason}
+        assert names == {"u", "p", "m"} - {lost}
+
+    @pytest.mark.parametrize(
+        "projects",
+        [[], None, "x", "slot-int", "slot-null", "slot-list"],
+    )
+    def test_a_wrong_type_projects_or_slot_is_a_gap_for_the_project_source(
+        self, sandbox_home, tmp_path, projects
+    ):
+        (tmp_path / ".git").mkdir()
+        if isinstance(projects, str) and projects.startswith("slot-"):
+            slot = {"slot-int": 3, "slot-null": None, "slot-list": []}[projects]
+            projects = {claude_key(tmp_path): slot}
+        cfg = {"mcpServers": {"u": {"command": "npx"}}, "projects": projects}
+        (sandbox_home / ".claude.json").write_text(json.dumps(cfg), encoding="utf-8")
+        gaps: dict[str, str] = {}
+
+        assert [c.name for c in ih.scan_claude_code(tmp_path, gaps)] == ["u"]
+        assert gaps == {"Claude Code (project)": "unreadable"}
+
+    def test_an_unknown_key_outranks_a_wrong_type_projects(self, sandbox_home, tmp_path):
+        (tmp_path / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+        cfg = {"mcpServers": {"u": {"command": "npx"}}, "projects": []}
+        (sandbox_home / ".claude.json").write_text(json.dumps(cfg), encoding="utf-8")
+        gaps: dict[str, str] = {}
+
+        assert [c.name for c in ih.scan_claude_code(tmp_path, gaps)] == ["u"]
+        assert gaps == {"Claude Code (project)": "no_key"}
+
+    @pytest.mark.parametrize(
+        "cfg",
+        [
+            {"mcpServers": {}},
+            {},
+            {"projects": {}},
+            {"projects": {"/some/other/repo": {"mcpServers": []}}},
+            {"projects": {"KEY": {}}},
+            {"projects": {"KEY": {"mcpServers": {}}}},
+        ],
+        ids=["empty-servers", "no-servers", "no-slot", "other-slot", "slot-no-servers", "empty"],
+    )
+    def test_an_empty_or_missing_section_is_inspected(self, sandbox_home, tmp_path, cfg):
+        (tmp_path / ".git").mkdir()
+        raw = json.dumps(cfg).replace('"KEY"', json.dumps(claude_key(tmp_path)))
+        (sandbox_home / ".claude.json").write_text(raw, encoding="utf-8")
+        (tmp_path / ".mcp.json").write_text('{"mcpServers": {}}', encoding="utf-8")
+        gaps: dict[str, str] = {}
+
+        assert ih.scan_claude_code(tmp_path, gaps) == []
+        assert gaps == {}
+
     @pytest.mark.parametrize("raw", [b"{not json", b"[]", b"\xff"])
     def test_unreadable_mcp_json_is_a_gap(self, sandbox_home, tmp_path, raw):
         (tmp_path / ".git").mkdir()
