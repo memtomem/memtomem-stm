@@ -2558,10 +2558,10 @@ class TestWriteMcpJsonParseSafety:
         prior = b'{"mcpServers": {"existing": {"command": "keep-me"}}}'
         mcp_path.write_bytes(prior)
 
-        def boom(self: Path, *args: object, **kwargs: object) -> str:
+        def boom(path: Path) -> str:
             raise OSError("simulated read failure")
 
-        monkeypatch.setattr(Path, "read_text", boom)
+        monkeypatch.setattr("memtomem_stm.cli.proxy.read_regular_text", boom)
 
         with pytest.raises(SystemExit) as excinfo:
             self._write(tmp_path)

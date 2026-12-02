@@ -56,6 +56,26 @@ changes inline only. See the deprecation policy in
   (#1687).
   **Behavior change**: in that window the proxy keeps the previous config instead of switching
   to env/default settings.
+- `mms host sync --apply` no longer deletes the registry entries imported from a
+  Cursor, Codex or Claude Desktop config that exists but cannot be read (part of
+  issue #1680). The scan read such a file as an empty one. It now reports the
+  source as not inspected (new reason `host_config_unreadable`) and keeps the
+  entry and its baseline, with or without `--force`. This covers a file that is
+  not a regular file, does not parse or is not an object, and a server
+  collection of the wrong type. A Codex user config whose servers, or trust
+  entry for the current directory, cannot be read keeps the project layer's
+  entries too. A missing config, and a readable one without the entry, follow
+  the existing matching and removal rules. A FIFO at one of these paths no
+  longer blocks `mms import` or `mms host`. Nor does a Cursor, Claude Desktop
+  or `.mcp.json` FIFO block the discovery in `mms init`,
+  `mms add --from-clients` and `mms prune`, and a FIFO `.mcp.json` makes
+  `mms init` / `mms register` refuse to write it instead of blocking. Still
+  unchanged: `~/.claude.json` (a FIFO there blocks, and a wrong-type
+  `mcpServers` reads as empty).
+  **Behavior change**: `mms import` prints a `not inspected` note for each such
+  source, and a Codex user config that parses but whose servers or trust entry
+  for the current directory are malformed no longer contributes the entries it
+  holds (neither to the scan nor to the `codex mcp list` comparison).
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
