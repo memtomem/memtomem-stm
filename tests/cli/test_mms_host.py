@@ -24,7 +24,7 @@ from click.testing import CliRunner
 
 from memtomem_stm.cli.mms_host import host_group
 from memtomem_stm.cli.mms_import import import_command
-from memtomem_stm.mms import drift, state
+from memtomem_stm.mms import drift, import_hosts, state
 from memtomem_stm.mms.drift import HASH_VERSION, compute_drift_hash, legacy_v1_hash
 from helpers import claude_key, set_home
 
@@ -38,6 +38,8 @@ def runner() -> CliRunner:
 def sandbox(tmp_path, monkeypatch):
     """Pin HOME so ``~/.mms`` and ``~/.claude.json`` etc. land in tmp."""
     set_home(monkeypatch, tmp_path)
+    # Claude Desktop's path on Windows comes from APPDATA, which HOME does not cover.
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     cwd = tmp_path / "proj"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
@@ -3873,3 +3875,274 @@ class TestSyncPlanNothingToApply:
             else "not inspected (kept)"
         )
         assert any(footer in ln for ln in lines[nothing_at + 1 :]), res.output
+
+
+# ---------------------------------------------------------------------------
+# Cursor, Codex and Claude Desktop configs that cannot be read (#1680)
+# ---------------------------------------------------------------------------
+
+
+_UNREADABLE = "host_config_unreadable"
+
+
+def _codex_trust(cwd: Path, value: str = 'trust_level = "trusted"') -> str:
+    return f"[projects.{json.dumps(str(cwd.resolve()), ensure_ascii=False)}]\n{value}\n"
+
+
+class _HostFile:
+    """One host config file holding the entry ``kept``, importable from its host."""
+
+    def __init__(self, sandbox, kind: str, desktop: Path) -> None:
+        home, cwd = sandbox["home"], sandbox["cwd"]
+        self.host, self.label, self.path = {
+            "cursor-user": ("cursor", "Cursor (user)", home / ".cursor" / "mcp.json"),
+            "cursor-project": ("cursor", "Cursor (project)", cwd / ".cursor" / "mcp.json"),
+            "codex-user": ("codex", "Codex CLI", home / ".codex" / "config.toml"),
+            "codex-project": ("codex", "Codex CLI (project)", cwd / ".codex" / "config.toml"),
+            "desktop": ("claude-desktop", "Claude Desktop", desktop),
+        }[kind]
+        self.toml = self.path.suffix == ".toml"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "codex-project":
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text(_codex_trust(cwd), encoding="utf-8")
+        self.write(
+            '[mcp_servers.kept]\ncommand = "npx"\n',
+            '{"mcpServers": {"kept": {"command": "npx"}}}',
+        )
+
+    def write(self, toml: str, json_text: str) -> None:
+        self.path.write_text(toml if self.toml else json_text, encoding="utf-8")
+
+    def import_(self, runner) -> None:
+        res = runner.invoke(
+            import_command, ["--from", self.host, "--apply", "--allow-project-configs"]
+        )
+        assert res.exit_code == 0, res.output
+        assert state.load_import_state().entries["kept"].source_label == self.label
+
+
+def _make_directory(f: _HostFile) -> None:
+    f.path.unlink()
+    f.path.mkdir()
+
+
+def _make_parent_a_file(f: _HostFile) -> None:
+    f.path.unlink()
+    f.path.parent.rmdir()
+    f.path.parent.write_text("", encoding="utf-8")
+
+
+_BROKEN = {
+    "directory": _make_directory,
+    "unparsable": lambda f: f.write("{not valid", "{not valid"),
+    "not-utf8": lambda f: f.path.write_bytes(b'\xff\xfe = "x"'),
+    "list-collection": lambda f: f.write("mcp_servers = []\n", '{"mcpServers": []}'),
+    "scalar-collection": lambda f: f.write("mcp_servers = 0\n", '{"mcpServers": 0}'),
+    # TOML has no null and no non-table top level.
+    "null-collection": lambda f: f.write('mcp_servers = ""\n', '{"mcpServers": null}'),
+    "non-object": lambda f: f.write('mcp_servers = "x"\n', "[]"),
+}
+_REALLY_GONE = {
+    "empty": lambda f: f.write("", "{}"),
+    "empty-collection": lambda f: f.write("[mcp_servers]\n", '{"mcpServers": {}}'),
+    "missing": lambda f: f.path.unlink(),
+    "parent-is-a-file": _make_parent_a_file,
+}
+_HOST_KINDS = ["cursor-user", "cursor-project", "codex-user", "codex-project", "desktop"]
+
+
+class TestUnreadableHostConfig:
+    """A config that exists but cannot be read is skipped, not read as empty:
+    ``sync --apply`` used to delete every entry baselined from it (#1680)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_host_probe(self, monkeypatch):
+        monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+
+    @pytest.fixture
+    def host_file(self, request, sandbox, monkeypatch):
+        desktop = sandbox["home"] / "desktop" / "claude_desktop_config.json"
+        monkeypatch.setattr(import_hosts, "_desktop_config_path", lambda: desktop)
+        return _HostFile(sandbox, request.param, desktop)
+
+    @pytest.mark.parametrize("force", [False, True], ids=["apply", "apply-force"])
+    @pytest.mark.parametrize("how", sorted(_BROKEN))
+    @pytest.mark.parametrize("host_file", _HOST_KINDS, indirect=True)
+    def test_entry_and_baseline_are_kept(self, runner, host_file, how, force):
+        host_file.import_(runner)
+        entry = state.load_registry().servers["kept"]
+        baselines = state.load_import_state().entries
+        _BROKEN[how](host_file)
+
+        res = _status(runner, "--json")
+        assert res.exit_code == 0, res.output
+        [row] = json.loads(res.output)["entries"]
+        assert (row["state"], row.get("reason")) == ("not_inspected", _UNREADABLE)
+
+        res = _sync(runner, "--apply", *(["--force"] if force else []), "--yes", "--json")
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["plan"]["remove"] == []
+        assert payload["summary"]["removed"] == 0
+        assert payload["summary"]["restamped"] == 0
+        assert payload["plan"]["not_inspected"] == [
+            {"name": "kept", "source_label": host_file.label, "reason": _UNREADABLE}
+        ]
+        assert state.load_registry().servers == {"kept": entry}
+        assert state.load_import_state().entries == baselines
+
+    @pytest.mark.parametrize("how", sorted(_REALLY_GONE))
+    @pytest.mark.parametrize("host_file", _HOST_KINDS, indirect=True)
+    def test_a_readable_or_missing_config_still_removes_it(self, runner, host_file, how):
+        host_file.import_(runner)
+        _REALLY_GONE[how](host_file)
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["plan"]["not_inspected"] == []
+        assert [r["name"] for r in payload["plan"]["remove"]] == ["kept"]
+        assert "kept" not in state.load_registry().servers
+        assert "kept" not in state.load_import_state().entries
+
+    @pytest.mark.parametrize("host_file", ["cursor-user"], indirect=True)
+    def test_scan_names_only_the_unreadable_layer(self, runner, sandbox, host_file):
+        host_file.write("", "{not valid")
+        project = sandbox["cwd"] / ".cursor" / "mcp.json"
+        project.parent.mkdir()
+        project.write_text('{"mcpServers": {"p": {"command": "npx"}}}', encoding="utf-8")
+
+        res = _scan(runner, "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["not_inspected"] == [{"source": "Cursor (user)", "reason": _UNREADABLE}]
+        assert [r["name"] for r in payload["entries"]] == ["p"]
+
+
+_USER_SRV = '[mcp_servers.user-srv]\ncommand = "npx"\n'
+
+
+def _import_both_codex_layers(runner, sandbox) -> tuple[Path, dict]:
+    cwd = sandbox["cwd"]
+    user = sandbox["home"] / ".codex" / "config.toml"
+    user.parent.mkdir()
+    user.write_text(_USER_SRV + _codex_trust(cwd), encoding="utf-8")
+    (cwd / ".codex").mkdir()
+    (cwd / ".codex" / "config.toml").write_text(
+        '[mcp_servers.proj-srv]\ncommand = "npx"\n', encoding="utf-8"
+    )
+    res = runner.invoke(import_command, ["--from", "codex", "--apply", "--allow-project-configs"])
+    assert res.exit_code == 0, res.output
+    baselines = state.load_import_state().entries
+    assert {n: b.source_label for n, b in baselines.items()} == {
+        "user-srv": "Codex CLI",
+        "proj-srv": "Codex CLI (project)",
+    }
+    return user, baselines
+
+
+# Codex user configs whose servers or trust decision for the cwd STM cannot read.
+_CODEX_USER_UNREADABLE = {
+    "unparsable": lambda cwd: "{not valid",
+    "servers-list": lambda cwd: "mcp_servers = []\n",
+    "servers-list-with-trust": lambda cwd: "mcp_servers = []\n" + _codex_trust(cwd),
+    "projects-list": lambda cwd: "projects = []\n",
+    "projects-list-with-servers": lambda cwd: "projects = []\n" + _USER_SRV,
+    "slot-integer": lambda cwd: _USER_SRV + f"[projects]\n{json.dumps(str(cwd.resolve()), ensure_ascii=False)} = 3\n",
+    "trust-list": lambda cwd: _USER_SRV + _codex_trust(cwd, "trust_level = []"),
+    "trust-table": lambda cwd: _USER_SRV + _codex_trust(cwd, "trust_level = {}"),
+    "trust-unknown": lambda cwd: _USER_SRV + _codex_trust(cwd, 'trust_level = "bogus"'),
+    "trust-case": lambda cwd: _USER_SRV + _codex_trust(cwd, 'trust_level = "Trusted"'),
+}
+
+
+class TestUnreadableCodexUserConfig:
+    """The user config admits the project layer, so a section of it STM cannot
+    read is not a revoked trust either: both layers are kept (#1680)."""
+
+    @pytest.fixture(autouse=True)
+    def _only_codex(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+        # ``HOME`` does not cover Claude Desktop's path on Windows (%APPDATA%).
+        absent = tmp_path / "desktop" / "absent.json"
+        monkeypatch.setattr(import_hosts, "_desktop_config_path", lambda: absent)
+
+    @pytest.mark.parametrize("force", [False, True], ids=["apply", "apply-force"])
+    @pytest.mark.parametrize("how", sorted(_CODEX_USER_UNREADABLE))
+    def test_both_layers_are_kept(self, runner, sandbox, how, force):
+        user, baselines = _import_both_codex_layers(runner, sandbox)
+        registry = state.load_registry().servers
+        user.write_text(_CODEX_USER_UNREADABLE[how](sandbox["cwd"]), encoding="utf-8")
+
+        res = _sync(runner, "--apply", *(["--force"] if force else []), "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["plan"]["remove"] == []
+        assert sorted((r["name"], r["reason"]) for r in payload["plan"]["not_inspected"]) == [
+            ("proj-srv", _UNREADABLE),
+            ("user-srv", _UNREADABLE),
+        ]
+        assert state.load_registry().servers == registry
+        assert state.load_import_state().entries == baselines
+
+    @pytest.mark.parametrize(
+        "trust", ['trust_level = "untrusted"', "", None], ids=["untrusted", "no-level", "no-slot"]
+    )
+    def test_a_revoked_trust_still_removes_the_project_entry(self, runner, sandbox, trust):
+        user, _ = _import_both_codex_layers(runner, sandbox)
+        slot = "" if trust is None else _codex_trust(sandbox["cwd"], trust)
+        user.write_text(_USER_SRV + slot, encoding="utf-8")
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert [r["name"] for r in payload["plan"]["remove"]] == ["proj-srv"]
+        assert payload["plan"]["not_inspected"] == []
+        assert set(state.load_registry().servers) == {"user-srv"}
+
+    @pytest.mark.parametrize("force", [False, True], ids=["apply", "apply-force"])
+    @pytest.mark.parametrize("text", ["{not valid", "mcp_servers = []\n"])
+    def test_an_unreadable_project_config_leaves_the_user_layer_inspected(
+        self, runner, sandbox, text, force
+    ):
+        _, baselines = _import_both_codex_layers(runner, sandbox)
+        registry = state.load_registry().servers
+        (sandbox["cwd"] / ".codex" / "config.toml").write_text(text, encoding="utf-8")
+
+        res = _status(runner, "--json")
+        assert res.exit_code == 0, res.output
+        assert {r["name"]: r["state"] for r in json.loads(res.output)["entries"]} == {
+            "user-srv": "unchanged",
+            "proj-srv": "not_inspected",
+        }
+
+        res = _sync(runner, "--apply", *(["--force"] if force else []), "--yes", "--json")
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["plan"]["remove"] == []
+        assert [(r["name"], r["reason"]) for r in payload["plan"]["not_inspected"]] == [
+            ("proj-srv", _UNREADABLE)
+        ]
+        assert state.load_registry().servers == registry
+        assert state.load_import_state().entries == baselines
+
+    def test_another_projects_malformed_slot_is_not_a_gap(self, runner, sandbox):
+        """Only the current directory's slot is read, so only it can be a gap."""
+        user, baselines = _import_both_codex_layers(runner, sandbox)
+        user.write_text(
+            _USER_SRV + _codex_trust(sandbox["cwd"]) + '[projects."/other"]\ntrust_level = []\n',
+            encoding="utf-8",
+        )
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert (payload["plan"]["remove"], payload["plan"]["not_inspected"]) == ([], [])
+        assert payload["summary"]["unchanged"] == 2
+        assert state.load_import_state().entries == baselines
