@@ -580,7 +580,7 @@ def _rotation_guard(path: Path, as_json: bool) -> Iterator[bool]:
         _feedback_failure(
             as_json,
             "lock_failed",
-            "cannot create the rotation lock beside {path}: {error}",
+            "cannot open or prepare the rotation lock beside {path}: {error}",
             values={"path": path, "error": exc},
         )
     try:

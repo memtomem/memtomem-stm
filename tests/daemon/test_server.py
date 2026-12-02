@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import re
 import signal
 import subprocess
@@ -1998,3 +1999,53 @@ def test_run_ignores_clean_cancel_scope_shutdown(
 
     rc = daemon_server.run(cfg)
     assert rc == 0
+
+
+# ── a lifetime-lock path that is not a regular file (#1673) ─────────────────
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+@_needs_fifo
+async def test_daemon_exits_without_a_lock_attempt_when_the_lock_path_is_a_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Before, on macOS: flock failed on the FIFO, so the daemon retried and
+    # then blamed "another daemon"; on Linux it locked the pipe and served.
+    from memtomem_stm.daemon import locking
+
+    cfg = _config(tmp_path)
+    os.mkfifo(_lock_path(cfg))
+    attempts: list[int] = []
+    monkeypatch.setattr(locking, "try_lock", lambda fd: attempts.append(fd) or False)
+    server = DaemonServer(cfg)
+
+    def _no_engine() -> None:
+        raise AssertionError("built an engine without the lock")
+
+    server._build_engine = _no_engine  # type: ignore[method-assign]
+    caplog.set_level(logging.WARNING, logger="memtomem_stm.daemon.server")
+    rc = await asyncio.wait_for(server.serve(), timeout=10.0)
+    assert rc == 0
+    assert attempts == []
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("could not open the lock file" in m for m in messages)
+    assert not any("another daemon already owns the lock" in m for m in messages)
+
+
+@_needs_fifo
+def test_request_spawn_reports_a_fifo_lock_path_as_a_setup_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Before: the FIFO read as a held lock, so a daemon was assumed alive and
+    # nothing was logged (macOS), or the probe locked the pipe (Linux).
+    from memtomem_stm.daemon import spawn
+
+    cfg = _config(tmp_path)
+    os.mkfifo(_lock_path(cfg))
+    launched: list[bool] = []
+    monkeypatch.setattr(spawn, "_spawn_detached", lambda: launched.append(True))
+    caplog.set_level(logging.DEBUG, logger="memtomem_stm.daemon.spawn")
+    assert spawn.request_spawn(cfg) is False
+    assert launched == []
+    assert any("could not open lock file" in r.getMessage() for r in caplog.records)

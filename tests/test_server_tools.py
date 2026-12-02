@@ -2323,6 +2323,59 @@ class TestSelectionStats:
         assert "Selection Stats" in result
         assert threads == [threading.get_ident()]
 
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            pytest.param(
+                "fifo",
+                marks=pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO"),
+            ),
+            "directory",
+        ],
+    )
+    async def test_a_special_lock_path_reads_in_the_worker_without_locking(
+        self, tmp_path, monkeypatch, kind
+    ):
+        """Nothing rotates while the lock path is not a regular file, so the
+        read stays off the loop with no lock attempt (#1673). Before, a FIFO
+        was opened and locked (or not, on macOS) and a directory failed to
+        open, which sent the read onto the loop."""
+        import threading
+
+        from memtomem_stm import server
+        from memtomem_stm.proxy import selection_log as selection_log_module
+
+        log = _selection_log(tmp_path)
+        log.log_selection(
+            server="gh",
+            selected_tool="gh__a",
+            candidate_tools=["gh__a"],
+            arguments={},
+            trace_id=None,
+        )
+        lock_path = selection_log_module.rotation_lock_path(log.path)
+        if kind == "fifo":
+            os.mkfifo(lock_path)
+        else:
+            lock_path.mkdir()
+        attempts: list[int] = []
+        monkeypatch.setattr(
+            selection_log_module, "try_lock", lambda fd: attempts.append(fd) or False
+        )
+        threads: list[int] = []
+        real = server.aggregate_selection_log
+
+        def probe(path):
+            threads.append(threading.get_ident())
+            return real(path)
+
+        monkeypatch.setattr(server, "aggregate_selection_log", probe)
+        result = await stm_selection_stats(ctx=_ctx_with_selection(tmp_path, log=log))
+
+        assert "Selection Stats" in result
+        assert len(threads) == 1 and threads[0] != threading.get_ident()
+        assert attempts == []
+
     async def test_lock_setup_failure_reads_on_the_loop(self, tmp_path, monkeypatch):
         """The lock file cannot be created. The error may be transient, so the
         writer may still rotate later; the read moves back onto the loop."""

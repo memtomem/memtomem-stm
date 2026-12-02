@@ -36,7 +36,12 @@ file mode alone guards the content). When the log reaches `max_bytes` it
 rotates (`log → log.1 → … → log.N`, oldest dropped; `max_backups: 0`
 truncates instead). Rotation moves nothing when the path does not resolve to a
 regular file or cannot be checked; an append to a path that resolves to anything
-else (a FIFO, a device, a directory) is refused and counts a write error.
+else (a FIFO, a device, a directory) is refused and counts a write error. The
+rotation lock beside the log (`<log>.rotate.lock`) is different: when it is
+not a regular file, appends still go to the log, every rotation is deferred,
+and each writer logs one warning, so the log grows past `max_bytes`. Replace
+that path with a regular file only after stopping every process that uses the
+log; a process still holding the old lock would not exclude one using the new.
 `sample_rate` keeps the given fraction of calls and
 applies to the selection+execution pair atomically — and a selection whose
 write was not confirmed also skips its execution event — so neither sampling

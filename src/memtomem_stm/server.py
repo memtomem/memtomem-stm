@@ -96,6 +96,7 @@ from memtomem_stm.utils import child_reaper
 from memtomem_stm.utils.anyio_shutdown import await_or_warn, is_clean_cancel_scope_shutdown
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.json_out import escape_lone_surrogates, require_utf8_identifier
+from memtomem_stm.utils.locking import NotARegularFileError
 from memtomem_stm.utils.loop_exceptions import new_redacting_loop
 from memtomem_stm.utils.parent_liveness import ParentLivenessWatcher
 from memtomem_stm.utils.redact import exception_summary
@@ -2686,10 +2687,19 @@ def _aggregate_selection_log_unrotated(path: Path) -> dict[str, Any] | None:
     the loop instead: another reader held it for the whole retry budget, or
     it could not be set up. A setup error may be transient (``EMFILE``), so it
     is no evidence that the writer cannot rotate.
+
+    A lock path that is not a regular file is the exception: the read stays
+    off the loop without the lock (#1673). This process's writer refuses the
+    same path and defers, so it cannot rotate mid-read; an older build
+    sharing the log on Linux, where a FIFO lock still works, can, and the
+    stats may then pair a stale backup count with a fresh active log. The
+    on-loop fallback would not exclude that writer either.
     """
     try:
         guard = rotation_lock(path, attempts=_SELECTION_STATS_LOCK_ATTEMPTS)
         acquired = guard.__enter__()
+    except NotARegularFileError:
+        return aggregate_selection_log(path)
     except OSError:
         return None
     try:
