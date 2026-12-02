@@ -41,6 +41,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Two feedback-store failures that nobody awaits are now logged with the
+  summary other STM errors show instead of the exception's message (issue
+  #1678). A write the caller stopped waiting for logged its exception's
+  message at DEBUG, and a failure callback that raised an `Exception` logged
+  its traceback; both are now summary lines on `memtomem_stm.surfacing.store_io`. A store
+  close that teardown handed to a background thread, because the worker was
+  still busy, let its failure escape to `threading.excepthook`, whose default
+  prints the traceback with every message in it to stderr regardless of STM's
+  log settings; it is now a WARNING with the summary. A message can quote what
+  the failing statement carried. Not covered: on Python 3.14, a write
+  abandoned on an event loop STM does not own can still be reported by that
+  loop's own exception handler.
 - A lock file path that holds something other than a regular file (a FIFO, a
   device, a directory) is refused when it is opened, instead of being locked
   or read as held (#1673). On macOS `flock` fails on a FIFO, which every
@@ -162,6 +174,10 @@ changes inline only. See the deprecation policy in
   supply the omitted fields, when the combined entry validated, and is now
   refused: with no other source, a `COMMAND`-only override fails validation,
   and one that sets `PREFIX` gets defaults instead of the FIFO's values.
+- The Toolgraph policy gateway guide's walkthrough follows the layout Toolgraph's
+  quickstart creates: it registers the quickstart's own fixture and compiles with
+  the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
+  Toolgraph source checkout. Documentation only. (#1685, issue #1585)
 
 ## [0.8.0] — 2026-12-01
 

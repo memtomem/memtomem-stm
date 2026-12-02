@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from mcp.types import Annotations, CallToolResult, ImageContent, TextContent
+from pydantic import computed_field
 
 from memtomem_stm.proxy.cache import ProxyCache
 from memtomem_stm.proxy.config import (
@@ -691,109 +692,271 @@ _SHARED_FULL = Annotations(
 )
 
 
+def _ann(**fields) -> Annotations:
+    # model_construct skips SDK validation, so raw values (True for a priority,
+    # a tuple audience, NaN) reach the predicate as the upstream could not send
+    # them but a buggy producer could.
+    return Annotations.model_construct(**fields)
+
+
+def _block(annotations=None, **fields) -> TextContent:
+    return TextContent.model_construct(type="text", text="x", annotations=annotations, **fields)
+
+
+class _WiderBlock(TextContent):
+    title: str | None = None
+
+
+class _ComputedBlock(TextContent):
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def title(self) -> str:
+        return "emitted by the dump, absent from model_fields"
+
+
+class _WiderAnnotations(Annotations):
+    title: str | None = None
+
+
+class _DuckBlock:
+    type = "text"
+    text = "x"
+    meta = None
+    annotations = None
+
+
+def _retained_extra_block() -> TextContent:
+    # An exact SDK block whose instance retained keys, one of them named like
+    # a field. ``extra="allow"`` at validation, not a subclass.
+    block = TextContent.model_validate(
+        {"type": "text", "text": "x", "_meta": None, "meta": {"span": [0, 1]}, "foo": 1},
+        extra="allow",
+    )
+    assert block.model_extra
+    return block
+
+
+def _retained_extra_annotations() -> TextContent:
+    block = TextContent.model_validate(
+        {"type": "text", "text": "x", "annotations": {"audience": ["user"], "foo": 1}},
+        extra="allow",
+    )
+    assert type(block.annotations) is Annotations
+    assert block.annotations.model_extra
+    return block
+
+
 class TestSharedMetadataPredicate:
-    """Raw dumped metadata, so no SDK validation normalizes the values first."""
+    """The gate reads SDK objects; ``model_construct`` supplies raw values."""
 
     @pytest.mark.parametrize(
-        "metas",
+        "blocks",
         [
             # Python ``==`` calls each of these pairs equal.
-            [{"annotations": {"priority": True}}, {"annotations": {"priority": 1}}],
-            [{"annotations": {"priority": 1}}, {"annotations": {"priority": 1.0}}],
-            [{"annotations": {"audience": [False]}}, {"annotations": {"audience": [0]}}],
+            [_block(_ann(priority=True)), _block(_ann(priority=1))],
+            [_block(_ann(priority=1)), _block(_ann(priority=1.0))],
+            [_block(_ann(audience=[False])), _block(_ann(audience=[0]))],
             # Order is part of the value.
             [
-                {"annotations": {"audience": ["user", "assistant"]}},
-                {"annotations": {"audience": ["assistant", "user"]}},
+                _block(_ann(audience=["user", "assistant"])),
+                _block(_ann(audience=["assistant", "user"])),
             ],
-            # One block tagged, one not.
-            [{"annotations": {"audience": ["user"]}}, {}],
-            # Keys outside the allowlist, equal or not.
-            [{"annotations": {"audience": ["user"], "title": "x"}}] * 2,
-            [{"annotations": {"audience": ["user"]}, "_meta": {}}] * 2,
-            [{"annotations": {"audience": ["user"]}, "_meta": {"span": [0, 5]}}] * 2,
-            [{"annotations": {"audience": ["user"]}, "extra": 1}] * 2,
+            # One block tagged, one not, in either order.
+            [_block(_ann(audience=["user"])), _block()],
+            [_block(), _block(_ann(audience=["user"]))],
+            # Present-but-empty annotations are not "no annotations".
+            [_block(), _block(_ann())],
+            [_block(_ann()), _block()],
+            # Each allowlisted field decides on its own: the other two are equal.
+            [
+                _block(_ann(audience=["user"], priority=0.5, last_modified="2026-01")),
+                _block(_ann(audience=["user"], priority=0.5, last_modified="2026-02")),
+            ],
+            [
+                _block(_ann(audience=["user"], priority=0.5, last_modified="2026")),
+                _block(_ann(audience=["user"], priority=0.6, last_modified="2026")),
+            ],
+            [
+                _block(_ann(audience=["user"], priority=0.5, last_modified="2026")),
+                _block(_ann(audience=["assistant"], priority=0.5, last_modified="2026")),
+            ],
+            [_block(_ann(last_modified="2026")), _block(_ann())],
+            # Block _meta, equal or not, empty or not.
+            [_block(_ann(audience=["user"]), meta={})] * 2,
+            [_block(_ann(audience=["user"]), meta={"span": [0, 5]})] * 2,
         ],
     )
-    def test_not_shared(self, metas):
+    def test_not_shared(self, blocks):
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        assert _shared_block_independent_metadata(metas) is False
+        assert _shared_block_independent_metadata(blocks) is False
 
     @pytest.mark.parametrize(
-        "meta",
+        "make",
         [
-            {"annotations": {"audience": ["user"], "priority": 0.5, "lastModified": "2026"}},
-            {"annotations": {}},
+            lambda: _block(_ann(audience=["user"], priority=0.5, last_modified="2026")),
+            lambda: _block(_ann()),
+            lambda: _block(),
         ],
+        ids=["full", "empty-annotations", "unannotated"],
     )
-    def test_shared(self, meta):
+    def test_shared(self, make):
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        assert _shared_block_independent_metadata([dict(meta), dict(meta), dict(meta)]) is True
+        assert _shared_block_independent_metadata([make(), make(), make()]) is True
+
+    def test_real_sdk_blocks_are_shared_and_the_shape_is_known(self):
+        # The positive control for every refusal below: the SDK's own validated
+        # blocks with equal values share, so a refusal is the cause of a bypass
+        # and the feature is not silently off on the installed SDK.
+        from memtomem_stm.proxy import manager as manager_module
+
+        assert manager_module._SDK_BLOCK_SHAPE_KNOWN is True
+        blocks = [TextContent(type="text", text=t, annotations=_SHARED_FULL) for t in "abc"]
+        assert manager_module._shared_block_independent_metadata(blocks) is True
 
     def test_stops_at_the_first_mismatch(self):
-        # Blocks after the first that differs are never dumped: a large value
-        # in a later block costs nothing once the answer is known.
+        # Blocks after the first that differs are never read.
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        def metas():
-            yield {"annotations": {"priority": 0.1}}
-            yield {"annotations": {"priority": 0.2}}
+        def blocks():
+            yield _block(_ann(priority=0.1))
+            yield _block(_ann(priority=0.2))
             raise AssertionError("read past the first mismatch")
 
-        assert _shared_block_independent_metadata(metas()) is False
+        assert _shared_block_independent_metadata(blocks()) is False
 
-    def test_compares_without_serializing(self, monkeypatch):
-        # Large annotations that end in the bypass cost a walk over the
-        # values, not a JSON encoding of every block (#1675 review).
+    def test_dumps_nothing_on_either_outcome(self, monkeypatch):
+        # Neither a shared nor a differing list is dumped or serialized to be
+        # compared (#1686, and #1675 review for the serialization).
         import json as json_module
+
+        from pydantic import BaseModel
 
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
         def refuse(*args, **kwargs):
-            raise AssertionError("serialized to compare")
+            raise AssertionError("dumped or serialized to compare")
 
         monkeypatch.setattr(json_module, "dumps", refuse)
+        monkeypatch.setattr(BaseModel, "model_dump", refuse)
+        monkeypatch.setattr(BaseModel, "model_dump_json", refuse)
         big = "é" * 100_000
-        metas = [
-            {"annotations": {"audience": ["user"], "lastModified": big}},
-            {"annotations": {"audience": ["assistant"], "lastModified": big}},
-        ]
-        assert _shared_block_independent_metadata(metas) is False
-        assert _shared_block_independent_metadata([metas[0], dict(metas[0])]) is True
+        user = Annotations(audience=["user"], lastModified=big)
+        other = Annotations(audience=["assistant"], lastModified=big)
+
+        def mk(annotations):
+            return TextContent(type="text", text="x", annotations=annotations)
+
+        assert _shared_block_independent_metadata([mk(user), mk(user), mk(user)]) is True
+        assert _shared_block_independent_metadata([mk(user), mk(user), mk(other)]) is False
 
     @pytest.mark.parametrize(
         ("a", "b", "shared"),
         [
-            ({"priority": float("nan")}, {"priority": float("nan")}, False),
-            ({"audience": ["user", 1]}, {"audience": ["user", 1.0]}, False),
-            ({"audience": ["user"]}, {"audience": ("user",)}, False),
-            ({"audience": [], "priority": 0.5}, {"priority": 0.5, "audience": []}, True),
+            (_ann(priority=float("nan")), _ann(priority=float("nan")), False),
+            (_ann(audience=["user", 1]), _ann(audience=["user", 1.0]), False),
+            (_ann(audience=["user"]), _ann(audience=("user",)), False),
+            (_ann(audience=[], priority=0.5), _ann(priority=0.5, audience=[]), True),
         ],
     )
     def test_type_strict_cases(self, a, b, shared):
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        metas = [{"annotations": a}, {"annotations": b}]
-        assert _shared_block_independent_metadata(metas) is shared
+        assert _shared_block_independent_metadata([_block(a), _block(b)]) is shared
 
-    def test_blocks_without_metadata_count_as_shared(self):
-        # The caller takes the bypass only when this is False, so plain
-        # blocks keep taking the normal path.
+    def test_no_blocks_is_not_shared(self):
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        assert _shared_block_independent_metadata([{}, {}]) is True
         assert _shared_block_independent_metadata([]) is False
 
-    def test_key_order_does_not_count(self):
+    @pytest.mark.parametrize(
+        "make",
+        [
+            # A modeled field beyond the SDK's, set or unset: class-level.
+            lambda: _WiderBlock.model_construct(
+                type="text", text="x", annotations=_SHARED, title="t"
+            ),
+            lambda: _WiderBlock.model_construct(type="text", text="x", annotations=_SHARED),
+            lambda: _ComputedBlock.model_construct(type="text", text="x", annotations=_SHARED),
+            lambda: _block(_WiderAnnotations.model_construct(audience=["assistant"], title="t")),
+            # An exact SDK instance that retained keys, at either level.
+            _retained_extra_block,
+            _retained_extra_annotations,
+            # Annotations that are not the SDK's class at all.
+            lambda: _block({"audience": ["assistant"]}),
+        ],
+        ids=[
+            "modeled-field-set",
+            "modeled-field-unset",
+            "computed-field",
+            "annotations-subclass",
+            "retained-extra-block",
+            "retained-extra-annotations",
+            "raw-dict-annotations",
+        ],
+    )
+    def test_anything_beyond_the_sdk_shape_keeps_the_bypass(self, make):
+        # Each pair carries equal allowlisted values (or none), so only the
+        # refusal can make it bypass.
         from memtomem_stm.proxy.manager import _shared_block_independent_metadata
 
-        metas = [
-            {"annotations": {"audience": ["user"], "priority": 0.5}},
-            {"annotations": {"priority": 0.5, "audience": ["user"]}},
-        ]
-        assert _shared_block_independent_metadata(metas) is True
+        assert _shared_block_independent_metadata([make(), make()]) is False
+
+    def test_a_block_that_is_not_a_text_content_carries_no_metadata(self):
+        # As ``_text_block_metadata`` takes it ({}), so a duck-typed upstream
+        # double keeps merging with its own kind and still differs from an
+        # annotated SDK block.
+        from memtomem_stm.proxy.manager import _shared_block_independent_metadata
+
+        assert _shared_block_independent_metadata([_DuckBlock(), _DuckBlock()]) is True
+        assert _shared_block_independent_metadata([_DuckBlock(), _block(_SHARED)]) is False
+        assert _shared_block_independent_metadata([_block(_SHARED), _DuckBlock()]) is False
+
+    @pytest.mark.parametrize(
+        ("block_cls", "annotations_cls", "known"),
+        [
+            (TextContent, Annotations, True),
+            (_WiderBlock, Annotations, False),
+            (_ComputedBlock, Annotations, False),
+            (TextContent, _WiderAnnotations, False),
+        ],
+        ids=["installed-sdk", "block-field", "block-computed-field", "annotations-field"],
+    )
+    def test_shape_is_known_only_for_the_fields_the_gate_reads(
+        self, block_cls, annotations_cls, known
+    ):
+        # The import-time constant is this calculation on the installed
+        # classes; a class with a field the gate does not read is not known.
+        from memtomem_stm.proxy.manager import _block_shape_is_known
+
+        assert _block_shape_is_known(block_cls, annotations_cls) is known
+
+    def test_a_changed_sdk_shape_turns_the_merge_off(self, monkeypatch):
+        from memtomem_stm.proxy import manager as manager_module
+
+        blocks = [TextContent(type="text", text=t, annotations=_SHARED) for t in "ab"]
+        assert manager_module._shared_block_independent_metadata(blocks) is True
+        monkeypatch.setattr(manager_module, "_SDK_BLOCK_SHAPE_KNOWN", False)
+        assert manager_module._shared_block_independent_metadata(blocks) is False
+
+    def test_sdk_shape_matches_what_the_gate_reads(self):
+        # Drift guard, run in CI instead of on every request: this populated
+        # block of the installed SDK serializes to exactly its values under
+        # exactly the keys the gate reads, so an SDK that adds an alias or a
+        # field, or rewrites one of these values, fails here. A serializer that
+        # only acts on other values is outside what one example can show.
+        block = TextContent(
+            type="text",
+            text="x",
+            annotations=Annotations(audience=["user"], priority=0.5, lastModified="2026"),
+            _meta={},
+        )
+        dumped = block.model_dump(by_alias=True, exclude={"type", "text"}, exclude_none=True)
+        assert dumped == {
+            "annotations": {"audience": ["user"], "priority": 0.5, "lastModified": "2026"},
+            "_meta": {},
+        }
 
 
 class TestIdenticalAnnotationMerge:
@@ -1059,6 +1222,78 @@ class TestIdenticalAnnotationMerge:
         assert res.content == blocks
         assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
         assert not [b for b in dumped if b.meta is not None]
+
+    @pytest.mark.parametrize(
+        ("audiences", "merged"),
+        [
+            (["user", "assistant"], False),
+            (["user"] * 4 + ["assistant"], False),
+            (["user"] * 5, True),
+        ],
+        ids=["differs-at-second", "differs-at-fifth", "all-equal"],
+    )
+    async def test_gate_dumps_no_block_on_either_outcome(
+        self, make_mgr, monkeypatch, audiences, merged
+    ):
+        # #1686: before it, every block up to and including the first that
+        # differed was dumped (2, 5 and 5 dumps for these shapes). The log
+        # starts before the call, so a dump inside the gate and one made
+        # eagerly at the call site before it both land ahead of "gate-end".
+        # Dumps after the gate (the merged block's template) are not its.
+        from mcp.types import TextContent as SdkTextContent
+
+        from memtomem_stm.proxy import manager as manager_module
+
+        events: list[str] = []
+        real_dump = SdkTextContent.model_dump
+        real_meta = manager_module._text_block_metadata
+        real_gate = manager_module._shared_block_independent_metadata
+
+        def dump_spy(self, *args, **kwargs):
+            events.append("dump")
+            return real_dump(self, *args, **kwargs)
+
+        def meta_spy(block):
+            events.append("dump")
+            return real_meta(block)
+
+        def gate_spy(blocks):
+            events.append("gate-start")
+            try:
+                return real_gate(blocks)
+            finally:
+                events.append("gate-end")
+
+        mgr, store, _ = make_mgr()
+        _seed_budget(mgr, 500)
+        blocks = [
+            TextContent(
+                type="text",
+                text=f"block {i} " + "word " * 500,
+                annotations=Annotations(audience=[audience]),
+            )
+            for i, audience in enumerate(audiences)
+        ]
+        _set_upstream(mgr, CallToolResult(content=blocks))
+        monkeypatch.setattr(SdkTextContent, "model_dump", dump_spy)
+        monkeypatch.setattr(manager_module, "_text_block_metadata", meta_spy)
+        monkeypatch.setattr(manager_module, "_shared_block_independent_metadata", gate_spy)
+        res = await mgr.call_tool("srv", "tool", {})
+
+        assert isinstance(res, CallToolResult)
+        assert events[:1] == ["gate-start"], events
+        assert "dump" not in events[: events.index("gate-end")], events
+        if merged:
+            # Dumps after the gate (the merged block's template) are not its.
+            assert len(res.content) == 1
+            assert res.content[0].annotations == Annotations(audience=["user"])
+        else:
+            # The boundaries are kept: one block per upstream block, each with
+            # its own annotations (the text is bounded by the budget above).
+            assert [b.annotations.audience for b in res.content[: len(blocks)]] == [
+                [audience] for audience in audiences
+            ]
+            assert _latest_bypass_row(store)[3] == "none→metadata_bypass"
 
     async def test_large_differing_annotations_keep_the_boundaries(self, make_mgr):
         mgr, store, _ = make_mgr()
