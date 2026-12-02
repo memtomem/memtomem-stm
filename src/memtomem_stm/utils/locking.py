@@ -15,10 +15,27 @@ import errno
 import importlib
 import logging
 import os
+import stat as stat_module
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+class NotARegularFileError(OSError):
+    """The lock path is something other than a regular file (#1673).
+
+    A FIFO there opens, and then ``flock`` either works (Linux) or fails with
+    ``ENOTSUP`` (macOS), which a non-blocking attempt cannot tell from a held
+    lock; a device or a directory is no lock at all. Its own type so a caller
+    that can carry on without the lock tells it apart from a lock file it
+    could not create.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(errno.EINVAL, "not a regular file")
 
 
 def open_lock_fd(path: Path, *, create: bool = True) -> int:
@@ -28,12 +45,35 @@ def open_lock_fd(path: Path, *, create: bool = True) -> int:
     no target for a link that does not resolve — a path with no file behind it
     raises ``FileNotFoundError``. For a caller that only asks whether a lock
     that already exists is held.
+
+    :class:`NotARegularFileError` is raised when either type check sees
+    anything but a regular file: one before the open, following links, so a
+    special file already there is never opened, and one on the opened
+    descriptor. The open adds ``O_NONBLOCK`` where the platform has it, so a
+    FIFO's open returns and the second check is reached. Not covered: a
+    directory swapped in after the first check fails the open with its own
+    ``OSError``, and a device swapped in is opened, which can block if its
+    driver ignores ``O_NONBLOCK``.
     """
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        if not create:
+            raise
+    else:
+        if not stat_module.S_ISREG(info.st_mode):
+            raise NotARegularFileError()
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _NONBLOCK, 0o600)
     else:
-        fd = os.open(str(path), os.O_RDWR)
+        fd = os.open(str(path), os.O_RDWR | _NONBLOCK)
+    try:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            raise NotARegularFileError()
+    except BaseException:
+        os.close(fd)
+        raise
     if os.name == "nt":  # pragma: no cover - Windows CI
         try:
             if os.fstat(fd).st_size == 0:

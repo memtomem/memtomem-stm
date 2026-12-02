@@ -3995,3 +3995,65 @@ def test_a_writer_alone_still_rotates_an_oversized_log(
     expected = ([original] + backups)[:max_backups]
     for i, data in enumerate(expected, start=1):
         assert path.with_name(f"{path.name}.{i}").read_bytes() == data, f".{i}"
+
+
+# ── A rotation lock path that is not a regular file (#1673) ──────────────────
+
+
+@_needs_fifo
+def test_a_fifo_rotation_lock_defers_rotation_and_keeps_the_records(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Before: macOS deferred silently (flock ENOTSUP read as held); Linux
+    # locked the pipe and rotated.
+    import logging
+
+    path = tmp_path / "selection.jsonl"
+    log = SelectionTelemetryLog(path, max_bytes=10, max_backups=2)
+    log.initialize()
+    seeded = _select(log)  # one record is already past max_bytes
+    assert seeded is not None and path.stat().st_size >= 10
+    os.mkfifo(selection_log_module.rotation_lock_path(path))
+    caplog.set_level(logging.WARNING, logger=selection_log_module.__name__)
+    ids = [_bounded(lambda: _select(log)) for _ in range(3)]
+    assert all(ids)
+    assert log.write_errors == 0 and log.events_written == 4
+    assert not path.with_name(f"{path.name}.1").exists()
+    reader = selection_log_module.TelemetryReader(path, include_rotated=False)
+    assert [r["selection_id"] for r in reader.records()] == [seeded, *ids]
+    warnings = [r for r in caplog.records if "rotation deferred" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_a_rotation_lock_that_cannot_be_created_still_fails_the_append(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Control: only a non-regular lock path is deferred. Any other setup
+    # error keeps failing the append, as it did before #1673.
+    path = tmp_path / "selection.jsonl"
+    log = SelectionTelemetryLog(path, max_bytes=10, max_backups=2)
+    log.initialize()
+    path.write_bytes(b"x" * 101)
+
+    def _refuse(lock_path, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(selection_log_module, "open_lock_fd", _refuse)
+    assert _select(log) is None
+    assert log.write_errors == 1 and log.events_written == 0
+    assert path.read_bytes() == b"x" * 101
+
+
+@_needs_fifo
+def test_feedback_reports_a_fifo_rotation_lock_as_lock_failed(tmp_path: Path) -> None:
+    # Before, on macOS: the lock was never acquired, so the command said the
+    # log was busy.
+    log_path = tmp_path / "log.jsonl"
+    _seed_log(log_path, rows=[{"server": "gh", "tool": "gh__a"}])
+    os.mkfifo(selection_log_module.rotation_lock_path(log_path))
+    result = _bounded(
+        lambda: _run_feedback(tmp_path, log_path, "--last", "--user-corrected", "--json")
+    )
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"] == "lock_failed"
+    assert _feedback_records(log_path) == []

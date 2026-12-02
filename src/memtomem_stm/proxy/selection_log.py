@@ -98,7 +98,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
@@ -114,7 +114,12 @@ from memtomem_stm.utils.fileio import (
     open_regular_file,
     open_regular_file_for_append,
 )
-from memtomem_stm.utils.locking import open_lock_fd, release_lock, try_lock
+from memtomem_stm.utils.locking import (
+    NotARegularFileError,
+    open_lock_fd,
+    release_lock,
+    try_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +307,7 @@ class SelectionTelemetryLog:
         # store ready for an off-loop move without a rewrite.
         self._lock = threading.Lock()
         self._warned_write_failure = False
+        self._warned_lock_path = False
         # Counters are part of the observable contract (wire-in tests
         # snapshot them); mutate only under ``self._lock``.
         self.events_written = 0
@@ -799,6 +805,10 @@ class SelectionTelemetryLog:
         Rotating that again would unlink its records with ``max_backups == 0``,
         and otherwise move them to ``.1`` and, with every slot full, evict the
         oldest backup a rotation early.
+
+        A lock path that is not a regular file defers the rotation and logs a
+        warning once; the append still proceeds. Any other failure to set up
+        the lock propagates, and the append counts a write error.
         """
         try:
             size = self._path.stat().st_size
@@ -811,7 +821,23 @@ class SelectionTelemetryLog:
         # finds the log at its threshold, not per record. A reader (``mms selection feedback``) holding it
         # means a resolve/append is in flight against these exact filenames;
         # deferring is harmless, while renaming underneath that reader is not.
-        with rotation_lock(self._path) as acquired:
+        try:
+            guard = rotation_lock(self._path)
+            acquired = guard.__enter__()
+        except NotARegularFileError:
+            # No writer on this build can rotate while the lock path is not a
+            # regular file: each opens it the same way. Keep the records and
+            # say so once; the log grows past ``max_bytes`` until it is fixed.
+            if not self._warned_lock_path:
+                self._warned_lock_path = True
+                logger.warning(
+                    "Selection-log rotation deferred: %s is not a regular file, so the log "
+                    "grows past max_bytes until it is replaced with one",
+                    rotation_lock_path(self._path),
+                )
+            return
+        with ExitStack() as stack:
+            stack.push(guard)
             if not acquired:
                 logger.debug("Deferring selection-log rotation: the log is locked")
                 return

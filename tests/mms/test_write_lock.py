@@ -15,6 +15,7 @@ race testable without subprocesses.
 
 from __future__ import annotations
 
+import os
 import stat
 import sys
 import threading
@@ -233,3 +234,32 @@ def test_wrapped_commands_keep_help_docstrings(runner):
     assert "Reconcile registry + sidecar" in res.output
     res = runner.invoke(import_command, ["--help"])
     assert "Import MCP definitions" in res.output
+
+
+# ---------------------------------------------------------------------------
+# A lock path that is not a regular file (#1673)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_a_fifo_lock_path_is_unavailable_not_a_timeout(sandbox_home):
+    # Before: the lock attempt failed (macOS) or worked (Linux) on the FIFO,
+    # so a writer either waited out the timeout or locked a pipe.
+    lock = state.write_lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(lock)
+    with pytest.raises(state.WriteLockUnavailable) as raised:
+        with state.write_lock(timeout=5.0):
+            pytest.fail("a FIFO is not a lock")
+    assert "(NotARegularFileError)" in str(raised.value)
+
+
+def test_a_directory_at_the_lock_path_names_the_refusal(runner, cli_sandbox):
+    # A real directory, not an injected error: the message is built from the
+    # exception type, which this change made NotARegularFileError.
+    (cli_sandbox["home"] / ".mms" / ".lock").mkdir(parents=True)
+    res = runner.invoke(host_group, ["sync", "--apply", "--yes"])
+    assert res.exit_code == 1
+    assert "cannot open the write lock" in res.output
+    assert "(NotARegularFileError)" in res.output
+    assert "Traceback" not in res.output

@@ -25,13 +25,14 @@ from memtomem_stm.daemon.locking import (
 )
 from memtomem_stm.utils import locking
 from memtomem_stm.utils.locking import (
+    NotARegularFileError,
     open_lock_fd,
     release_lock,
     try_lock,
     try_lock_strict,
     unlock,
 )
-from helpers import held_empty_lock
+from helpers import _symlink, held_empty_lock
 
 
 def _failing_write(exc: OSError, seen: list[int]):
@@ -217,3 +218,167 @@ def test_a_lock_attempt_that_fails_for_another_reason_is_unknown_not_held(
         os.close(fd)
 
     assert probe_existing_lifetime_lock(path) is LockProbe.UNKNOWN
+
+
+# ── a lock path that is not a regular file (#1673) ───────────────────────────
+
+_needs_fifo = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+
+
+def _special_lock_path(tmp_path: Path, kind: str) -> Path:
+    path = tmp_path / "x.lock"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(tmp_path / "pipe")
+        _symlink(path, tmp_path / "pipe")
+    return path
+
+
+def _spy_open(monkeypatch: pytest.MonkeyPatch, path: Path) -> list[list[int]]:
+    """Record ``[flags]`` for every ``os.open`` of *path* before it runs, and
+    append the fd to that entry when it returns one."""
+    calls: list[list[int]] = []
+    real_open = os.open
+
+    def _open(file, flags, *args, **kwargs):
+        if os.fspath(file) != os.fspath(path):
+            return real_open(file, flags, *args, **kwargs)
+        call = [flags]
+        calls.append(call)
+        fd = real_open(file, flags, *args, **kwargs)
+        call.append(fd)
+        return fd
+
+    monkeypatch.setattr(locking.os, "open", _open)
+    return calls
+
+
+@pytest.mark.parametrize("create", [True, False], ids=["creating", "existing-only"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("fifo", marks=_needs_fifo),
+        "directory",
+        pytest.param("link-to-fifo", marks=_needs_fifo),
+    ],
+)
+def test_a_special_lock_path_is_refused_without_being_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, create: bool
+) -> None:
+    path = _special_lock_path(tmp_path, kind)
+    opened = _spy_open(monkeypatch, path)
+    with pytest.raises(NotARegularFileError) as raised:
+        open_lock_fd(path, create=create)
+    assert raised.value.errno == errno.EINVAL
+    assert opened == []
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no O_NONBLOCK")
+@pytest.mark.parametrize("create", [True, False], ids=["creating", "existing-only"])
+def test_a_regular_lock_file_is_opened_non_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    path = tmp_path / "x.lock"
+    path.touch()
+    opened = _spy_open(monkeypatch, path)
+    release_lock(open_lock_fd(path, create=create))
+    ((flags, _),) = opened
+    assert flags & os.O_NONBLOCK
+
+
+@_needs_fifo
+def test_a_descriptor_that_is_not_a_regular_file_is_refused_and_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The path check is made to pass, as for a FIFO swapped in after it.
+    path = tmp_path / "x.lock"
+    os.mkfifo(path)
+    regular = os.stat(__file__)
+    real_stat = os.stat
+
+    def _stat(file, *args, **kwargs):
+        if os.fspath(file) == os.fspath(path):
+            return regular
+        return real_stat(file, *args, **kwargs)
+
+    opened = _spy_open(monkeypatch, path)
+    monkeypatch.setattr(locking.os, "stat", _stat)
+    with pytest.raises(NotARegularFileError):
+        open_lock_fd(path, create=False)
+    monkeypatch.undo()
+    ((_, fd),) = opened
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
+def test_an_fstat_failure_closes_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "x.lock"
+    path.touch()
+    opened = _spy_open(monkeypatch, path)
+
+    def _fstat(fd):
+        raise OSError(errno.EIO, "io")
+
+    monkeypatch.setattr(locking.os, "fstat", _fstat)
+    with pytest.raises(OSError) as raised:
+        open_lock_fd(path)
+    assert raised.value.errno == errno.EIO
+    monkeypatch.undo()
+    ((_, fd),) = opened
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
+@_needs_fifo
+def test_probes_report_a_fifo_lock_path_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before: the creating probe read HELD on macOS (flock ENOTSUP) and FREE
+    # on Linux (flock works on a FIFO).
+    path = _special_lock_path(tmp_path, "fifo")
+    attempts: list[int] = []
+    monkeypatch.setattr(daemon_locking, "_try_lock_strict", lambda fd: attempts.append(fd))
+    monkeypatch.setattr(daemon_locking, "_try_lock", lambda fd: attempts.append(fd))
+    with probe_lifetime_lock(path) as state:
+        assert state is LockProbe.UNKNOWN
+    assert probe_existing_lifetime_lock(path) is LockProbe.UNKNOWN
+    assert attempts == []
+
+
+@pytest.mark.parametrize("create", [True, False], ids=["creating", "existing-only"])
+def test_a_non_regular_descriptor_is_closed_before_the_windows_initialising_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    # Runs the Windows path everywhere: the descriptor check must come before
+    # the byte write, and an injected fstat failure alone cannot show that,
+    # because the write's own cleanup closes the fd too.
+    path = tmp_path / "x.lock"
+    path.touch()
+    opened = _spy_open(monkeypatch, path)
+    directory = os.stat(tmp_path)
+    real_fstat = os.fstat
+
+    def _fstat(fd):
+        if opened and opened[-1][1:] == [fd]:
+            return directory
+        return real_fstat(fd)
+
+    writes: list[int] = []
+    monkeypatch.setattr(locking.os, "fstat", _fstat)
+    monkeypatch.setattr(locking.os, "write", lambda fd, data: writes.append(fd) or len(data))
+    monkeypatch.setattr(locking.os, "name", "nt")
+    with pytest.raises(NotARegularFileError):
+        open_lock_fd(path, create=create)
+    monkeypatch.undo()
+    assert writes == []
+    ((_, fd),) = opened
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF

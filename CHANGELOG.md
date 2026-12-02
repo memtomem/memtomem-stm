@@ -53,6 +53,22 @@ changes inline only. See the deprecation policy in
   the failing statement carried. Not covered: on Python 3.14, a write
   abandoned on an event loop STM does not own can still be reported by that
   loop's own exception handler.
+- A lock file path that holds something other than a regular file (a FIFO, a
+  device, a directory) is refused when it is opened, instead of being locked
+  or read as held (#1673). On macOS `flock` fails on a FIFO, which every
+  caller except the existing-file daemon probe took for a lock someone else
+  held: the selection-log writer deferred
+  rotation forever without a word, the daemon reported "another daemon already
+  owns the lock" and exited, and `mms` writes waited out their timeout.
+  **Behavior change**: on every OS, including Linux, where a FIFO lock file
+  used to work, such a path now gives "could not open the lock file" for the
+  daemon, `WriteLockUnavailable` (`NotARegularFileError`) for `mms` writes,
+  and `lock_failed` for `mms selection feedback`; the daemon status and stop
+  probes report it as unknown. The selection-log writer keeps appending,
+  defers rotation and logs one warning, so the log grows past `max_bytes`
+  until the path is replaced; `stm_admin selection_stats` reads without the
+  lock, which an older build still rotating through a FIFO lock on Linux can
+  race. Replace such a path only after stopping every process that uses it.
 - A selection-log writer no longer rotates a log that another writer has just
   rotated while the fresh log is still below its `max_bytes`. The size was read
   before the rotation lock and not again, so with two writers on one log that
