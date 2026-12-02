@@ -90,6 +90,30 @@ changes inline only. See the deprecation policy in
   as they were is not seen, nor is one made and undone within the load itself
   that leaves the two states equal. A file whose own `config_path` names
   another path keeps the old behavior.
+- A failure that reaches asyncio's exception handler is now logged without its
+  text on the event loops STM runs: the stdio MCP server's, the daemon's and
+  the standalone hook's (issue #1663). asyncio's own handler put the `repr()` of
+  the failed task or future in the log message, and a task's repr ends in
+  `exception=<the exception's repr>`. That is how an upstream error's text — a
+  URL query, an argument, part of a header — could reach the log even though
+  STM's log handlers withhold traceback messages by default (#1086). Python
+  3.14's `asyncio.shield` adds a path: a shared operation that fails after its
+  waiter stopped waiting is reported there even when STM retrieved the
+  failure — for example an LTM start that fails after surfacing's timeout
+  already gave up on it. The record now names the
+  kind of report (`exception was never retrieved`, `exception in shielded
+  future`, …) and the exception in the fixed vocabulary STM errors use
+  elsewhere, at ERROR on `memtomem_stm.utils.loop_exceptions`.
+  **Behavior change**: these reports move from the `asyncio` logger to
+  `memtomem_stm.utils.loop_exceptions` and no longer carry the task, future or
+  callback `repr()`, the traceback, or the exception's message; what remains
+  is the summary other STM errors show (type name, status or error code,
+  pydantic validation error types, and the text of an STM-written
+  response-shape error). A host that mounts STM's lifespan on its own event
+  loop keeps its own handler. Not covered: in asyncio's debug mode
+  (`PYTHONASYNCIODEBUG=1`), the slow-callback warning, which asyncio logs
+  directly with the slow task's repr (for a finished task, its exception
+  included).
 
 ## [0.8.0] — 2026-12-01
 

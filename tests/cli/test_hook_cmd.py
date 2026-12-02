@@ -3047,3 +3047,21 @@ class TestInstallProjectBindingNotice:
         assert self.MARK in out
         assert "\x1b" not in out
         assert "\\u001B" in out and "\\u000A" in out
+
+
+def test_cli_orchestrates_on_a_redacting_loop(monkeypatch: pytest.MonkeyPatch):
+    # The hook's own loop runs the surfacing engine and LTM adapter when it is
+    # not using the daemon, so it gets the handler that reports a late failure
+    # without its text (#1663).
+    from memtomem_stm.utils.loop_exceptions import redacting_exception_handler
+
+    seen: list[Any] = []
+
+    async def orchestrate(*_a: Any, **_k: Any) -> dict[str, Any]:
+        seen.append(asyncio.get_running_loop().get_exception_handler())
+        return {}
+
+    monkeypatch.setattr("memtomem_stm.cli.hook_cmd._orchestrate", orchestrate)
+    result = CliRunner().invoke(cli, ["hook", "--no-daemon"], input=json.dumps(_READ_PAYLOAD))
+    assert result.exit_code == 0
+    assert seen == [redacting_exception_handler]
