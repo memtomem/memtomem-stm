@@ -41,6 +41,13 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A selection-log writer no longer rotates a log that another writer has just
+  rotated while the fresh log is still below its `max_bytes`. The size was read
+  before the rotation lock and not again, so with two writers on one log that
+  stale decision could rotate the fresh log the other writer had left: with
+  `max_backups: 0` that removed a record whose write had already been reported
+  as succeeding, and with every backup slot full it evicted the oldest backup a
+  rotation early. The size is now read again under the lock (#1681).
 - A config hot reload that finds the file gone while loading it no longer replaces the running
   config with env/default settings (issue #1653). If the file disappeared between the reload's
   change check and the load's own check that the file exists (a symlink briefly removed, a

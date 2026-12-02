@@ -3919,3 +3919,79 @@ def test_rotation_of_a_regular_log_moves_every_segment(tmp_path: Path, monkeypat
     assert second.read_bytes() == b"backup 1\n"
     assert third.read_bytes() == b"backup 2\n"
     assert path.is_file()
+
+
+# ── A second writer does not rotate a log that was just rotated (#1681) ──────
+
+
+def _rotation_race(tmp_path: Path, monkeypatch, max_backups: int, *, race: bool):
+    """Writer A finds the log oversized; writer B rotates and appends before A locks.
+
+    Returns A's selection id; ``raced``, which holds B's selection id and the
+    fresh log's size when *race* is set and is empty otherwise; both writers;
+    the log path; the pre-race log's bytes; and the seeded backups.
+    """
+    path = tmp_path / "selection.jsonl"
+    a = SelectionTelemetryLog(path, max_bytes=5000, max_backups=max_backups)
+    b = SelectionTelemetryLog(path, max_bytes=5000, max_backups=max_backups)
+    a.initialize()
+    original = b"x" * 6000 + b"\n"
+    path.write_bytes(original)
+    backups = [f"backup {i}\n".encode() for i in range(1, max_backups + 1)]
+    for i, data in enumerate(backups, start=1):
+        path.with_name(f"{path.name}.{i}").write_bytes(data)
+    real_lock = selection_log_module.rotation_lock
+    raced: dict[str, Any] = {}
+
+    @contextlib.contextmanager
+    def _b_goes_first(log_path, **kwargs):
+        if race and "sid" not in raced:
+            raced["sid"] = None  # marked before B runs: B takes this lock too
+            raced["sid"] = _select(b)
+            raced["fresh_size"] = path.stat().st_size
+        with real_lock(log_path, **kwargs) as acquired:
+            yield acquired
+
+    monkeypatch.setattr(selection_log_module, "rotation_lock", _b_goes_first)
+    a_sid = _select(a)
+    return a_sid, raced, a, b, path, original, backups
+
+
+def _active_ids(path: Path) -> list[str]:
+    reader = selection_log_module.TelemetryReader(path, include_rotated=False)
+    return [r["selection_id"] for r in reader.records()]
+
+
+@pytest.mark.parametrize("max_backups", [0, 1, 3])
+def test_a_second_writer_does_not_rotate_the_log_it_found_rotated(
+    tmp_path: Path, monkeypatch, max_backups: int
+) -> None:
+    a_sid, raced, a, b, path, original, backups = _rotation_race(
+        tmp_path, monkeypatch, max_backups, race=True
+    )
+    b_sid = raced["sid"]
+    assert len(original) >= 5000 and raced["fresh_size"] < 5000, "the race did not happen"
+    assert a_sid is not None and b_sid is not None
+    assert a.write_errors == 0 and b.write_errors == 0
+    assert _active_ids(path) == [b_sid, a_sid]
+    # Exactly B's one rotation: with backups, the pre-race log is in .1 and the
+    # retained ones shifted once; the oldest seeded backup is evicted.
+    expected = ([original] + backups)[:max_backups]
+    for i, data in enumerate(expected, start=1):
+        assert path.with_name(f"{path.name}.{i}").read_bytes() == data, f".{i}"
+    assert not path.with_name(f"{path.name}.{max_backups + 1}").exists()
+
+
+@pytest.mark.parametrize("max_backups", [0, 1, 3])
+def test_a_writer_alone_still_rotates_an_oversized_log(
+    tmp_path: Path, monkeypatch, max_backups: int
+) -> None:
+    # Control for the race above: the same setup without B rotates once.
+    a_sid, _, a, _, path, original, backups = _rotation_race(
+        tmp_path, monkeypatch, max_backups, race=False
+    )
+    assert a_sid is not None and a.write_errors == 0
+    assert _active_ids(path) == [a_sid]
+    expected = ([original] + backups)[:max_backups]
+    for i, data in enumerate(expected, start=1):
+        assert path.with_name(f"{path.name}.{i}").read_bytes() == data, f".{i}"

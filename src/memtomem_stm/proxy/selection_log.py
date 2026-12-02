@@ -778,7 +778,7 @@ class SelectionTelemetryLog:
             return False
 
     def _rotate_if_needed_locked(self) -> None:
-        """Size-based rotation. The caller holds no lock on entry.
+        """Size-based rotation. The caller holds ``self._lock``, not the rotation lock.
 
         ``log → log.1 → … → log.N``, oldest dropped. Renames preserve the 0600
         mode; the fresh file is recreated 0600 by the ``os.open`` in
@@ -792,6 +792,13 @@ class SelectionTelemetryLog:
         rotates — which may not be this one. Rotation itself is never urgent: a
         deferred one fires again on the next append, since the size trigger is
         still true.
+
+        The size is read again under the lock, and only a log at or above
+        ``max_bytes`` then is rotated. Another writer can rotate the log and
+        append to the fresh one between the first read and the lock attempt.
+        Rotating that again would unlink its records with ``max_backups == 0``,
+        and otherwise move them to ``.1`` and, with every slot full, evict the
+        oldest backup a rotation early.
         """
         try:
             size = self._path.stat().st_size
@@ -800,13 +807,23 @@ class SelectionTelemetryLog:
         if size < self._max_bytes:
             return
         # Taken here and nowhere else on the write path: the size check above
-        # has already passed, so this costs one open+flock per actual rotation,
-        # not per record. A reader (``mms selection feedback``) holding it
+        # has already passed, so this costs one lock attempt per append that
+        # finds the log at its threshold, not per record. A reader (``mms selection feedback``) holding it
         # means a resolve/append is in flight against these exact filenames;
         # deferring is harmless, while renaming underneath that reader is not.
         with rotation_lock(self._path) as acquired:
             if not acquired:
                 logger.debug("Deferring selection-log rotation: the log is locked")
+                return
+            try:
+                size = self._path.stat().st_size
+            except FileNotFoundError:
+                return
+            except OSError:
+                logger.debug("Skipping selection-log rotation: cannot stat the log", exc_info=True)
+                return
+            if size < self._max_bytes:
+                logger.debug("Skipping selection-log rotation: below max_bytes under the lock")
                 return
             self._rotate_locked()
 
