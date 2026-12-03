@@ -996,3 +996,55 @@ def test_project_prune_hint_without_a_readable_cwd_is_not_the_claude_command(con
     hint = proxy_module._source_removal_hint_for("sv", label, config)
     assert "claude mcp remove" not in hint
     assert "by hand" in hint
+
+
+def _claude_config_turns_into(
+    monkeypatch, distinct: Path, config: Path, *, after_checks: int = 1
+) -> None:
+    # Claude Code's config is a distinct file for the first ``after_checks``
+    # checks, and the proxy config from then on: it was retargeted while
+    # `claude mcp get`, the Keep/Replace prompt or the remove ran.
+    answers = iter([distinct] * after_checks)
+    monkeypatch.setattr(proxy_module, "claude_global_config", lambda: next(answers, config))
+
+
+def test_claude_replacement_rechecks_the_claude_config_before_removing(
+    config, home, fake_claude, monkeypatch
+):
+    fake_claude.rc["get"] = 0  # already registered
+    _claude_config_turns_into(monkeypatch, home / ".claude.json", config)
+    before = config.read_bytes()
+    result = CliRunner().invoke(
+        cli,
+        ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
+    )
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert fake_claude.verbs() == ["get"], fake_claude.calls
+    assert config.read_bytes() == before
+
+
+def test_claude_registration_rechecks_the_claude_config_before_adding(
+    config, home, fake_claude, monkeypatch
+):
+    _claude_config_turns_into(monkeypatch, home / ".claude.json", config)
+    result = CliRunner().invoke(cli, ["register", "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert fake_claude.verbs() == ["get"], fake_claude.calls
+
+
+def test_claude_replacement_says_when_the_old_registration_is_already_gone(
+    config, home, fake_claude, monkeypatch
+):
+    # Retargeted while the remove ran: the add is refused, and the message
+    # says the previous registration was removed rather than leaving it implied.
+    fake_claude.rc["get"] = 0
+    _claude_config_turns_into(monkeypatch, home / ".claude.json", config, after_checks=2)
+    result = CliRunner().invoke(
+        cli,
+        ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
+    )
+    assert result.exit_code == 1, result.output
+    assert fake_claude.verbs() == ["get", "remove"], fake_claude.calls
+    assert "already removed" in result.output

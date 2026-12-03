@@ -1958,6 +1958,7 @@ def _run_mcp_integration(
 
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
+        removed = False
         # Before any `claude` subprocess, `get` included (#1648): the CLI
         # writes Claude Code's global config, and no fallback either.
         alias = _registration_alias_error("claude", config_path)
@@ -1994,8 +1995,24 @@ def _run_mcp_integration(
                     f"{fallback_alias} — it is where a failed replacement falls back to, so "
                     "the existing Claude Code registration was not removed"
                 )
+            # Asked again: Claude Code's config can have changed while
+            # `claude mcp get` ran or the Keep/Replace prompt was open.
+            alias = _registration_alias_error("claude", config_path)
+            if alias is not None:
+                _refuse_registration(alias)
             _remove_from_claude_code()
+            removed = True
 
+        # Before the add as well: a first registration's `get`, or a
+        # replacement's remove, ran since the last check.
+        alias = _registration_alias_error("claude", config_path)
+        if alias is not None:
+            if removed:
+                alias += (
+                    " — the previous Claude Code registration was already removed; register "
+                    "again once Claude Code's config is not the proxy config"
+                )
+            _refuse_registration(alias)
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
         if success:
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
