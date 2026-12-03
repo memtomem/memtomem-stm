@@ -47,7 +47,7 @@ changes inline only. See the deprecation policy in
   second time on a background thread. A teardown whose task was cancelled left
   a later close failure unretrieved, and on Python 3.14 a late failure reached
   the event loop's exception handler — also for an abandoned feedback-store
-  write, which the entry below left open. Two overlapping teardowns could drop
+  write, which the #1678 entry left open. Two overlapping teardowns could drop
   each other's queued close and leave the store open, or retire a worker that a
   later write had started. The close now runs on one dedicated thread while it
   holds a slot on the worker: once that slot is reached, the close comes after
@@ -64,6 +64,36 @@ changes inline only. See the deprecation policy in
   once at teardown to close it — and its failure log lines read `Feedback store
   close failed: <summary>`, `Failed to close feedback_tracker: <summary>` and
   `tracker close failed: <summary>`, without a traceback.
+- An upstream whose `origin.original` (the host entry an import recorded) is
+  nested very deeply no longer ends `mms list` in a traceback, nor the
+  server's startup copy of its config for daemon discovery (issue #1621).
+  `original` is free-form, so any depth validates.
+  `mms list` and `mms list --json` dumped the validated entries for the table
+  and failed with `ValueError: Maximum serialization depth exceeded` and an
+  empty stdout, from the config file alone (reproduced at 300 levels; 250
+  listed). The server copies its config for daemon discovery before it reads
+  the proxy file, and that copy raised `RecursionError` when `original` reached
+  the settings build: set in the environment (reproduced at 600 levels and
+  deeper), or in the file when the environment overrides another field of that
+  server (reproduced at 700 levels), on Python 3.12 and 3.14. The table now
+  leaves `original` out, as `--json` already did, and the copy shares the
+  `proxy` section, which daemon discovery never reads. The server test for this
+  runs the startup with the proxy disabled; a startup that connects upstreams
+  was not exercised. Still unguarded: the settings library's own merge of
+  a very long variable name with an `_env_file=` argument, and its debug
+  logging under `PYDANTIC_SETTINGS_DEBUG=1`, which no `mms` command or the
+  server passes or sets.
+- `stm_proxy_health` no longer says the server is "running env/default
+  config" after the hot-reload loader has adopted a valid proxy config file
+  (issue #1691). The startup load error is still shown, now as a fact about
+  startup: `proxy config file could not be loaded at startup, and no valid
+  file has been loaded since: <error>`, or, once a reload has adopted a valid
+  file, `...; a valid file has been loaded since, but settings read only at
+  startup keep their startup values: <error>`. Health adds no config read of
+  its own: with upstreams listed, the line reflects the live config read its
+  tool-graph status check already makes; with none, the state the last config
+  read left. A file that breaks again after a valid reload is still not
+  reported here.
 - Two feedback-store failures that nobody awaits are now logged with the
   summary other STM errors show instead of the exception's message (issue
   #1678). A write the caller stopped waiting for logged its exception's

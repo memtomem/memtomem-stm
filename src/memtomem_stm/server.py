@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
@@ -188,10 +189,11 @@ class STMContext:
     progressive_reads_tracker: ProgressiveReadsTracker | None
     proxy_config_error: str | None = None
     """Set when the proxy config path could not be examined, or the file could
-    not be read, parsed or validated, at startup (#611, #1638): the server is
-    running env/default config — typically with the proxy off — and only a
-    buried stderr warning says why. Surfaced by
-    ``stm_proxy_health`` so the failure is visible from inside the client."""
+    not be read, parsed or validated, by the full load at startup (#611,
+    #1638) — typically leaving the proxy off. The error is kept for the life
+    of the process so ``stm_proxy_health`` can show it from inside the
+    client, next to whether a valid file has been loaded since (#1691);
+    otherwise only a stderr warning would say why."""
     registered_proxy_tools: Mapping[str, ProxyToolInfo] = field(default_factory=dict)
     """The lifespan's own registry of proxied tools it registered, keyed by
     advertised name (a live view, not a copy). It is the set a client can call:
@@ -269,6 +271,24 @@ def _apply_proxy_file_config(
     if config.proxy.consumer_model and not config.surfacing.consumer_model:
         config.surfacing.consumer_model = config.proxy.consumer_model
     return result.error
+
+
+def _daemon_basis_config(config: STMConfig) -> STMConfig:
+    """Snapshot of *config* for daemon discovery, taken before the file load.
+
+    Everything is deep-copied except ``proxy``, which the copy shares (the memo
+    maps it to itself). The daemon side — ``DaemonLtmAdapter``,
+    ``config_fingerprint``, ``request_spawn`` — reads ``surfacing``, ``hook``,
+    ``daemon`` and ``data_dir``, never ``proxy``; and the file load replaces
+    ``config.proxy`` rather than changing it in place. Copying ``proxy`` is
+    what failed: an upstream's ``origin.original`` is free-form, any depth
+    validates, and ``copy.deepcopy`` raised ``RecursionError`` on a deep one
+    that reached ``STMConfig()`` — set in the environment, or in the file when
+    the environment overrides another field of that server (#1621).
+    ``copy.deepcopy`` rather than ``model_copy(update=…)``
+    so the snapshot keeps ``model_fields_set`` as the full copy did.
+    """
+    return copy.deepcopy(config, {id(config.proxy): config.proxy})
 
 
 def _build_ltm_adapter(config: STMConfig, daemon_config: STMConfig) -> Any:
@@ -355,7 +375,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
     # detached daemon loads. The proxy file may later propagate a file-only
     # consumer_model into surfacing; using that mutated config for discovery
     # would create a fingerprint the detached process can never publish.
-    daemon_config = config.model_copy(deep=True)
+    daemon_config = _daemon_basis_config(config)
     proxy_env_overrides = collect_proxy_env_overrides()
     # The file's state around the load, for the hot-reload loader seeded far
     # below: it must see an edit made after this read, not record it as loaded
@@ -1608,15 +1628,6 @@ async def stm_proxy_health(
 
     bootstrap_lines = _surfacing_bootstrap_lines(app)
 
-    # A broken config file is the likeliest cause of the "No upstream
-    # servers configured." symptom below — lead with it in both branches.
-    config_warning = []
-    if app.proxy_config_error:
-        config_warning.append(
-            "WARNING: proxy config file could not be loaded — "
-            f"running env/default config: {app.proxy_config_error}"
-        )
-
     # NB: the observability-tools discoverability hint (#613) is intentionally
     # NOT emitted here. This function is reachable over MCP only as the
     # ``proxy_health`` action of the flag-gated ``stm_admin`` tool, so in the only
@@ -1628,12 +1639,17 @@ async def stm_proxy_health(
     # show it here rather than appearing to have no telemetry at all.
     otlp_lines = _otlp_health_lines()
 
+    # A broken config file is the likeliest cause of the "No upstream
+    # servers configured." symptom below — lead with it in both branches. The
+    # line is built last: a config read in a branch (the tool-graph status
+    # reads the live config) can adopt a repaired file, and the line must
+    # describe the state after it.
     health = pm.get_upstream_health()
     if not health:
         head = "No upstream servers configured."
-        return "\n".join([*config_warning, head, *bootstrap_lines, *otlp_lines])
+        return "\n".join([*_proxy_config_warning(app), head, *bootstrap_lines, *otlp_lines])
 
-    lines = [*config_warning, "Upstream Server Health", "====================="]
+    lines = ["Upstream Server Health", "====================="]
     for name, info in health.items():
         status = "connected" if info["connected"] else "DISCONNECTED"
         # "Discovered" stays the whole listing; the tools the grammar check
@@ -1677,7 +1693,30 @@ async def stm_proxy_health(
 
     lines.extend(bootstrap_lines)
     lines.extend(otlp_lines)
-    return "\n".join(lines)
+    return "\n".join([*_proxy_config_warning(app), *lines])
+
+
+def _proxy_config_warning(app: STMContext) -> list[str]:
+    """The startup config load error, as facts about startup (#611, #1691).
+
+    Nothing here says where the running settings came from: the startup
+    config may hold file values even though the file's full load failed
+    (#835), and a valid file adopted since replaces only what is re-read on
+    reload — settings read only at startup keep their startup values.
+    """
+    error = app.proxy_config_error
+    if not error:
+        return []
+    if app.proxy_manager.config_file_reloaded:
+        return [
+            "WARNING: proxy config file could not be loaded at startup; "
+            "a valid file has been loaded since, but settings read only at startup "
+            f"keep their startup values: {error}"
+        ]
+    return [
+        "WARNING: proxy config file could not be loaded at startup, "
+        f"and no valid file has been loaded since: {error}"
+    ]
 
 
 def _toolgraph_health_lines(status: dict | None) -> list[str]:
