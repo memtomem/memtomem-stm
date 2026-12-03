@@ -116,14 +116,14 @@ def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypa
     """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure.
 
     ``tune`` reads the file twice itself (``Path.read_text``); the typed load
-    is the shared loader's read, through ``read_regular_file`` (#1638).
+    is the shared loader's read, through ``read_regular_file_with_stat`` (#1638).
     """
     from memtomem_stm.proxy import config as proxy_config_mod
 
     path = tmp_path / "proxy.json"
     path.write_text("{}")
     real_read_text = Path.read_text
-    real_read_regular = proxy_config_mod.read_regular_file
+    real_read_regular = proxy_config_mod.read_regular_file_with_stat
     reads = {"cli": 0, "loader": 0}
 
     def count_cli_read(self, *args, **kwargs):
@@ -138,7 +138,7 @@ def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypa
         return real_read_regular(target)
 
     monkeypatch.setattr(Path, "read_text", count_cli_read)
-    monkeypatch.setattr(proxy_config_mod, "read_regular_file", fail_loader_read)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", fail_loader_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
     assert reads == {"cli": 2, "loader": 1}

@@ -9,6 +9,7 @@ either. ``mms config validate`` keeps the full detail on purpose.
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -88,14 +89,14 @@ def test_non_object_root_keeps_its_stm_text(tmp_path, caplog):
 
 def _refuse_loader_read(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
     """Make the shared loader's read of *path* fail with a path-bearing error."""
-    real_read = proxy_config_mod.read_regular_file
+    real_read = proxy_config_mod.read_regular_file_with_stat
 
-    def refuse(target: Path) -> bytes:
+    def refuse(target: Path) -> tuple[bytes, os.stat_result]:
         if target.resolve() == path.resolve():
             raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
         return real_read(target)
 
-    monkeypatch.setattr(proxy_config_mod, "read_regular_file", refuse)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", refuse)
 
 
 def test_unreadable_file_renders_the_type_name(tmp_path, monkeypatch, caplog):

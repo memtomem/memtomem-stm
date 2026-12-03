@@ -1859,10 +1859,10 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
     tmp_path, monkeypatch, action, argv
 ):
     # ``_load`` reads the file first (``Path.read_text``); the startup-shaped
-    # read is the shared loader's, through ``read_regular_file`` (#1638).
+    # read is the shared loader's, through ``read_regular_file_with_stat`` (#1638).
     config, _ = _gateway_file(tmp_path)
     real_read_text = Path.read_text
-    real_read_regular = proxy_config_mod.read_regular_file
+    real_read_regular = proxy_config_mod.read_regular_file_with_stat
     reads = {"cli": 0, "loader": 0}
 
     def read_text(self, *args, **kwargs):
@@ -1877,7 +1877,7 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
         return real_read_regular(path)
 
     monkeypatch.setattr(Path, "read_text", read_text)
-    monkeypatch.setattr(proxy_config_mod, "read_regular_file", read_regular)
+    monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", read_regular)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
@@ -1898,7 +1898,9 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
     tmp_path, monkeypatch, action, argv
 ):
     # The startup-shaped read examines the path before reading it (#1638); a
-    # path that cannot be examined must still yield the one document.
+    # path that cannot be examined must still yield the one document. The
+    # CLI's own read examines it first (#1654), so the failure is injected
+    # into the second examination: the runtime read's.
     config, _ = _gateway_file(tmp_path)
     real_examine = proxy_config_mod._examine_config_path
     probes = {"count": 0}
@@ -1907,14 +1909,15 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
         present, error = real_examine(expanded)
         if present and expanded.resolve() == config.resolve():
             probes["count"] += 1
-            return False, PermissionError(13, "secret-1583 denied")
+            if probes["count"] == 2:
+                return False, PermissionError(13, "secret-1583 denied")
         return present, error
 
     monkeypatch.setattr(proxy_config_mod, "_examine_config_path", examine)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert probes["count"] == 1
+    assert probes["count"] == 2
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action

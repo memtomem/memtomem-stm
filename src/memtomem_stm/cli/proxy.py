@@ -337,6 +337,13 @@ _SETUP_PLUGIN_BYPASS: ContextVar[dict[str, Any] | None] = ContextVar(
     "setup_plugin_bypass", default=None
 )
 _SETUP_CODEX_EXTRAS: ContextVar[list[str] | None] = ContextVar("setup_codex_extras", default=None)
+# The summary of a config path the setup command could not examine (#1654), set by
+# ``_examine_cli_config`` before it exits. The ``--json`` wrapper names the
+# failure from this, not from a second look at the path, which may answer
+# differently by then.
+_SETUP_CONFIG_UNREADABLE: ContextVar[str | None] = ContextVar(
+    "setup_config_unreadable", default=None
+)
 
 
 def _setup_json_result(action: str):  # noqa: ANN201
@@ -353,6 +360,7 @@ def _setup_json_result(action: str):  # noqa: ANN201
             _SETUP_RESOLVED_CLIENT.set(None)
             _SETUP_PLUGIN_BYPASS.set(None)
             _SETUP_CODEX_EXTRAS.set(None)
+            _SETUP_CONFIG_UNREADABLE.set(None)
             out = io.StringIO()
             err = io.StringIO()
             exit_code = 0
@@ -393,16 +401,14 @@ def _setup_json_result(action: str):  # noqa: ANN201
             # Post-failure inspection must not fail itself: ``resolve()`` reads
             # the cwd and ``exists()`` raises on a directory without traversal
             # permission, both plausible right after a write that failed for
-            # the same reason (#1176).
-            config_path = Path(resolve_cli_config_path(kwargs.get("config_path")).path).expanduser()
-            try:
-                config_path = config_path.resolve()
-            except OSError:
-                pass
-            try:
-                present = config_path.exists()
-            except OSError:
-                present = False
+            # the same reason (#1176); ``expanduser()`` raises for an unknown
+            # ``~user`` (#1654). This reading fills in the document's path and
+            # server names, and the config's secrets used to sanitize captured
+            # output below; it never decides the error code.
+            config_path, present, _ = _cli_config_reading(
+                Path(resolve_cli_config_path(kwargs.get("config_path")).path)
+            )
+            config_unreadable = _SETUP_CONFIG_UNREADABLE.get()
             server_names: list[str] = []
             config_data: dict[str, Any] | None = None
             if present:
@@ -439,6 +445,9 @@ def _setup_json_result(action: str):  # noqa: ANN201
                 # The capture above swallowed the terminal line; every other
                 # mutator prints one, so init does too.
                 click.echo(f"Error: {write_failure.message}", err=True)
+            elif exit_code and config_unreadable is not None:
+                payload["error"] = "config_unreadable"
+                payload["message"] = config_unreadable
             elif exit_code:
                 payload["error"] = "setup_failed"
                 lines = [line.strip() for line in err.getvalue().splitlines() if line.strip()]
@@ -482,7 +491,7 @@ def _new_config_cache_block() -> dict[str, Any]:
 
 
 def _config_file_failure(
-    resolved: Path, exc: Exception, *, json_action: str | None = None
+    resolved: Path, exc: Exception, *, json_action: str | None = None, unreadable: bool = False
 ) -> NoReturn:
     """Exit on a config file the CLI cannot read, decode or parse.
 
@@ -495,10 +504,14 @@ def _config_file_failure(
     through ``_json_fail`` so stdout still carries the one failure document:
     ``config_unreadable`` when the file cannot be read, ``config_invalid``
     when it cannot be decoded or parsed (#1099).
+
+    ``unreadable`` marks a path the OS could not examine (#1654): the error is
+    then a read failure whatever its type, as the shared loader reports it.
     """
     from memtomem_stm.proxy.config import config_load_error_summary
 
-    verb = "read" if isinstance(exc, OSError) else "parse"
+    unreadable = unreadable or isinstance(exc, OSError)
+    verb = "read" if unreadable else "parse"
     message = f"Failed to {verb} {resolved}: {config_load_error_summary(exc)}"
     click.echo(
         f"{_err('Error:')} Failed to {verb} {_disp(str(resolved))}: "
@@ -508,7 +521,7 @@ def _config_file_failure(
     validate = _shell_join(["mms", "config", "validate", "--config", str(resolved)])
     click.echo(f"  Run `{validate}` for details.", err=True)
     if json_action is not None:
-        code = "config_unreadable" if isinstance(exc, OSError) else "config_invalid"
+        code = "config_unreadable" if unreadable else "config_invalid"
         _json_fail(json_action, code, message, path=str(resolved))
     raise SystemExit(1) from exc
 
@@ -529,6 +542,49 @@ def _read_config_text(resolved: Path, *, json_action: str | None = None) -> str:
         _config_file_failure(resolved, exc, json_action=json_action)
 
 
+def _cli_config_reading(path: Path) -> tuple[Path, bool, Exception | None]:
+    """``(resolved, present, error)`` for a config *path* a command reads or writes.
+
+    Never raises. The OS is asked about the spelling as written first, the
+    reading the server and ``mms config validate`` share (#1638), so a path it
+    cannot examine is an ``error`` here too, never "not found" or a traceback
+    (#1654). For any other path ``resolved`` and ``present`` are what the
+    commands have always used (``expanduser().resolve()`` and ``exists()``),
+    so no command reads or writes a different file than before. A failure of
+    either is an ``error`` as well: the writer resolves the same spelling
+    again, so a command cannot go on without it. On an ``error``, ``resolved``
+    is only a spelling to name in messages.
+    """
+    from memtomem_stm.proxy.config import _examine_config_spelling
+
+    expanded, shown, _, error = _examine_config_spelling(path)
+    if error is not None:
+        return shown, False, error
+    try:
+        resolved = expanded.resolve()
+        return resolved, resolved.exists(), None
+    except (OSError, RuntimeError, ValueError) as exc:
+        return shown, False, exc
+
+
+def _examine_cli_config(path: Path, *, json_action: str | None = None) -> tuple[Path, bool]:
+    """``(resolved, present)`` as :func:`_cli_config_reading` gives them, or a clean exit.
+
+    A path the OS cannot examine, or the CLI cannot resolve, exits through
+    ``_config_file_failure`` as a read failure: ``config_unreadable`` in
+    ``--json`` mode (#1654).
+    """
+    resolved, present, error = _cli_config_reading(path)
+    if error is not None:
+        from memtomem_stm.proxy.config import config_load_error_summary
+
+        _SETUP_CONFIG_UNREADABLE.set(
+            f"Failed to read {resolved}: {config_load_error_summary(error)}"
+        )
+        _config_file_failure(resolved, error, json_action=json_action, unreadable=True)
+    return resolved, present
+
+
 def _load(config_path: Path, *, json_action: str | None = None) -> dict[str, Any]:
     """The config file as a dict, or a clean exit when it is unusable.
 
@@ -536,8 +592,8 @@ def _load(config_path: Path, *, json_action: str | None = None) -> dict[str, Any
     command runs in ``--json`` mode so a broken file still yields the failure
     document on stdout (#1099).
     """
-    resolved = config_path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(config_path, json_action=json_action)
+    if not present:
         return {"enabled": True, "cache": _new_config_cache_block(), "upstream_servers": {}}
     text = _read_config_text(resolved, json_action=json_action)
     try:
@@ -815,10 +871,10 @@ def _save(config_path: Path, data: dict[str, Any]) -> None:
     # relative path reads the cwd, and an error handler must not repeat a
     # filesystem call that can fail the same way (a cwd deleted mid-command
     # would turn the clean error back into a traceback).
-    shown = config_path.expanduser()
+    shown = config_path
     try:
-        shown = shown.resolve()
-    except OSError:
+        shown = shown.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         pass
     try:
         payload = _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -3066,9 +3122,9 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
     """Show proxy gateway config summary (path, enabled flag, server count)."""
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="status" if as_json else None)
 
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -3163,12 +3219,12 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
     """List configured upstream servers."""
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="list" if as_json else None)
 
     # Missing-config handling matches ``status`` so a user troubleshooting
     # "why isn't my server listed?" can tell whether they're pointed at the
     # wrong path vs. a real-but-empty config (#221).
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -4032,7 +4088,7 @@ def stats(
     overlay = collect_proxy_env_overrides()
     config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present, reading_error = _cli_config_reading(path)
 
     # Resolve config + DB paths exactly as the server does (server.app_lifespan):
     # JSON file loaded unconditionally with env vars deep-merged on top, so a
@@ -4064,14 +4120,18 @@ def stats(
         else:
             proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
     elif loaded is not None:
-        config_status = "ok"
+        # The loader can read a file whose spelling the CLI could not resolve
+        # (``resolve()`` failing after ``stat()`` succeeded); every other
+        # command stops on that path (#1654), so it is not ``ok`` here either.
+        # The loaded config still locates the DBs, as the server would.
+        config_status = "ok" if reading_error is None else "invalid"
         proxy_cfg = loaded
-    elif not resolved.exists():
+    elif not present and reading_error is None:
         # Missing file: mirror the server, which keeps STMConfig()'s
         # pydantic-settings parse — it handles JSON-encoded complex env
         # values (e.g. UPSTREAM_SERVERS) that the raw-string overlay can't.
-        # (``missing_ok=False`` already folded "missing" into ``None``; the
-        # exists() here only picks the status label and fallback source.)
+        # (``missing_ok=False`` already folded "missing" into ``None``;
+        # ``present`` here only picks the status label and fallback source.)
         config_status = "missing"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
     else:
@@ -4079,6 +4139,8 @@ def stats(
         # settings built from the environment (server.app_lifespan's no-swap
         # branch), so locate the DBs from that same config — a defaults-only
         # fallback would read a different DB whenever an env var moves one.
+        # A path the OS cannot examine lands here too (#1654), as a file that
+        # exists but cannot be read always has: the server keeps that config.
         config_status = "invalid"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
 
@@ -7231,7 +7293,7 @@ def _add_from_clients(
     goes to stderr so stdout carries exactly one document.
     """
     noninteractive = select_all or bool(select_names)
-    resolved = config_path.expanduser().resolve()
+    resolved, _ = _examine_cli_config(config_path, json_action="add" if as_json else None)
 
     def info(message: str = "") -> None:
         """Human-facing line: stdout normally, stderr under ``--json``."""
@@ -7865,7 +7927,7 @@ def init(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path)
 
     if client_mode is not None and mcp_mode is not None:
         raise click.UsageError("use either --client or the legacy --mcp flag, not both")
@@ -7878,7 +7940,7 @@ def init(
     # below, plus the decorator's ``click.Abort`` envelope for EOF.
     json_mode = _SETUP_JSON_MODE.get()
 
-    if resolved.exists():
+    if present:
         if resume:
             click.echo(f"{_ok('Resuming setup with:')} {resolved}")
             _run_mcp_integration(
@@ -8148,7 +8210,13 @@ def init(
     # hints so ``mms list`` / ``mms health`` don't silently read the empty
     # default config and confuse the user (reported after first dogfooding
     # with a throwaway ``/tmp/*.json`` test path).
-    if resolved != _DEFAULT_CONFIG.expanduser().resolve():
+    try:
+        is_default = resolved == _DEFAULT_CONFIG.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        # The default path can be unresolvable (a looping ``~/.memtomem``)
+        # while ``--config`` names a file elsewhere (#1654): not the default.
+        is_default = False
+    if not is_default:
         click.echo("")
         click.echo(f"  {_hdr('Manage this config:')}")
         click.echo(f"    {_shell_join(['mms', 'list', '--config', str(resolved)])}")
@@ -8233,10 +8301,10 @@ def register(
     for older scripts.
     """
     config_path = resolve_cli_config_path(config_path).path
-    resolved = Path(config_path).expanduser().resolve()
+    resolved, present = _examine_cli_config(Path(config_path))
     if client_mode is not None and mcp_mode is not None:
         raise click.UsageError("use either --client or the legacy --mcp flag, not both")
-    if not resolved.exists():
+    if not present:
         click.echo(
             f"{_err('Error:')} config not found at {resolved}.",
             err=True,
@@ -8323,8 +8391,8 @@ def remove(name: str, config_path: str | None, yes: bool, as_json: bool = False)
     # Missing-config guard matching prune/register: _load returns the default
     # empty config for a missing file, which would misreport a wrong --config
     # path as "server not found" instead of "config not found".
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="remove" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -8875,8 +8943,8 @@ def tune(
         sys.exit(1)
 
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="tune" if as_json else None)
+    if not present:
         _tune_config_not_found(resolved, as_json=as_json)
 
     # Both reads are guarded: a bare `read_text` ended in a traceback on an
@@ -9150,8 +9218,8 @@ def prune(
         )
 
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="prune" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -10320,8 +10388,8 @@ def eject(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="eject" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -12469,12 +12537,12 @@ def health(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="health" if as_json else None)
 
     # Missing-config handling matches ``status`` / ``list`` so a user
     # troubleshooting connectivity can tell wrong-path from empty-config
     # without re-running ``status`` (#221, extended to ``health``).
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -13317,7 +13385,7 @@ def doctor(
     resolved_cfg = resolve_cli_config_path(config_path)
     config_path = resolved_cfg.path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present, reading_error = _cli_config_reading(path)
     # Only the path token needs shell-safe rendering; the surrounding hints are
     # templates with literal ``<name>``/``<prefix>`` metavariables that must not
     # be quoted, so quote just the path (platform-aware) rather than the whole
@@ -13358,7 +13426,21 @@ def doctor(
         "env": f"from {_CONFIG_PATH_ENV}",
         "default": "default",
     }[resolved_cfg.source]
-    if not resolved.exists():
+    if reading_error is not None:
+        # The CLI's check of the path failed (#1654): the OS could not examine
+        # it, as the server reads it unreadable (#1638), or it could not be
+        # resolved after it was examined.
+        from memtomem_stm.proxy.config import config_load_error_summary
+
+        check(
+            "config_file",
+            "config file",
+            "FAIL",
+            f"cannot be examined: {resolved} ({source_label}): "
+            f"{config_load_error_summary(reading_error)}",
+            f"mms config validate {cfg_arg}",
+        )
+    elif not present:
         check(
             "config_file",
             "config file",
