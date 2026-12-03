@@ -1796,6 +1796,40 @@ class TestListServers:
         assert servers["plain"] == {"prefix": "pl", "command": "uvx"}
         assert "origin" not in servers["plain"]
 
+    @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+    def test_deeply_nested_origin_original_is_listed(self, runner, config, as_json):
+        """An ``origin.original`` nested past the serializer's depth limit (#1621).
+
+        ``original`` is free-form, so validation accepts any depth, but pydantic's
+        JSON-mode dump has a fixed limit. Dumping the validated entries for the
+        table raised ``ValueError: Maximum serialization depth exceeded`` in both
+        output modes. 300 levels is past that limit and well inside what the
+        file reader decodes; the text is built as a string so nothing here
+        recurses to write it.
+        """
+        depth = 300
+        payload = _config_with_origin()
+        payload["upstream_servers"]["gh"]["origin"]["original"] = "__DEEP__"
+        deep = '{"a": ' * depth + "{}" + "}" * depth
+        config.write_text(json.dumps(payload).replace('"__DEEP__"', deep), encoding="utf-8")
+
+        args = ["list", *(["--json"] if as_json else []), *_cfg_args(config)]
+        result = runner.invoke(cli, args)
+
+        assert result.exception is None, repr(result.exception)
+        assert result.exit_code == 0, result.output
+        if as_json:
+            data = json.loads(result.output)
+            assert data["config_valid"] is True, data["config_error"]
+            origin = data["servers"]["gh"]["origin"]
+            assert "original" not in origin
+            assert origin["has_original"] is True
+            assert set(data["effective_servers"]) == {"gh", "plain"}
+        else:
+            rows = [line.split()[0] for line in result.output.splitlines() if line.strip()]
+            assert "gh" in rows and "plain" in rows
+            assert "claude-user" in result.output
+
     def test_json_redacts_active_env_and_headers(self, runner, config):
         """Same active-``env``/``headers`` value masking as ``status --json``."""
         config.write_text(json.dumps(_config_with_active_secrets()), encoding="utf-8")
@@ -5285,35 +5319,28 @@ class TestInitImportFlow:
 
 
 class TestRunClaudeMcp:
-    """The single shell-out seam ``_run_claude_mcp`` must pin
-    ``encoding="utf-8"`` so non-ASCII output from the ``claude`` CLI
-    (em-dash, localized error strings, box drawing) doesn't crash on
-    Windows consoles whose default codec is cp1252/cp949. Regression
-    for memtomem-stm#302 P0."""
+    """The single shell-out seam ``_run_claude_mcp`` goes through
+    ``_run_cli_tree``, which pins ``encoding="utf-8"`` (memtomem-stm#302 P0)
+    and kills the process group on timeout (#1704) — both pinned in
+    ``test_host_cli_tree_kill.py``."""
 
-    def test_passes_explicit_utf8_encoding(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_forwards_to_the_tree_runner(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import subprocess
 
         from memtomem_stm.cli import proxy as proxy_mod
 
-        captured: dict[str, object] = {}
+        calls: list[tuple[list[str], dict[str, object]]] = []
 
-        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return subprocess.CompletedProcess(
-                args=list(args[0]) if args else [], returncode=0, stdout="", stderr=""
-            )
+        def fake_tree(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        monkeypatch.setattr(proxy_mod.subprocess, "run", fake_run)
-        proxy_mod._run_claude_mcp(["claude", "mcp", "list"])
+        monkeypatch.setattr(proxy_mod, "_run_cli_tree", fake_tree)
+        proxy_mod._run_claude_mcp(["claude", "mcp", "list"], cwd="/somewhere")
 
-        kwargs = captured["kwargs"]
-        assert isinstance(kwargs, dict)
-        assert kwargs.get("encoding") == "utf-8"
-        assert kwargs.get("errors") == "replace"
-        assert kwargs.get("text") is True
-        assert kwargs.get("capture_output") is True
+        assert calls == [
+            (["claude", "mcp", "list"], {"timeout": 5, "cwd": "/somewhere", "stdin": None})
+        ]
 
 
 class _FakeClaudeResult:
@@ -9253,6 +9280,7 @@ class TestUnmanagedSources:
                 "tool",
                 {"command": "node", "prefix": "c"},
                 None,
+                proxy_config=tmp_path / "stm_proxy.json",
                 force=False,
                 allow_argv_secrets=False,
                 interactive=False,
@@ -14236,7 +14264,13 @@ class TestEjectCommand:
         args = ["-P", "-m", "memtomem_stm.demo_server"]
         entry = _eject_entry(command="/venv/bin/python", args=args)
         plan = _resolve_eject_plan(
-            "demo", entry, None, force=False, allow_argv_secrets=False, interactive=False
+            "demo",
+            entry,
+            None,
+            proxy_config=config,
+            force=False,
+            allow_argv_secrets=False,
+            interactive=False,
         )
         assert plan.error != "refusing to eject STM's own registration"
 

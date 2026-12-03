@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -336,6 +337,13 @@ _SETUP_PLUGIN_BYPASS: ContextVar[dict[str, Any] | None] = ContextVar(
     "setup_plugin_bypass", default=None
 )
 _SETUP_CODEX_EXTRAS: ContextVar[list[str] | None] = ContextVar("setup_codex_extras", default=None)
+# The summary of a config path the setup command could not examine (#1654), set by
+# ``_examine_cli_config`` before it exits. The ``--json`` wrapper names the
+# failure from this, not from a second look at the path, which may answer
+# differently by then.
+_SETUP_CONFIG_UNREADABLE: ContextVar[str | None] = ContextVar(
+    "setup_config_unreadable", default=None
+)
 
 
 def _setup_json_result(action: str):  # noqa: ANN201
@@ -352,6 +360,7 @@ def _setup_json_result(action: str):  # noqa: ANN201
             _SETUP_RESOLVED_CLIENT.set(None)
             _SETUP_PLUGIN_BYPASS.set(None)
             _SETUP_CODEX_EXTRAS.set(None)
+            _SETUP_CONFIG_UNREADABLE.set(None)
             out = io.StringIO()
             err = io.StringIO()
             exit_code = 0
@@ -392,16 +401,14 @@ def _setup_json_result(action: str):  # noqa: ANN201
             # Post-failure inspection must not fail itself: ``resolve()`` reads
             # the cwd and ``exists()`` raises on a directory without traversal
             # permission, both plausible right after a write that failed for
-            # the same reason (#1176).
-            config_path = Path(resolve_cli_config_path(kwargs.get("config_path")).path).expanduser()
-            try:
-                config_path = config_path.resolve()
-            except OSError:
-                pass
-            try:
-                present = config_path.exists()
-            except OSError:
-                present = False
+            # the same reason (#1176); ``expanduser()`` raises for an unknown
+            # ``~user`` (#1654). This reading fills in the document's path and
+            # server names, and the config's secrets used to sanitize captured
+            # output below; it never decides the error code.
+            config_path, present, _ = _cli_config_reading(
+                Path(resolve_cli_config_path(kwargs.get("config_path")).path)
+            )
+            config_unreadable = _SETUP_CONFIG_UNREADABLE.get()
             server_names: list[str] = []
             config_data: dict[str, Any] | None = None
             if present:
@@ -438,6 +445,9 @@ def _setup_json_result(action: str):  # noqa: ANN201
                 # The capture above swallowed the terminal line; every other
                 # mutator prints one, so init does too.
                 click.echo(f"Error: {write_failure.message}", err=True)
+            elif exit_code and config_unreadable is not None:
+                payload["error"] = "config_unreadable"
+                payload["message"] = config_unreadable
             elif exit_code:
                 payload["error"] = "setup_failed"
                 lines = [line.strip() for line in err.getvalue().splitlines() if line.strip()]
@@ -481,7 +491,7 @@ def _new_config_cache_block() -> dict[str, Any]:
 
 
 def _config_file_failure(
-    resolved: Path, exc: Exception, *, json_action: str | None = None
+    resolved: Path, exc: Exception, *, json_action: str | None = None, unreadable: bool = False
 ) -> NoReturn:
     """Exit on a config file the CLI cannot read, decode or parse.
 
@@ -494,10 +504,14 @@ def _config_file_failure(
     through ``_json_fail`` so stdout still carries the one failure document:
     ``config_unreadable`` when the file cannot be read, ``config_invalid``
     when it cannot be decoded or parsed (#1099).
+
+    ``unreadable`` marks a path the OS could not examine (#1654): the error is
+    then a read failure whatever its type, as the shared loader reports it.
     """
     from memtomem_stm.proxy.config import config_load_error_summary
 
-    verb = "read" if isinstance(exc, OSError) else "parse"
+    unreadable = unreadable or isinstance(exc, OSError)
+    verb = "read" if unreadable else "parse"
     message = f"Failed to {verb} {resolved}: {config_load_error_summary(exc)}"
     click.echo(
         f"{_err('Error:')} Failed to {verb} {_disp(str(resolved))}: "
@@ -507,7 +521,7 @@ def _config_file_failure(
     validate = _shell_join(["mms", "config", "validate", "--config", str(resolved)])
     click.echo(f"  Run `{validate}` for details.", err=True)
     if json_action is not None:
-        code = "config_unreadable" if isinstance(exc, OSError) else "config_invalid"
+        code = "config_unreadable" if unreadable else "config_invalid"
         _json_fail(json_action, code, message, path=str(resolved))
     raise SystemExit(1) from exc
 
@@ -528,6 +542,49 @@ def _read_config_text(resolved: Path, *, json_action: str | None = None) -> str:
         _config_file_failure(resolved, exc, json_action=json_action)
 
 
+def _cli_config_reading(path: Path) -> tuple[Path, bool, Exception | None]:
+    """``(resolved, present, error)`` for a config *path* a command reads or writes.
+
+    Never raises. The OS is asked about the spelling as written first, the
+    reading the server and ``mms config validate`` share (#1638), so a path it
+    cannot examine is an ``error`` here too, never "not found" or a traceback
+    (#1654). For any other path ``resolved`` and ``present`` are what the
+    commands have always used (``expanduser().resolve()`` and ``exists()``),
+    so no command reads or writes a different file than before. A failure of
+    either is an ``error`` as well: the writer resolves the same spelling
+    again, so a command cannot go on without it. On an ``error``, ``resolved``
+    is only a spelling to name in messages.
+    """
+    from memtomem_stm.proxy.config import _examine_config_spelling
+
+    expanded, shown, _, error = _examine_config_spelling(path)
+    if error is not None:
+        return shown, False, error
+    try:
+        resolved = expanded.resolve()
+        return resolved, resolved.exists(), None
+    except (OSError, RuntimeError, ValueError) as exc:
+        return shown, False, exc
+
+
+def _examine_cli_config(path: Path, *, json_action: str | None = None) -> tuple[Path, bool]:
+    """``(resolved, present)`` as :func:`_cli_config_reading` gives them, or a clean exit.
+
+    A path the OS cannot examine, or the CLI cannot resolve, exits through
+    ``_config_file_failure`` as a read failure: ``config_unreadable`` in
+    ``--json`` mode (#1654).
+    """
+    resolved, present, error = _cli_config_reading(path)
+    if error is not None:
+        from memtomem_stm.proxy.config import config_load_error_summary
+
+        _SETUP_CONFIG_UNREADABLE.set(
+            f"Failed to read {resolved}: {config_load_error_summary(error)}"
+        )
+        _config_file_failure(resolved, error, json_action=json_action, unreadable=True)
+    return resolved, present
+
+
 def _load(config_path: Path, *, json_action: str | None = None) -> dict[str, Any]:
     """The config file as a dict, or a clean exit when it is unusable.
 
@@ -535,8 +592,8 @@ def _load(config_path: Path, *, json_action: str | None = None) -> dict[str, Any
     command runs in ``--json`` mode so a broken file still yields the failure
     document on stdout (#1099).
     """
-    resolved = config_path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(config_path, json_action=json_action)
+    if not present:
         return {"enabled": True, "cache": _new_config_cache_block(), "upstream_servers": {}}
     text = _read_config_text(resolved, json_action=json_action)
     try:
@@ -814,10 +871,10 @@ def _save(config_path: Path, data: dict[str, Any]) -> None:
     # relative path reads the cwd, and an error handler must not repeat a
     # filesystem call that can fail the same way (a cwd deleted mid-command
     # would turn the clean error back into a traceback).
-    shown = config_path.expanduser()
+    shown = config_path
     try:
-        shown = shown.resolve()
-    except OSError:
+        shown = shown.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         pass
     try:
         payload = _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -860,33 +917,87 @@ def _run_claude_mcp(
     from the process cwd, so the restore must run from the recorded origin
     path or it lands in the wrong project.
     """
-    # ``encoding="utf-8"`` is explicit so non-ASCII bytes from the child don't
-    # hit the platform default codec (cp1252/cp949 on Windows). See #302 P0.
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        cwd=cwd,
-    )
+    return _run_cli_tree(cmd, timeout=timeout, cwd=cwd, stdin=None)
 
 
 def _run_codex_mcp(
     cmd: list[str], timeout: int = 5, *, cwd: str | None = None, stdin: int | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the official ``codex mcp`` CLI with Windows-safe decoding."""
-    return subprocess.run(
+    return _run_cli_tree(cmd, timeout=timeout, cwd=cwd, stdin=stdin)
+
+
+def _run_cli_tree(
+    cmd: list[str], *, timeout: float, cwd: str | None, stdin: int | None
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` for a host CLI, except that a timeout kills its process group.
+
+    The ``claude`` launcher Volta installs is not the process doing the work, so
+    ``subprocess.run`` killing only its direct child on timeout left the worker
+    running with PPID 1, still blocked on whatever stopped it (#1704). On POSIX,
+    with ``SIGCHLD`` at its default disposition, the child here leads its own
+    session and a timeout kills that whole group. Being out of the terminal's
+    foreground group also means Ctrl-C reaches only us; the ``KeyboardInterrupt``
+    takes the same path, and kills the group unless ``communicate()`` already
+    reaped the leader during its grace wait. Everywhere else this is plain
+    ``subprocess.run``, which kills the direct child only.
+    """
+    # ``encoding="utf-8"`` is explicit so non-ASCII bytes from the child don't
+    # hit the platform default codec (cp1252/cp949 on Windows). See #302 P0.
+    if sys.platform == "win32" or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        # Windows has no ``killpg``; descendant cleanup there is not done. The
+        # group kill trusts an unset ``returncode`` to mean the leader is unreaped,
+        # so its pid — the group id — cannot have been recycled. That holds only if
+        # nobody but this ``Popen`` reaps children: an ignored ``SIGCHLD`` makes the
+        # kernel reap, and a handler (Python's or one installed from C, which reads
+        # as ``None``) may ``waitpid`` behind our back. Keep the plain call then.
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=cwd,
+            stdin=stdin,
+        )
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         cwd=cwd,
-        stdin=stdin,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        # Only while the leader is unreaped: its pid, which ``start_new_session``
+        # made the group id, cannot have been recycled yet. ``communicate()`` may
+        # already have reaped it during its KeyboardInterrupt grace wait, and then
+        # the number may name someone else's group, so nothing is signalled.
+        try:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    proc.kill()
+            # ``wait``, not ``communicate``: a descendant that left the group could
+            # still hold a pipe open. This is what ``subprocess.run`` does on POSIX.
+            proc.wait()
+        finally:
+            # Also when the cleanup itself is interrupted (a second Ctrl-C during
+            # ``wait``): a traceback kept alive must not keep the pipes open.
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 # PEP 508 dependency specifier: the distribution name is the leading identifier
@@ -1158,12 +1269,16 @@ def _register_with_claude_code(
     return (False, "failed")
 
 
-def _remove_from_claude_code(name: str = "memtomem-stm") -> None:
-    """Best-effort ``claude mcp remove``; swallow errors (caller re-adds next)."""
+def _remove_from_claude_code(name: str = "memtomem-stm") -> bool:
+    """Best-effort ``claude mcp remove``; swallow errors (caller re-adds next).
+
+    Returns whether the CLI reported success, for a caller that must say
+    what became of the old registration.
+    """
     try:
-        _run_claude_mcp(["claude", "mcp", "remove", name, "-s", "user"])
+        return _run_claude_mcp(["claude", "mcp", "remove", name, "-s", "user"]).returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        return False
 
 
 def _codex_registered(name: str = "memtomem-stm") -> bool:
@@ -1522,6 +1637,100 @@ def _proxy_config_alias_hint(host_config: Path, proxy_config: Path, retry: str) 
     return f"{head}: {retry}"
 
 
+def _proven_proxy_config_alias(dest: Path, proxy_config: Path) -> bool:
+    """Whether ``dest`` is the proxy config by facts that hold before either exists.
+
+    The two paths resolve to one string, or both exist and are one file. The
+    rest of :func:`_proxy_config_alias` reasons about files that do not exist
+    yet: an absent case variant is one file on a case-insensitive filesystem
+    and two on a case-sensitive one, and two absent parents are told apart
+    only once a save has made one of them. Asked before the proxy config is
+    saved, where a guess would refuse a setup the post-save check allows; a
+    probe that fails is not proof, and the post-save check decides it.
+    """
+    try:
+        target = dest.expanduser().resolve()
+        config = proxy_config.expanduser().resolve()
+        if str(target) == str(config):
+            return True
+        target_st = _stat_unless_absent(target)
+        config_st = _stat_unless_absent(config)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return (
+        target_st is not None and config_st is not None and os.path.samestat(target_st, config_st)
+    )
+
+
+def _resolve_client_mode(client_mode: str | None) -> str | None:
+    """``--client auto`` → the client registration uses; other values unchanged."""
+    if client_mode != "auto":
+        return client_mode
+    if shutil.which("codex"):
+        return "codex"
+    if shutil.which("claude"):
+        return "claude"
+    return "json"
+
+
+def _cwd_mcp_json() -> Path | None:
+    """``./.mcp.json`` as an absolute path, or ``None`` when the cwd cannot be read."""
+    try:
+        return Path.cwd() / ".mcp.json"
+    except OSError:
+        return None
+
+
+_CWD_UNREADABLE = (
+    "STM cannot read the current directory, so it cannot tell whether its .mcp.json is "
+    "the proxy config; refusing to modify it, nothing was written"
+)
+
+
+def _registration_alias_error(
+    mode: str | None, config_path: Path, *, before_save: bool = False
+) -> str | None:
+    """Why registering with ``mode`` would write the proxy config, or ``None`` (#1648).
+
+    ``json`` writes ``./.mcp.json``; ``claude`` runs ``claude mcp add -s
+    user``, which writes Claude Code's global config. When STM cannot name
+    that file it cannot rule the proxy config out, and refuses, as prune and
+    eject do (#1271). ``before_save`` (fresh ``init``) refuses an alias only
+    when :func:`_proven_proxy_config_alias` shows it; the post-save check
+    decides the rest.
+    """
+    dest: Path
+    if mode == "json":
+        mcp_json = _cwd_mcp_json()
+        if mcp_json is None:
+            # The write would fail on the same lookup; refused here, before
+            # the save, as a result rather than a traceback.
+            return _CWD_UNREADABLE
+        dest = mcp_json
+    elif mode == "claude":
+        resolved = claude_global_config()
+        if isinstance(resolved, ClaudeConfigUnknown):
+            return (
+                "STM cannot tell which file Claude Code reads its config from ("
+                f"{CLAUDE_CONFIG_UNKNOWN_REASONS[resolved.reason]}), so it cannot rule out "
+                f"that the Claude Code registration would write the proxy config {config_path}; "
+                "nothing was written. Register with --client json, or add memtomem-stm to "
+                "Claude Code by hand once you have confirmed which file it uses"
+            )
+        dest = resolved
+    else:
+        return None
+    if before_save and not _proven_proxy_config_alias(dest, config_path):
+        return None
+    return _proxy_config_alias_error(dest, config_path)
+
+
+def _refuse_registration(message: str) -> NoReturn:
+    """One ``Error:`` line, the last on stderr (the ``--json`` setup message), exit 1."""
+    click.echo(f"{_err('Error:')} {_disp(message)}.", err=True)
+    raise SystemExit(1)
+
+
 def _write_mcp_json_for_stm(
     target_dir: Path,
     server_cmd: str,
@@ -1765,13 +1974,7 @@ def _run_mcp_integration(
         # fallback and leave manual registration hints available for later.
         preselected = 3
 
-    if client_mode == "auto":
-        if shutil.which("codex"):
-            client_mode = "codex"
-        elif shutil.which("claude"):
-            client_mode = "claude"
-        else:
-            client_mode = "json"
+    client_mode = _resolve_client_mode(client_mode)
     if client_mode == "skip":
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
@@ -1870,6 +2073,12 @@ def _run_mcp_integration(
 
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
+        removed: bool | None = None  # None: no remove ran
+        # Before any `claude` subprocess, `get` included (#1648): the CLI
+        # writes Claude Code's global config, and no fallback either.
+        alias = _registration_alias_error("claude", config_path)
+        if alias is not None:
+            _refuse_registration(alias)
         if _check_already_registered():
             click.echo(f"{_warn('Note:')} memtomem-stm is already registered with Claude Code.")
             if replace_registration:
@@ -1887,8 +2096,42 @@ def _run_mcp_integration(
             if action == 1:
                 click.echo(f"  {_ok('Kept existing registration.')}")
                 return
-            _remove_from_claude_code()
+            # The remove runs first, and a failed add falls back to
+            # ./.mcp.json below. If that fallback is the proxy config it is
+            # refused, after the old registration is already gone (#1648).
+            fallback = _cwd_mcp_json()
+            fallback_alias = (
+                _CWD_UNREADABLE
+                if fallback is None
+                else _proxy_config_alias_error(fallback, config_path)
+            )
+            if fallback_alias is not None:
+                _refuse_registration(
+                    f"{fallback_alias} — it is where a failed replacement falls back to, so "
+                    "the existing Claude Code registration was not removed"
+                )
+            # Asked again: Claude Code's config can have changed while
+            # `claude mcp get` ran or the Keep/Replace prompt was open.
+            alias = _registration_alias_error("claude", config_path)
+            if alias is not None:
+                _refuse_registration(alias)
+            removed = _remove_from_claude_code()
 
+        # Before the add as well: a first registration's `get`, or a
+        # replacement's remove, ran since the last check.
+        alias = _registration_alias_error("claude", config_path)
+        if alias is not None:
+            if removed is True:
+                alias += (
+                    " — the previous Claude Code registration was already removed; register "
+                    "again once Claude Code's config is not the proxy config"
+                )
+            elif removed is False:
+                alias += (
+                    " — `claude mcp remove` did not report success, so the previous Claude Code "
+                    "registration may still be there"
+                )
+            _refuse_registration(alias)
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
         if success:
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
@@ -2879,9 +3122,9 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
     """Show proxy gateway config summary (path, enabled flag, server count)."""
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="status" if as_json else None)
 
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -2976,12 +3219,12 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
     """List configured upstream servers."""
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="list" if as_json else None)
 
     # Missing-config handling matches ``status`` so a user troubleshooting
     # "why isn't my server listed?" can tell whether they're pointed at the
     # wrong path vs. a real-but-empty config (#221).
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -3005,8 +3248,13 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
     display_servers = servers
     if runtime.config is not None:
         typed_config = runtime.config
+        # The table never shows ``origin.original``, and it is free-form: any
+        # depth validates, while the JSON-mode dump has a fixed depth limit and
+        # raised on a deep one (#1621).
         display_servers = {
-            name: server.model_dump(mode="json", exclude_none=True)
+            name: server.model_dump(
+                mode="json", exclude_none=True, exclude={"origin": {"original"}}
+            )
             for name, server in typed_config.upstream_servers.items()
         }
         for name, server in typed_config.upstream_servers.items():
@@ -3840,7 +4088,7 @@ def stats(
     overlay = collect_proxy_env_overrides()
     config_path = resolve_cli_config_path(config_path, overlay=overlay).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present, reading_error = _cli_config_reading(path)
 
     # Resolve config + DB paths exactly as the server does (server.app_lifespan):
     # JSON file loaded unconditionally with env vars deep-merged on top, so a
@@ -3872,14 +4120,18 @@ def stats(
         else:
             proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
     elif loaded is not None:
-        config_status = "ok"
+        # The loader can read a file whose spelling the CLI could not resolve
+        # (``resolve()`` failing after ``stat()`` succeeded); every other
+        # command stops on that path (#1654), so it is not ``ok`` here either.
+        # The loaded config still locates the DBs, as the server would.
+        config_status = "ok" if reading_error is None else "invalid"
         proxy_cfg = loaded
-    elif not resolved.exists():
+    elif not present and reading_error is None:
         # Missing file: mirror the server, which keeps STMConfig()'s
         # pydantic-settings parse — it handles JSON-encoded complex env
         # values (e.g. UPSTREAM_SERVERS) that the raw-string overlay can't.
-        # (``missing_ok=False`` already folded "missing" into ``None``; the
-        # exists() here only picks the status label and fallback source.)
+        # (``missing_ok=False`` already folded "missing" into ``None``;
+        # ``present`` here only picks the status label and fallback source.)
         config_status = "missing"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
     else:
@@ -3887,6 +4139,8 @@ def stats(
         # settings built from the environment (server.app_lifespan's no-swap
         # branch), so locate the DBs from that same config — a defaults-only
         # fallback would read a different DB whenever an env var moves one.
+        # A path the OS cannot examine lands here too (#1654), as a file that
+        # exists but cannot be read always has: the server keeps that config.
         config_status = "invalid"
         proxy_cfg = stm_config.proxy if stm_config is not None else ProxyConfig()
 
@@ -5871,15 +6125,24 @@ def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
     """:func:`_source_removal_hint`, unless the source file is the proxy config.
 
     Used wherever a removal hint is printed for a prunable source — a failed
-    prune row, or the import-only "still registered" note. When the Claude
-    Desktop config is the proxy config (#1636), "edit that file by hand" is
-    the write the prune refusal exists to prevent. The alias is asked from
-    the same inputs as the refusal, never read back out of an error text.
+    prune row, or the import-only "still registered" note. When the file that
+    source's writer edits is the proxy config (#1636, #1648), "edit that file
+    by hand" or ``claude mcp remove`` is the write the prune refusal exists to
+    prevent. The alias is asked from the same inputs as the refusal, never
+    read back out of an error text.
     """
     spec = _SOURCE_BY_LABEL.get(source)
-    if spec is not None and spec.managed and spec.claude_scope is None:
+    if spec is not None and spec.kind == "mcp-json" and _prune_host_config(spec) is None:
+        # The writer refused because the cwd cannot be read; `claude mcp
+        # remove -s project` run from another directory edits another project.
+        return (
+            "# STM cannot read the current directory: remove "
+            f"'{_disp(name)}' from that project's .mcp.json by hand."
+        )
+    host_config = _prune_host_config(spec) if spec is not None and spec.managed else None
+    if host_config is not None:
         hint = _proxy_config_alias_hint(
-            _desktop_config_path(), proxy_config, "give the two separate files, then prune."
+            host_config, proxy_config, "give the two separate files, then prune."
         )
         if hint is not None:
             return hint
@@ -6136,6 +6399,35 @@ def _prune_refusal(spec: _SourceSpec, name: str) -> str | None:
     return None
 
 
+def _prune_host_config(spec: _SourceSpec) -> Path | None:
+    """The file the prune writer for ``spec`` edits, or ``None`` if STM cannot name it.
+
+    ``claude mcp remove`` edits Claude Code's global config for the ``user``
+    and ``local`` scopes, and the ``.mcp.json`` in its working directory for
+    ``project``; prune runs it in this process's cwd, where discovery read
+    that file. Claude Desktop's config is the one STM edits itself.
+    """
+    if spec.kind in _CLAUDE_GLOBAL_CONFIG_KINDS:
+        resolved = claude_global_config()
+        return None if isinstance(resolved, ClaudeConfigUnknown) else resolved
+    if spec.kind == "claude-desktop":
+        return _desktop_config_path()
+    if spec.kind == "mcp-json":
+        return _cwd_mcp_json()
+    return None
+
+
+def _prune_alias_error(spec: _SourceSpec, name: str, proxy_config: Path) -> str | None:
+    """The refusal for a prune whose writer would edit the proxy config (#1636, #1648)."""
+    host_config = _prune_host_config(spec)
+    if host_config is None:
+        # Fails closed like ``_proxy_config_alias_error``: an unknown Claude
+        # Code config is refused earlier by ``_prune_refusal``, so this is a
+        # cwd that cannot be read.
+        return f"STM cannot tell which file the prune would edit — remove '{name}' by hand"
+    return _proxy_config_alias_error(host_config, proxy_config)
+
+
 def _prune_from_source(name: str, source: str) -> tuple[bool, str | None]:
     """Dispatch the prune action per source label used by ``_discover_candidates``.
 
@@ -6291,19 +6583,27 @@ def _prune_imported_candidates(
                 # copies of the rule drift apart.
                 failed.append((cand.name, src, refusal))
                 continue
-            if registration.spec.claude_scope is None:
-                # The direct-edit writer (`_desktop_json_remove_entry`) is the
-                # only one here that opens a file STM picks; refused before
-                # the backup append for the same reason as above (#1636).
-                alias = _proxy_config_alias_error(_desktop_config_path(), proxy_config)
-                if alias is not None:
-                    failed.append((cand.name, src, alias))
-                    continue
+            # Every writer edits a host config: Claude Desktop's directly, the
+            # others through `claude mcp remove`. One that is the proxy config
+            # is refused before the backup append, for the reason above
+            # (#1636, #1648).
+            alias = _prune_alias_error(registration.spec, cand.name, proxy_config)
+            if alias is not None:
+                failed.append((cand.name, src, alias))
+                continue
             ok, err = _append_pruned_backup(
                 cand.name, registration.source_ref, registration.raw, pruned_at
             )
             if not ok:
                 failed.append((cand.name, src, err or "backup log append failed"))
+                continue
+            # Asked again right before the writer: the host config can have
+            # been retargeted at the proxy config while the backup was
+            # written. The row just appended then stays, as one a crash here
+            # would leave (#1648).
+            alias = _prune_alias_error(registration.spec, cand.name, proxy_config)
+            if alias is not None:
+                failed.append((cand.name, src, alias))
                 continue
             ok, err = _prune_from_source(cand.name, src)
             if ok:
@@ -6993,7 +7293,7 @@ def _add_from_clients(
     goes to stderr so stdout carries exactly one document.
     """
     noninteractive = select_all or bool(select_names)
-    resolved = config_path.expanduser().resolve()
+    resolved, _ = _examine_cli_config(config_path, json_action="add" if as_json else None)
 
     def info(message: str = "") -> None:
         """Human-facing line: stdout normally, stderr under ``--json``."""
@@ -7627,7 +7927,7 @@ def init(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path)
 
     if client_mode is not None and mcp_mode is not None:
         raise click.UsageError("use either --client or the legacy --mcp flag, not both")
@@ -7640,7 +7940,7 @@ def init(
     # below, plus the decorator's ``click.Abort`` envelope for EOF.
     json_mode = _SETUP_JSON_MODE.get()
 
-    if resolved.exists():
+    if present:
         if resume:
             click.echo(f"{_ok('Resuming setup with:')} {resolved}")
             _run_mcp_integration(
@@ -7658,6 +7958,12 @@ def init(
         )
         click.echo("  Use `mms list` to see what's already configured.", err=True)
         sys.exit(1)
+
+    # ``auto`` is resolved once, here, and that answer is both what the
+    # pre-save check below asks about and what registers (#1648).
+    client_mode = _resolve_client_mode(client_mode)
+    if client_mode is not None:
+        _SETUP_RESOLVED_CLIENT.set(client_mode)
 
     click.echo(_hdr("Guided setup for memtomem-stm"))
     click.echo("=" * 30)
@@ -7851,6 +8157,14 @@ def init(
 
     # Before validation too: its failure lines say the config is being saved.
     _check_registration_policy_before_write(resolved, imported)
+    # A registration the flags already fix is refused before the save, so a
+    # plain rerun is not met by "config already exists" (#1648). After the
+    # selection, which may still end the run with nothing saved. With no flag
+    # the client is asked after the save — and may be "skip" — so nothing is
+    # checked ahead of it.
+    alias = _registration_alias_error(client_mode or mcp_mode, resolved, before_save=True)
+    if alias is not None:
+        _refuse_registration(alias)
     do_validate = not no_validate and (json_mode or _confirm_validation())
     if do_validate:
         probe_map = {n: e for n, e in imported.items()}
@@ -7896,7 +8210,13 @@ def init(
     # hints so ``mms list`` / ``mms health`` don't silently read the empty
     # default config and confuse the user (reported after first dogfooding
     # with a throwaway ``/tmp/*.json`` test path).
-    if resolved != _DEFAULT_CONFIG.expanduser().resolve():
+    try:
+        is_default = resolved == _DEFAULT_CONFIG.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        # The default path can be unresolvable (a looping ``~/.memtomem``)
+        # while ``--config`` names a file elsewhere (#1654): not the default.
+        is_default = False
+    if not is_default:
         click.echo("")
         click.echo(f"  {_hdr('Manage this config:')}")
         click.echo(f"    {_shell_join(['mms', 'list', '--config', str(resolved)])}")
@@ -7981,10 +8301,10 @@ def register(
     for older scripts.
     """
     config_path = resolve_cli_config_path(config_path).path
-    resolved = Path(config_path).expanduser().resolve()
+    resolved, present = _examine_cli_config(Path(config_path))
     if client_mode is not None and mcp_mode is not None:
         raise click.UsageError("use either --client or the legacy --mcp flag, not both")
-    if not resolved.exists():
+    if not present:
         click.echo(
             f"{_err('Error:')} config not found at {resolved}.",
             err=True,
@@ -8071,8 +8391,8 @@ def remove(name: str, config_path: str | None, yes: bool, as_json: bool = False)
     # Missing-config guard matching prune/register: _load returns the default
     # empty config for a missing file, which would misreport a wrong --config
     # path as "server not found" instead of "config not found".
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="remove" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -8623,8 +8943,8 @@ def tune(
         sys.exit(1)
 
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="tune" if as_json else None)
+    if not present:
         _tune_config_not_found(resolved, as_json=as_json)
 
     # Both reads are guarded: a bare `read_text` ended in a traceback on an
@@ -8898,8 +9218,8 @@ def prune(
         )
 
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="prune" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -9169,8 +9489,8 @@ def _parse_eject_to(value: str) -> tuple[_SourceSpec, str | None]:
     User-supplied paths are resolved here (relative paths, ``~``) — unlike
     ``origin.source.path``, which is used exactly as recorded because the
     claude CLI keyed it (already realpath'd; re-deriving could relocate the
-    restore). Raises :class:`click.UsageError` on an unknown kind or a path
-    on a kind that doesn't take one.
+    restore). Raises :class:`click.UsageError` on an unknown kind, a path on
+    a kind that doesn't take one, or a path that cannot be resolved.
     """
     kind, _, path_part = value.partition(":")
     spec = _SOURCE_BY_KIND.get(kind)
@@ -9181,10 +9501,17 @@ def _parse_eject_to(value: str) -> tuple[_SourceSpec, str | None]:
     if spec is None:
         kinds = " | ".join(s.kind for s in _SOURCE_SPECS if s.managed)
         raise click.UsageError(f"--to must be one of: {kinds} (got {value!r})")
-    if kind == "claude-project":
-        return spec, str(Path(path_part or ".").expanduser().resolve())
-    if kind == "mcp-json":
-        return spec, str(Path(path_part or ".mcp.json").expanduser().resolve())
+    try:
+        if kind == "claude-project":
+            return spec, str(Path(path_part or ".").expanduser().resolve())
+        if kind == "mcp-json":
+            return spec, str(Path(path_part or ".mcp.json").expanduser().resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        # RuntimeError: an unknown ``~user``, or a symlink loop before Python
+        # 3.13. The type only — the exception's text repeats the path (#1648).
+        raise click.UsageError(
+            f"--to {kind}: cannot resolve the path ({type(exc).__name__})"
+        ) from exc
     if path_part:
         raise click.UsageError(f"--to {kind} does not take a :PATH suffix")
     return spec, None
@@ -9452,29 +9779,45 @@ def _eject_failure_hint(
     the refusal prevented. The alias is asked again from the same inputs as
     the refusal, not read back out of the error text.
     """
-    for host_config in _eject_alias_paths(kind, path):
+    host_configs = _eject_alias_paths(kind, path)
+    if host_configs is None:
+        return (
+            f"# STM cannot read the current directory, so it cannot tell whether "
+            f"{_disp(str(path))} is the proxy config {_disp(str(proxy_config))}: "
+            f"{_eject_alias_retry(_disp(name))}."
+        )
+    for host_config in host_configs:
         hint = _proxy_config_alias_hint(
-            host_config,
-            proxy_config,
-            # ``--to`` does not override a usable recorded origin, so it is
-            # offered only for an entry without one.
-            "point the restore at the host's own config — correct the entry's "
-            "recorded origin, or pass --to when it has none — or give the two separate "
-            f"files ('{_disp(name)}' remains in STM).",
+            host_config, proxy_config, _eject_alias_retry(_disp(name)) + "."
         )
         if hint is not None:
             return hint
     return _eject_manual_hint(name, kind, path, payload)
 
 
-def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
+def _eject_alias_retry(name: str) -> str:
+    """The manual step for an eject target that is (or may be) the proxy config.
+
+    ``--to`` does not override a usable recorded origin, so it is offered only
+    for an entry without one. ``name`` arrives escaped for the terminal, or
+    raw for a plan error (escaped when it is printed).
+    """
+    return (
+        "point the restore at the host's own config — correct the entry's "
+        "recorded origin, or pass --to when it has none — or give the two separate "
+        f"files ('{name}' remains in STM)"
+    )
+
+
+def _eject_alias_paths(kind: str, path: str | None) -> list[Path] | None:
     """Every spelling of an eject target that must not be the proxy config.
 
     The writer expands ``~`` (:func:`atomic_write_text`), while the verify
     opens the recorded path as written, relative to the cwd
     (:func:`_read_host_servers`). A recorded ``~/x`` is therefore checked both
     ways: if either reaches the proxy config, the write or the verify would
-    land there.
+    land there. ``None`` when a relative target cannot be joined to the cwd
+    because the cwd cannot be read: the target is then undecidable.
     """
     host_config = _eject_host_config_path(kind, path)
     if host_config is None:
@@ -9482,13 +9825,25 @@ def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
     paths = [host_config]
     if not host_config.is_absolute():
         # ``cwd / "~/x"`` no longer starts with ``~``, so it is not expanded.
-        paths.append(Path.cwd() / host_config)
+        try:
+            paths.append(Path.cwd() / host_config)
+        except OSError:
+            return None
     return paths
 
 
 def _eject_alias_error(kind: str, path: str | None, proxy_config: Path) -> str | None:
     """The alias refusal for an eject target, checking each of its spellings."""
-    for host_config in _eject_alias_paths(kind, path):
+    host_configs = _eject_alias_paths(kind, path)
+    if host_configs is None:
+        # Refused as undecidable, per entry, rather than ending the run with
+        # the lookup's exception (#1648).
+        return (
+            f"cannot tell whether the host config {path} is the proxy config "
+            f"{proxy_config} (the current directory cannot be read); refusing to modify "
+            "it, nothing was written"
+        )
+    for host_config in host_configs:
         error = _proxy_config_alias_error(host_config, proxy_config)
         if error is not None:
             return error
@@ -9612,6 +9967,7 @@ def _resolve_eject_plan(
     entry: Any,
     to_spec: tuple[_SourceSpec, str | None] | None,
     *,
+    proxy_config: Path,
     force: bool,
     allow_argv_secrets: bool,
     interactive: bool = True,
@@ -9693,6 +10049,14 @@ def _resolve_eject_plan(
         kind, path = spec.kind, to_path
         if kind == "claude-project" and (path is None or not Path(path).is_dir()):
             return _EjectPlan(name=name, error=f"--to project directory does not exist: {path}")
+
+    # A target that is the proxy config is refused here, before step 3 reads
+    # it: the no-clobber check and the secret gate would otherwise answer with
+    # guidance about that file ("pass --force", "fix it", "--allow-argv-
+    # secrets"), and a refused plan is never offered for consent (#1648).
+    alias = _eject_alias_error(kind, path, proxy_config)
+    if alias is not None:
+        return _EjectPlan(name=name, error=f"{alias}; {_eject_alias_retry(name)}")
 
     # Step 2 — payload: verbatim original first; reconstructed otherwise.
     original = origin.get("original") if origin else None
@@ -10024,8 +10388,8 @@ def eject(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
-    if not resolved.exists():
+    resolved, present = _examine_cli_config(path, json_action="eject" if as_json else None)
+    if not present:
         click.echo(f"{_err('Error:')} config not found at {resolved}.", err=True)
         click.echo("  Run `mms init` first.", err=True)
         if as_json:
@@ -10051,7 +10415,16 @@ def eject(
             )
         sys.exit(1)
 
-    to_spec = _parse_eject_to(to_target) if to_target else None
+    to_spec = None
+    if to_target is not None:
+        # ``is not None``: an empty ``--to`` is a usage error, not an omission.
+        try:
+            to_spec = _parse_eject_to(to_target)
+        except click.UsageError as exc:
+            if not as_json:
+                raise
+            click.echo(f"{_err('Error:')} {_disp(exc.message)}", err=True)
+            _json_fail("eject", "invalid_target", exc.message, exit_code=exc.exit_code)
     plans: list[_EjectPlan] = []
     for n in names:
         try:
@@ -10064,6 +10437,7 @@ def eject(
                 # --json never prompts; route the secret gate to its non-TTY
                 # branch so the entry fails with the same wording either way.
                 interactive=not as_json,
+                proxy_config=resolved,
             )
         except RecursionError:
             # One catch for every walk resolution makes over the entry and
@@ -10209,7 +10583,9 @@ def eject(
     for plan in actionable:
         assert plan.payload is not None
         try:
-            # Before the skip-write branch as well as the write (#1636): a
+            # Planning refused a target that was the proxy config then; this
+            # catches one that became it since (#1648). Before the skip-write
+            # branch as well as the write (#1636): a
             # matching entry already in the proxy config would otherwise skip
             # the write, verify against that same file, and drop the upstream.
             # The file checked is the one the verify reads, for every kind —
@@ -12161,12 +12537,12 @@ def health(
     """
     config_path = resolve_cli_config_path(config_path).path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present = _examine_cli_config(path, json_action="health" if as_json else None)
 
     # Missing-config handling matches ``status`` / ``list`` so a user
     # troubleshooting connectivity can tell wrong-path from empty-config
     # without re-running ``status`` (#221, extended to ``health``).
-    if not resolved.exists():
+    if not present:
         if as_json:
             click.echo(json.dumps({"error": "config_not_found", "path": str(resolved)}))
         else:
@@ -13009,7 +13385,7 @@ def doctor(
     resolved_cfg = resolve_cli_config_path(config_path)
     config_path = resolved_cfg.path
     path = Path(config_path)
-    resolved = path.expanduser().resolve()
+    resolved, present, reading_error = _cli_config_reading(path)
     # Only the path token needs shell-safe rendering; the surrounding hints are
     # templates with literal ``<name>``/``<prefix>`` metavariables that must not
     # be quoted, so quote just the path (platform-aware) rather than the whole
@@ -13050,7 +13426,21 @@ def doctor(
         "env": f"from {_CONFIG_PATH_ENV}",
         "default": "default",
     }[resolved_cfg.source]
-    if not resolved.exists():
+    if reading_error is not None:
+        # The CLI's check of the path failed (#1654): the OS could not examine
+        # it, as the server reads it unreadable (#1638), or it could not be
+        # resolved after it was examined.
+        from memtomem_stm.proxy.config import config_load_error_summary
+
+        check(
+            "config_file",
+            "config file",
+            "FAIL",
+            f"cannot be examined: {resolved} ({source_label}): "
+            f"{config_load_error_summary(reading_error)}",
+            f"mms config validate {cfg_arg}",
+        )
+    elif not present:
         check(
             "config_file",
             "config file",
