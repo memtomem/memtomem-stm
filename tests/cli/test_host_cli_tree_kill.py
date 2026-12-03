@@ -7,6 +7,7 @@ still blocked on whatever stopped it (a FIFO ``~/.claude.json``, in the report).
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -126,14 +127,24 @@ sys.exit(3)
 """
 
 
+_DECODE = """
+import json, signal, sys
+from memtomem_stm.cli import proxy
+# An inherited ignored SIGCHLD lets the kernel reap the child on Linux, and then
+# CPython reports exit status 0 whichever runner path is taken; pin the default.
+if hasattr(signal, "SIGCHLD"):
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+result = getattr(proxy, sys.argv[1])([sys.executable, "-I", sys.argv[2]])
+print(json.dumps([result.returncode, result.stdout, result.stderr]))
+"""
+
+
 @pytest.mark.parametrize("runner", RUNNERS)
 def test_output_is_decoded_as_utf8_with_replacement(runner: str, tmp_path: Path) -> None:
     script = tmp_path / "bytes.py"
     script.write_text(_BYTES)
-    result = getattr(proxy, runner)([sys.executable, "-I", str(script)])
-    assert result.returncode == 3
-    assert result.stdout == "é �"
-    assert result.stderr == "é �"
+    outcome = json.loads(bounded_outcome(_DECODE, runner, str(script)))
+    assert outcome == [3, "é �", "é �"]
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
