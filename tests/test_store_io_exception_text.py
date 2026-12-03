@@ -156,7 +156,7 @@ async def test_a_failed_fallback_close_reaches_neither_the_thread_hook_nor_the_l
     records = _store_io_records(caplog)
     warnings = [r for r in records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert warnings[0].getMessage().startswith("Feedback store close failed on its fallback thread")
+    assert warnings[0].getMessage().startswith("Feedback store close failed:")
     assert not _leaks(records)
 
 
@@ -173,7 +173,7 @@ async def test_a_summary_that_fails_leaves_a_fixed_line(
     assert hook_calls == []
     warnings = [r for r in _store_io_records(caplog) if r.levelno == logging.WARNING]
     assert [r.getMessage() for r in warnings] == [
-        f"Feedback store close failed on its fallback thread: {store_io._UNSUMMARIZED}"
+        f"Feedback store close failed: {store_io._UNSUMMARIZED}"
     ]
 
 
