@@ -6480,6 +6480,14 @@ def _prune_imported_candidates(
             if not ok:
                 failed.append((cand.name, src, err or "backup log append failed"))
                 continue
+            # Asked again right before the writer: the host config can have
+            # been retargeted at the proxy config while the backup was
+            # written. The row just appended then stays, as one a crash here
+            # would leave (#1648).
+            alias = _prune_alias_error(registration.spec, cand.name, proxy_config)
+            if alias is not None:
+                failed.append((cand.name, src, alias))
+                continue
             ok, err = _prune_from_source(cand.name, src)
             if ok:
                 pruned.append((cand.name, src))

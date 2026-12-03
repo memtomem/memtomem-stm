@@ -1064,3 +1064,27 @@ def test_claude_replacement_does_not_claim_a_failed_remove_removed_anything(
     assert fake_claude.verbs() == ["get", "remove"], fake_claude.calls
     assert "already removed" not in result.output
     assert "did not report success" in result.output
+
+
+def test_prune_rechecks_the_host_config_after_the_backup_append(home, fake_claude, monkeypatch):
+    # Claude Code's config is a distinct file when the row is checked, and
+    # the proxy config once the backup row is written: the writer must ask
+    # again rather than run `claude mcp remove` on it.
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    config = _write_doc(home / "stm_proxy.json")
+    real_append = proxy_module._append_pruned_backup
+
+    def append_then_retarget(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        result = real_append(*args, **kwargs)
+        monkeypatch.setattr(proxy_module, "claude_global_config", lambda: config)
+        return result
+
+    monkeypatch.setattr(proxy_module, "_append_pruned_backup", append_then_retarget)
+    before = config.read_bytes()
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
+    document = json.loads(result.stdout)
+    assert document["pruned"] == [], result.output
+    [row] = document["failed"]
+    assert ALIAS in row["error"], row
+    assert "remove" not in fake_claude.verbs(), fake_claude.calls
+    assert config.read_bytes() == before
