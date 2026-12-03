@@ -237,9 +237,24 @@ changes inline only. See the deprecation policy in
   before and after the startup load and seeds the loader with the one from
   before the load, or as not loaded when the two differ. Change detection is
   unchanged: a change that leaves both the modification time and the identity
-  as they were is not seen, nor is one made and undone within the load itself
-  that leaves the two states equal. A file whose own `config_path` names
+  as they were is not seen; one made and undone within the load itself is
+  covered by the entry for #1692 below. A file whose own `config_path` names
   another path keeps the old behavior.
+- A proxy config file that changes while it is being loaded and is back as it
+  was by the time the load returns — a symlink retargeted and retargeted back,
+  or an edit already made when the file is opened and undone afterwards — no
+  longer leaves the server on the content that was read (#1692). Every check
+  of the path around such a load described the original file, so the loaded
+  config was recorded as current next to content read from the other one — at
+  startup and on any hot reload — until the file changed again. The load now
+  also takes the state of the file it actually opened, before reading it, and
+  a config is recorded as current only when that state and the path's agree;
+  otherwise the next read of the config loads the file again, including where
+  both targets of a symlink share a modification time. Still not seen: a
+  change that the modification time and the identity of the file do not show
+  when they are taken — an edit that keeps the modification time, or one made
+  after the opened file's state was taken and undone, modification time
+  included, before the path is checked again.
 - A failure that reaches asyncio's exception handler is now logged without its
   text on the event loops STM runs: the stdio MCP server's, the daemon's and
   the standalone hook's (issue #1663). asyncio's own handler put the `repr()` of

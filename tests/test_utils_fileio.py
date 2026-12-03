@@ -4,6 +4,7 @@
 and ``extract_and_store``) need both crash-safety (no partial file ever
 observable on the target path) and proper cleanup of the temp file on failure.
 ``read_regular_file``: a special file at the path is refused, never blocked on.
+``read_regular_file_with_stat``: the same, plus the state of the file it read.
 ``read_regular_text``: the same refusal, otherwise what ``Path.read_text`` reads.
 """
 
@@ -24,6 +25,7 @@ from memtomem_stm.utils.fileio import (
     atomic_write_text,
     open_regular_file_for_append,
     read_regular_file,
+    read_regular_file_with_stat,
     read_regular_text,
 )
 
@@ -74,6 +76,73 @@ class TestReadRegularFile:
         result = _bounded_read(device)
         assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
         assert opened == []
+
+
+class TestReadRegularFileWithStat:
+    def test_returns_the_bytes_and_the_files_own_stat(self, tmp_path: Path):
+        path = tmp_path / "data.json"
+        path.write_bytes(b'{"a": 1}')
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+
+        data, info = read_regular_file_with_stat(path)
+
+        assert data == b'{"a": 1}'
+        assert os.path.samestat(info, path.stat())
+        assert info.st_mtime == path.stat().st_mtime == 1_700_000_000
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+    def test_a_fifo_is_refused_instead_of_blocking(self, tmp_path: Path):
+        path = tmp_path / "data.json"
+        os.mkfifo(path)
+        outcome: list[BaseException | object] = []
+
+        def _run() -> None:
+            try:
+                outcome.append(read_regular_file_with_stat(path))
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive(), "blocked on a FIFO"
+        (result,) = outcome
+        assert isinstance(result, OSError) and result.errno == errno.EINVAL, result
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_the_stat_is_the_descriptors_not_the_paths(self, tmp_path: Path, monkeypatch):
+        """The path names another file by the time the stat is taken (#1692)."""
+        import contextlib
+
+        import memtomem_stm.utils.fileio as fileio
+
+        first = tmp_path / "first.json"
+        second = tmp_path / "second.json"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        for target in (first, second):
+            os.utime(target, (1_700_000_000, 1_700_000_000))
+        link = tmp_path / "config.json"
+        link.symlink_to(second)
+        real_open = fileio.open_regular_file
+
+        @contextlib.contextmanager
+        def opening(target: Path):  # type: ignore[no-untyped-def]
+            with real_open(target) as handle:
+                if Path(target) == link:
+                    # Opened through the link while it named ``second``; it
+                    # names ``first`` before the reader sees the handle.
+                    link.unlink()
+                    link.symlink_to(first)
+                yield handle
+
+        monkeypatch.setattr(fileio, "open_regular_file", opening)
+
+        data, info = read_regular_file_with_stat(link)
+
+        assert data == b"second"
+        assert os.path.samestat(info, second.stat())
+        assert not os.path.samestat(info, link.stat())
 
 
 def _bounded_append_open(path: Path) -> BaseException | int:

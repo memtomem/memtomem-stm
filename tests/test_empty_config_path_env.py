@@ -256,7 +256,7 @@ class TestServerStartup:
         _set(monkeypatch, env)
         config = STMConfig()
 
-        error = _apply_proxy_file_config(config, collect_proxy_env_overrides())
+        error = _apply_proxy_file_config(config, collect_proxy_env_overrides()).error
 
         assert error is None
         assert config.proxy.config_path == DEFAULT

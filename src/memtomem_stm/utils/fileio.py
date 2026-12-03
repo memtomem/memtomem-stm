@@ -81,6 +81,21 @@ def read_regular_file(path: Path) -> bytes:
         return handle.read()
 
 
+def read_regular_file_with_stat(path: Path) -> tuple[bytes, os.stat_result]:
+    """:func:`read_regular_file`, plus the ``fstat`` of the descriptor it read.
+
+    The stat describes the file the bytes came from, whatever *path* names by
+    the time the caller looks again. It is taken before the read, so a write
+    that lands during or after the read is seen by a later stat whose mtime
+    differs from the one returned (a write undone with its mtime, or within the
+    filesystem's timestamp granularity, is not). A stat taken after the read
+    would carry that write's mtime next to the bytes from before it.
+    """
+    with open_regular_file(path) as handle:
+        info = os.fstat(handle.fileno())
+        return handle.read(), info
+
+
 # The append flags callers used before this helper, plus O_NONBLOCK. No
 # O_BINARY: adding it would change the bytes a Windows append writes.
 _APPEND_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
