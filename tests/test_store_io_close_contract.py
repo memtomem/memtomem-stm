@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import logging
 import sys
 import threading
@@ -749,14 +750,26 @@ async def test_a_zero_budget_write_still_pending_times_out() -> None:
 
 
 # ── the teardown callers ─────────────────────────────────────────────────
+#
+# A close that raises in time — TimeoutError included, which used to be
+# handed off and run again — reaches the two teardown paths. They log it the
+# way store_io logs its own: the summary, never the exception's text, not even
+# through the error a failing sink prints; and logging never stops the rest of
+# the teardown.
 
 
-async def test_the_daemon_teardown_logs_a_close_failure_as_its_summary(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A close that raises TimeoutError in time now reaches the caller instead of
-    # being run again; the caller must not log its message with a traceback.
-    from unittest.mock import MagicMock
+class _FailingStream(io.StringIO):
+    def write(self, s: str) -> int:
+        raise OSError("disk full")
+
+
+def _broken_summary(exc: BaseException) -> str:
+    raise RuntimeError(CANARY)
+
+
+async def _daemon_teardown(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Run the daemon's teardown with a close that raises; return the stopped adapter."""
+    from unittest.mock import AsyncMock, MagicMock
 
     from memtomem_stm.daemon import server as daemon_server
 
@@ -767,20 +780,16 @@ async def test_the_daemon_teardown_logs_a_close_failure_as_its_summary(
     daemon = daemon_server.DaemonServer.__new__(daemon_server.DaemonServer)
     daemon._engine = None
     daemon._tracker = MagicMock()
-    daemon._adapter = None
+    daemon._adapter = MagicMock()
     daemon._handshake_written = False
-
-    with caplog.at_level(logging.DEBUG, logger=daemon_server.logger.name):
-        await daemon._teardown()
-
-    records = [r for r in caplog.records if r.name == daemon_server.logger.name]
-    assert [r.getMessage() for r in records] == ["tracker close failed: TimeoutError"]
-    assert all(r.exc_info is None and CANARY not in r.getMessage() for r in records)
+    stop_adapter = AsyncMock()
+    monkeypatch.setattr(daemon, "_stop_adapter", stop_adapter)
+    await daemon._teardown()
+    return stop_adapter
 
 
-async def test_the_server_teardown_logs_a_close_failure_as_its_summary(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def _server_teardown() -> None:
+    """Run ``app_lifespan`` through its teardown with a close that raises."""
     from pathlib import Path
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -829,14 +838,93 @@ async def test_the_server_teardown_logs_a_close_failure_as_its_summary(
         cfg.parent_liveness_poll_seconds = 0.0
         cfg.parent_liveness_grace_seconds = 900.0
 
-        with caplog.at_level(logging.DEBUG, logger=stm_server.logger.name):
-            async with stm_server.app_lifespan(stm_server.mcp) as ctx:
-                assert ctx.feedback_tracker is not None
+        async with stm_server.app_lifespan(stm_server.mcp) as ctx:
+            assert ctx.feedback_tracker is not None
+    # The manager is stopped after the tracker is closed: teardown went on.
+    manager.stop.assert_awaited()
 
-    closes = [
-        r
-        for r in caplog.records
-        if r.name == stm_server.logger.name and "feedback_tracker" in r.getMessage()
+
+DAEMON_LOGGER = "memtomem_stm.daemon.server"
+SERVER_LOGGER = "memtomem_stm.server"
+
+
+def _caller_lines(caplog: pytest.LogCaptureFixture, name: str, needle: str) -> list[str]:
+    records = [r for r in caplog.records if r.name == name and needle in r.getMessage()]
+    assert all(r.exc_info is None and CANARY not in r.getMessage() for r in records)
+    return [r.getMessage() for r in records]
+
+
+async def test_the_daemon_teardown_logs_a_close_failure_as_its_summary(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with caplog.at_level(logging.DEBUG, logger=DAEMON_LOGGER):
+        stop_adapter = await _daemon_teardown(monkeypatch)
+
+    assert _caller_lines(caplog, DAEMON_LOGGER, "tracker close") == [
+        "tracker close failed: TimeoutError"
     ]
-    assert [r.getMessage() for r in closes] == ["Failed to close feedback_tracker: TimeoutError"]
-    assert all(r.exc_info is None and CANARY not in r.getMessage() for r in closes)
+    stop_adapter.assert_awaited_once()
+
+
+async def test_the_server_teardown_logs_a_close_failure_as_its_summary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.DEBUG, logger=SERVER_LOGGER):
+        await _server_teardown()
+
+    assert _caller_lines(caplog, SERVER_LOGGER, "feedback_tracker") == [
+        "Failed to close feedback_tracker: TimeoutError"
+    ]
+
+
+async def test_a_summary_that_fails_does_not_stop_the_daemon_teardown(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_io, "exception_summary", _broken_summary)
+    with caplog.at_level(logging.DEBUG, logger=DAEMON_LOGGER):
+        stop_adapter = await _daemon_teardown(monkeypatch)
+
+    assert _caller_lines(caplog, DAEMON_LOGGER, "tracker close") == [
+        f"tracker close failed: {store_io._UNSUMMARIZED}"
+    ]
+    stop_adapter.assert_awaited_once()
+
+
+async def test_a_summary_that_fails_does_not_stop_the_server_teardown(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_io, "exception_summary", _broken_summary)
+    with caplog.at_level(logging.DEBUG, logger=SERVER_LOGGER):
+        await _server_teardown()
+
+    assert _caller_lines(caplog, SERVER_LOGGER, "feedback_tracker") == [
+        f"Failed to close feedback_tracker: {store_io._UNSUMMARIZED}"
+    ]
+
+
+@pytest.mark.parametrize("which", ["daemon", "server"])
+async def test_a_failing_sink_prints_no_text_of_a_teardown_close_failure(
+    which: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sink that fails makes logging.Handler.handleError print its error with
+    # whatever exception is being handled chained to it — and the teardown logs
+    # from inside the except that caught the close's failure.
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    name = DAEMON_LOGGER if which == "daemon" else SERVER_LOGGER
+    caller_logger = logging.getLogger(name)
+    sink = logging.StreamHandler(_FailingStream())
+    caller_logger.addHandler(sink)
+    previous = caller_logger.level
+    caller_logger.setLevel(logging.DEBUG)
+    try:
+        if which == "daemon":
+            await _daemon_teardown(monkeypatch)
+        else:
+            await _server_teardown()
+    finally:
+        caller_logger.removeHandler(sink)
+        caller_logger.setLevel(previous)
+
+    err = capsys.readouterr().err
+    assert "OSError: disk full" in err  # the sink did fail, and said so
+    assert CANARY not in err

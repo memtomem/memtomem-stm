@@ -351,6 +351,18 @@ def _log_close_failure(exc: BaseException) -> None:
     log_detached(logger, logging.WARNING, "Feedback store close failed: %s", _summary(exc))
 
 
+def log_close_failure(log: logging.Logger, level: int, msg: str, exc: BaseException) -> None:
+    """For a teardown caller: log *exc*, which :func:`close_store_on_worker`
+    raised, with *msg* formatted around its summary (one ``%s``).
+
+    The same guarantees as this module's own failure lines: never the
+    exception's text — not as a traceback, and not chained to the error a
+    failing sink prints from inside the caller's ``except`` — and it never
+    raises, even when summarizing does, so the rest of the teardown runs.
+    """
+    log_detached(log, level, msg, _summary(exc))
+
+
 def shutdown_worker(*, wait: bool = False) -> None:
     """Stop accepting writes and drop the ones that have not started.
 

@@ -91,6 +91,7 @@ from memtomem_stm.surfacing.store_io import (
     StoreWriteQueueFull,
     await_store_write,
     close_store_on_worker,
+    log_close_failure,
 )
 from memtomem_stm.utils import child_reaper
 from memtomem_stm.utils.anyio_shutdown import await_or_warn, is_clean_cancel_scope_shutdown
@@ -869,8 +870,8 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
                         # The summary, not the traceback: the close's own
                         # exception reaches here (#1695), and its message can
                         # quote a path.
-                        logger.warning(
-                            "Failed to close feedback_tracker: %s", exception_summary(exc)
+                        log_close_failure(
+                            logger, logging.WARNING, "Failed to close feedback_tracker: %s", exc
                         )
                 # Cache counts buffered since the last recorded call go out before
                 # the store closes (#1329). The manager has stopped, so no call is

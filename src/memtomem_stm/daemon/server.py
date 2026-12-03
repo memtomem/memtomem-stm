@@ -60,13 +60,12 @@ from memtomem_stm.daemon.latency import DaemonLatencyTracker, LatencyKind, Laten
 from memtomem_stm.surfacing.config import holdout_startup_warnings
 from memtomem_stm.surfacing.observability import CallLedger, attribute_call
 from memtomem_stm.surfacing.rrf_profile import read_score_ceiling_hint
-from memtomem_stm.surfacing.store_io import close_store_on_worker
+from memtomem_stm.surfacing.store_io import close_store_on_worker, log_close_failure
 from memtomem_stm.utils import child_reaper
 from memtomem_stm.utils.anyio_shutdown import is_clean_cancel_scope_shutdown
 from memtomem_stm.utils.display import _disp
 from memtomem_stm.utils.local_key import LocalKeyError
 from memtomem_stm.utils.loop_exceptions import new_redacting_loop
-from memtomem_stm.utils.redact import exception_summary
 from memtomem_stm.daemon.protocol import (
     MAX_CONTEXT_COMPOSE_SCHEMA,
     MAX_MESSAGE_BYTES,
@@ -402,7 +401,7 @@ class DaemonServer:
             except Exception as exc:
                 # The summary, not the traceback: the close's own exception
                 # reaches here (#1695), and its message can quote a path.
-                logger.debug("tracker close failed: %s", exception_summary(exc))
+                log_close_failure(logger, logging.DEBUG, "tracker close failed: %s", exc)
         if self._adapter is not None:
             await self._stop_adapter()
         if self._handshake_written:
