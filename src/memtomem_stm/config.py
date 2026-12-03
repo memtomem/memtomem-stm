@@ -589,7 +589,8 @@ class STMConfig(BaseSettings):
 
     The default clears the worst legitimate shutdown with room to spare: the
     proxy/engine/warm-up ceilings total 20s, the LTM adapter's own bounded join
-    adds 5s and the OTLP flush another 5s (its own default), so 30s is reachable
+    adds up to 7s (5s, then 2s after it cancels its owner) and the OTLP flush
+    another 5s (its own default), so 32s is reachable
     by a slow-but-healthy teardown and is not a safe backstop. ``+inf`` is
     rejected rather than admitted as "never": it is not a bound, and it would
     silently turn the guarantee off."""

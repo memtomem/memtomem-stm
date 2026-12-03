@@ -41,6 +41,25 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Stopping the LTM adapter no longer waits without limit for an owner task
+  that keeps unwinding after it is cancelled (issue #1612). `stop()` waited
+  5s, cancelled the owner, and then waited for it to finish however long
+  that took, so an MCP client exit that kept joining after the cancel held
+  the shutdown, and the daemon's leaked-child sweep after it, until the
+  teardown watchdog fired. That covered a start rolled back by the cancel
+  and, since #1610, the in-task close of an owner cancelled by a signalled
+  shutdown. `stop()` now waits at most 2s more after cancelling the owner;
+  an owner still unwinding then keeps its contexts and finishes on its own,
+  in its own task. Once `stop()` has begun, the owner starts no new
+  transport and publishes no session (a start that completes afterwards
+  rolls itself back), and a close that fails ends the owner rather than
+  leaving it waiting for work.
+  **Behavior change**: `stop()` returns within 7s while a cancelled owner is
+  still unwinding; the daemon then attempts to terminate the children present
+  both before and after `stop()`. From the moment `stop()` begins, new
+  searches get `no_session`, without the `Lazy MCP adapter start failed`
+  warning that a search after `stop()` used to log; one already holding the
+  session keeps it until the close.
 - The feedback store's close at teardown now runs at most once, and its
   failure is reported (issue #1695). A close still running when
   teardown's wait ran out, or one that raised `TimeoutError` itself, was run a
