@@ -3361,6 +3361,7 @@ class ProxyConfigLoader:
         self, path: Path, env_overrides: EnvOverlayResult | dict[str, Any] | None = None
     ) -> None:
         self._cached: ProxyConfig | None = None
+        self._loaded_since_seed = False
         self._mtime: float = 0.0
         self._identity: tuple[int, int] | None = None
         self._env_overrides = env_overrides if env_overrides else None
@@ -3412,6 +3413,7 @@ class ProxyConfigLoader:
         that load read nothing, and the path may expand by now.
         """
         self._cached = config
+        self._loaded_since_seed = False
         if stamp is None or (stamp.path is not None and stamp.path != self._path):
             state = self._file_state()
         else:
@@ -3441,6 +3443,17 @@ class ProxyConfigLoader:
         """
         return self._cached
 
+    @property
+    def loaded_since_seed(self) -> bool:
+        """Whether ``get()`` has adopted a file load since the last ``seed()``, no stat().
+
+        ``current`` cannot answer this: after a seed it is the seeded config
+        until a load replaces it, and nothing about the object says which. A
+        later failed load keeps the adopted config, and this answer with it
+        (#1691).
+        """
+        return self._loaded_since_seed
+
     def get(self) -> ProxyConfig:
         state = self._file_state()
         if state is None:
@@ -3465,6 +3478,7 @@ class ProxyConfigLoader:
             )
             if result.config is not None:
                 self._cached = result.config
+                self._loaded_since_seed = True
                 self._mtime = mtime
                 self._identity = identity
             else:
