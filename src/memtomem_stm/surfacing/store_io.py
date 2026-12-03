@@ -22,8 +22,8 @@ One worker, deliberately:
   nothing anyway: they all contend for one write lock.
 
 The thread is created on first use and reclaimed at interpreter shutdown like
-any other executor's, so there is no lifecycle to plumb through callers, and a
-process that never surfaces never starts it.
+any other executor's, so there is no lifecycle to plumb through callers. A
+process that never surfaces starts it only for the store close at teardown.
 """
 
 from __future__ import annotations
@@ -108,10 +108,12 @@ def feedback_io_executor() -> ThreadPoolExecutor:
 
 
 def worker_started() -> bool:
-    """Whether any write has been queued in this process yet.
+    """Whether the shared executor is currently installed.
 
-    Lets a teardown skip the drain instead of starting a thread purely to
-    watch it exit — the common case for a process that never surfaced.
+    It is installed by the first write, or by a store close at teardown, and
+    uninstalled when it is retired. Lets the engine's drain skip starting a
+    thread purely to watch it exit — the common case for a process that never
+    surfaced.
     """
     with _executor_lock:
         return _executor is not None
@@ -136,37 +138,107 @@ STORE_CLOSE_BUDGET_SECONDS = 2.0
 async def close_store_on_worker(
     close: Callable[[], None], *, timeout: float = STORE_CLOSE_BUDGET_SECONDS
 ) -> None:
-    """Close a store on the worker, after the writes already queued for it.
+    """Close a store after the writes already queued for it, off the event loop.
 
     Closing from the event loop takes the store's writer lock, which an
     in-flight write holds for as long as its statement runs — a peer process
     holding the database, or a wide retention ``DELETE``. That wait is not
     bounded by anything, and it lands at exactly the moment a shutdown is
-    trying to finish. Sending the close down the same FIFO worker makes it the
-    last operation rather than a competing one, and the wait here is bounded:
-    past *timeout* the close still happens, just not before this returns.
+    trying to finish. So the close holds a slot on the FIFO worker instead: it
+    starts after every write queued before it on that executor, and no write
+    queued after it there starts until it has returned. (A write still running
+    on an executor another teardown retired is not ordered by this; the close
+    then waits for the store's lock.) The close itself runs on a dedicated thread
+    while the worker is parked in that slot. The wait here is bounded: past
+    *timeout* the close still happens, just not before this returns.
+
+    The contract (#1695):
+
+    - **One runner.** ``close`` is called on the close thread and nowhere
+      else, so it runs at most once — and exactly once unless that thread
+      cannot start, in which case the ``RuntimeError`` propagates and the store
+      stays open until exit.
+    - **Never on the loop**, even with no worker installed: one that another
+      teardown retired can still be running a write that holds the store's
+      lock.
+    - **Deadline.** *timeout* bounds the asynchronous wait only. Starting the
+      thread, queueing the slot, retiring the executor (which runs dropped
+      writes' done callbacks inline) and logging — a debug line, and the
+      close's failure if it was already recorded — happen around it, so the
+      call as a whole has no hard bound. Past the deadline the executor
+      is retired, as before: the writes still queued are dropped, and so is
+      the slot if it has not started, which lets the close go ahead behind
+      the write in flight.
+    - **Failure.** A close the wait sees finish raises its own exception
+      here, ``TimeoutError`` included, and leaves the executor installed, as
+      before; only a close that succeeded retires it. One that finishes after
+      the deadline, or after the caller was cancelled, is logged once by this
+      module as its summary, never with its text.
+    - **Cancellation** ends the wait and nothing else: the slot stays queued,
+      the close still runs in its turn, and its failure is logged.
+    - **Overlapping teardowns.** A slot that another teardown's
+      :func:`shutdown_worker` drops lets the close go ahead at once. Only the
+      executor that took this slot is retired here; one a later write created
+      stays.
+
+    Known limits. If the host loop stops for good before this coroutine
+    resumes — closed without cancelling it first, which ``asyncio.run`` does
+    not do — a failure of the close is logged only when the loop was already
+    closed as the close finished. At interpreter exit, a close whose slot was
+    dropped runs on a daemon thread and may not finish; one whose slot is
+    running parks the worker, which exit joins, so exit waits for it.
     """
-    if not worker_started():
-        close()
-        return
+    executor = feedback_io_executor()
+    closer = _Closer(close, asyncio.get_running_loop())
     try:
-        await asyncio.wait_for(asyncio.shield(run_off_loop(close)), timeout=timeout)
-    except asyncio.TimeoutError:
-        # Its turn has not come, and waiting longer is what this budget exists
-        # to refuse. Retiring the worker drops the queue the close was behind,
-        # so the close has to go somewhere: a daemon thread takes it, which
-        # releases the connection once the lock frees without process exit
-        # having to wait for it.
-        logger.debug("Feedback store close still queued behind an in-flight write")
-        shutdown_worker()
-        threading.Thread(
-            target=_close_detached,
-            args=(close,),
-            name=f"{_EXECUTOR_THREAD_PREFIX}-close",
-            daemon=True,
-        ).start()
-    else:
-        shutdown_worker()
+        closer.start()
+    except BaseException:
+        # Nothing is queued yet; retiring keeps exit from draining the queue
+        # for a store that is not going to be closed. If the thread launched
+        # before start() was interrupted, it must not wait for a slot that
+        # will never come.
+        closer.detach()
+        closer.go.set()
+        _retire(executor)
+        raise
+    try:
+        slot = executor.submit(closer.hold_worker)
+        # Fires on completion and on cancellation: a slot dropped from the
+        # queue must still let the close go ahead.
+        slot.add_done_callback(closer.release)
+    except Exception:
+        # Shut down concurrently, or its thread could not start. Without a
+        # slot there is nothing to wait for. Should the item have been queued
+        # before a failed thread start, running it later only waits out the
+        # close.
+        closer.go.set()
+    except BaseException:
+        # Interrupted mid-submit: the slot may or may not be queued, and may
+        # have no callback. The close thread is already waiting; let it go.
+        closer.detach()
+        closer.go.set()
+        raise
+    try:
+        # Not wait_for(shield(...)): on Python 3.14 a cancelled shield reports
+        # a late failure to the loop's exception handler. This future never
+        # carries an exception anyway.
+        done, _ = await asyncio.wait({closer.finished}, timeout=timeout)
+    except BaseException:
+        # Cancellation, or anything else unwinding the wait (an interrupt, the
+        # coroutine being closed): the caller is gone either way.
+        closer.detach()
+        raise
+    if not done:
+        closer.detach()
+        _retire(executor)
+        log_detached(logger, logging.DEBUG, "Feedback store close not done by its deadline")
+        return
+    failure = closer.take_failure()
+    if failure is not None:
+        # As before: a close that failed in time leaves the worker installed,
+        # so writes queued behind it — possibly for another store — still run.
+        raise failure
+    _retire(executor)
 
 
 _UNSUMMARIZED = "an exception that could not be summarized"
@@ -184,24 +256,111 @@ def _summary(exc: BaseException) -> str:
         return _UNSUMMARIZED
 
 
-def _close_detached(close: Callable[[], None]) -> None:
-    """Run a handed-off close, logging its failure as a summary.
+def _mark_done(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
 
-    An exception escaping a thread goes to ``threading.excepthook``, whose
-    default prints the traceback with every message in it to stderr — the text
-    of a SQLite error or of whatever the closer wraps. ``BaseException`` because a
-    group that mixes a cancellation with a real failure is not an
-    ``Exception``, and the hook would print the failure's message.
+
+class _Closer:
+    """One store close: the thread that runs it, and who reports its failure.
+
+    The thread waits for :attr:`go` — set when the close's slot reaches the
+    worker, or when the slot is dropped or could not be queued — then calls
+    ``close``. It never lets an exception escape: one reaching
+    ``threading.excepthook`` would be printed with its text. ``BaseException``
+    because a group that mixes a cancellation with a real failure is not an
+    ``Exception``.
+
+    While the caller waits, a failure is kept for it (:meth:`take_failure`).
+    Once it has stopped waiting (:meth:`detach`), whichever side comes second
+    logs the failure as its summary: the thread, if the close finishes later,
+    or :meth:`detach`, if it had already finished. One lock orders the two.
+    The thread also logs it when the loop it would report to is closed.
     """
-    try:
-        close()
-    except BaseException as exc:
-        log_detached(
-            logger,
-            logging.WARNING,
-            "Feedback store close failed on its fallback thread: %s",
-            _summary(exc),
-        )
+
+    def __init__(self, close: Callable[[], None], loop: asyncio.AbstractEventLoop) -> None:
+        self._close = close
+        self._loop = loop
+        self.go = threading.Event()
+        self._closed = threading.Event()
+        self.finished: asyncio.Future[None] = loop.create_future()
+        self._lock = threading.Lock()
+        self._waited_for = True
+        self._failure: BaseException | None = None
+
+    def start(self) -> None:
+        threading.Thread(
+            target=self._run, name=f"{_EXECUTOR_THREAD_PREFIX}-close", daemon=True
+        ).start()
+
+    def hold_worker(self) -> None:
+        """The close's slot on the worker: let the close start, and keep the
+        worker until it has returned, so no later write runs before it."""
+        self.go.set()
+        self._closed.wait()
+
+    def release(self, _slot: Future[None]) -> None:
+        """Slot done-callback. Can run under the executor's shutdown lock, so
+        it sets an event and nothing else."""
+        self.go.set()
+
+    def _run(self) -> None:
+        self.go.wait()
+        failure: BaseException | None = None
+        try:
+            self._close()
+        except BaseException as exc:
+            failure = exc
+        finally:
+            self._closed.set()
+        with self._lock:
+            if not self._waited_for:
+                owned = True
+            else:
+                self._failure = failure
+                owned = False
+        if not owned:
+            try:
+                self._loop.call_soon_threadsafe(_mark_done, self.finished)
+                return
+            except RuntimeError:
+                # The loop is closed: the caller is not coming back for it.
+                with self._lock:
+                    self._waited_for = False
+                    failure, self._failure = self._failure, None
+        if failure is not None:
+            _log_close_failure(failure)
+
+    def take_failure(self) -> BaseException | None:
+        """For the caller the wait returned to: the close's exception, now its own."""
+        with self._lock:
+            self._waited_for = False
+            failure, self._failure = self._failure, None
+        return failure
+
+    def detach(self) -> None:
+        """The caller stops waiting; a failure already kept is logged now."""
+        with self._lock:
+            self._waited_for = False
+            failure, self._failure = self._failure, None
+        if failure is not None:
+            _log_close_failure(failure)
+
+
+def _log_close_failure(exc: BaseException) -> None:
+    log_detached(logger, logging.WARNING, "Feedback store close failed: %s", _summary(exc))
+
+
+def log_close_failure(log: logging.Logger, level: int, msg: str, exc: BaseException) -> None:
+    """For a teardown caller: log *exc*, which :func:`close_store_on_worker`
+    raised, with *msg* formatted around its summary (one ``%s``).
+
+    The same guarantees as this module's own failure lines: never the
+    exception's text — not as a traceback, and not chained to the error a
+    failing sink prints from inside the caller's ``except`` — and it never
+    raises, even when summarizing does, so the rest of the teardown runs.
+    """
+    log_detached(log, level, msg, _summary(exc))
 
 
 def shutdown_worker(*, wait: bool = False) -> None:
@@ -225,11 +384,24 @@ def shutdown_worker(*, wait: bool = False) -> None:
     in the same process, the next test — starts a new worker rather than
     finding a dead one.
     """
+    with _executor_lock:
+        executor = _executor
+    if executor is not None:
+        _retire(executor, wait=wait)
+
+
+def _retire(executor: ThreadPoolExecutor, *, wait: bool = False) -> None:
+    """Shut *executor* down, and uninstall it only if it is still the current one.
+
+    A teardown retires the executor that accepted its close. If another
+    teardown already retired that one and a later write installed a
+    replacement, the replacement stays.
+    """
     global _executor
     with _executor_lock:
-        executor, _executor = _executor, None
-    if executor is not None:
-        executor.shutdown(wait=wait, cancel_futures=True)
+        if _executor is executor:
+            _executor = None
+    executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def submit_store_write(fn: Callable[..., T], /, *args: Any) -> Future[T]:
@@ -266,8 +438,9 @@ async def await_store_write(
 ) -> T:
     """Run *fn* on the worker, keeping it once queued and bounding the wait.
 
-    The shield is what keeps the write: by the time these run the caller's
-    in-memory state already assumes the row exists, so letting a cancellation
+    The write is kept because the wait never cancels what it waits on: by the
+    time these run the caller's in-memory state already assumes the row
+    exists, so letting a cancellation
     drop a still-queued write would leave the process acting on a row that
     never landed. A cancellation still reaches the caller — only the write
     survives it.
@@ -276,7 +449,8 @@ async def await_store_write(
     that): one FIFO worker means this call waits for everything ahead of it,
     including another caller's retention sweep. A write that outlives
     *timeout* still lands; the caller stops waiting and degrades as it would
-    for a failed write.
+    for a failed write. One that lands as the timer fires, before this
+    coroutine resumes, is returned rather than timed out.
 
     Raises :class:`StoreWriteQueueFull` rather than joining a queue already at
     its ceiling — the caller degrades as it would for a write that failed.
@@ -293,11 +467,25 @@ async def await_store_write(
     budget = STORE_WRITE_BUDGET_SECONDS if timeout is None else timeout
     future = asyncio.wrap_future(_enqueue(fn, args))
     try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout=budget)
+        # Not wait_for(shield(...)): on Python 3.14 a cancelled shield reports
+        # its inner future's late failure to the loop's exception handler, even
+        # once that failure has been retrieved (#1695). asyncio.wait cancels
+        # nothing, so it keeps the write without a shield.
+        # A budget of zero or less times a pending write out at once. wait_for
+        # yielded once first, so a cancellation already queued could win
+        # there; here the TimeoutError does.
+        if budget <= 0 and not future.done():
+            raise TimeoutError
+        done, _ = await asyncio.wait({future}, timeout=max(budget, 0))
+        if not done:
+            raise TimeoutError
+        # Inside the try, as under wait_for: a write that raises TimeoutError
+        # or is dropped by shutdown_worker takes the branch below, which the
+        # holdout callers count on.
+        return future.result()
     except (asyncio.CancelledError, asyncio.TimeoutError):
         # Retrieve whatever it ends up raising, so asyncio does not report it as
-        # a never-retrieved exception. On Python 3.14 the cancelled shield can
-        # still report a late failure to the loop's exception handler.
+        # a never-retrieved exception.
         future.add_done_callback(
             functools.partial(_consume_abandoned_write, on_failure=on_abandoned_failure)
         )
