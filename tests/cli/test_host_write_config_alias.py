@@ -1048,3 +1048,19 @@ def test_claude_replacement_says_when_the_old_registration_is_already_gone(
     assert result.exit_code == 1, result.output
     assert fake_claude.verbs() == ["get", "remove"], fake_claude.calls
     assert "already removed" in result.output
+
+
+def test_claude_replacement_does_not_claim_a_failed_remove_removed_anything(
+    config, home, fake_claude, monkeypatch
+):
+    fake_claude.rc["get"] = 0
+    fake_claude.rc["remove"] = 1  # the CLI reports failure
+    _claude_config_turns_into(monkeypatch, home / ".claude.json", config, after_checks=2)
+    result = CliRunner().invoke(
+        cli,
+        ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
+    )
+    assert result.exit_code == 1, result.output
+    assert fake_claude.verbs() == ["get", "remove"], fake_claude.calls
+    assert "already removed" not in result.output
+    assert "did not report success" in result.output

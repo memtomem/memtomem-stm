@@ -1158,12 +1158,16 @@ def _register_with_claude_code(
     return (False, "failed")
 
 
-def _remove_from_claude_code(name: str = "memtomem-stm") -> None:
-    """Best-effort ``claude mcp remove``; swallow errors (caller re-adds next)."""
+def _remove_from_claude_code(name: str = "memtomem-stm") -> bool:
+    """Best-effort ``claude mcp remove``; swallow errors (caller re-adds next).
+
+    Returns whether the CLI reported success, for a caller that must say
+    what became of the old registration.
+    """
     try:
-        _run_claude_mcp(["claude", "mcp", "remove", name, "-s", "user"])
+        return _run_claude_mcp(["claude", "mcp", "remove", name, "-s", "user"]).returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+        return False
 
 
 def _codex_registered(name: str = "memtomem-stm") -> bool:
@@ -1958,7 +1962,7 @@ def _run_mcp_integration(
 
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
-        removed = False
+        removed: bool | None = None  # None: no remove ran
         # Before any `claude` subprocess, `get` included (#1648): the CLI
         # writes Claude Code's global config, and no fallback either.
         alias = _registration_alias_error("claude", config_path)
@@ -2000,17 +2004,21 @@ def _run_mcp_integration(
             alias = _registration_alias_error("claude", config_path)
             if alias is not None:
                 _refuse_registration(alias)
-            _remove_from_claude_code()
-            removed = True
+            removed = _remove_from_claude_code()
 
         # Before the add as well: a first registration's `get`, or a
         # replacement's remove, ran since the last check.
         alias = _registration_alias_error("claude", config_path)
         if alias is not None:
-            if removed:
+            if removed is True:
                 alias += (
                     " — the previous Claude Code registration was already removed; register "
                     "again once Claude Code's config is not the proxy config"
+                )
+            elif removed is False:
+                alias += (
+                    " — `claude mcp remove` did not report success, so the previous Claude Code "
+                    "registration may still be there"
                 )
             _refuse_registration(alias)
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
