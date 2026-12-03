@@ -3129,8 +3129,13 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
     display_servers = servers
     if runtime.config is not None:
         typed_config = runtime.config
+        # The table never shows ``origin.original``, and it is free-form: any
+        # depth validates, while the JSON-mode dump has a fixed depth limit and
+        # raised on a deep one (#1621).
         display_servers = {
-            name: server.model_dump(mode="json", exclude_none=True)
+            name: server.model_dump(
+                mode="json", exclude_none=True, exclude={"origin": {"original"}}
+            )
             for name, server in typed_config.upstream_servers.items()
         }
         for name, server in typed_config.upstream_servers.items():

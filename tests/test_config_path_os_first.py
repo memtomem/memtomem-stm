@@ -537,6 +537,6 @@ async def test_lifespan_starts_and_reports_a_looped_config_path(tmp_path, monkey
 
     assert app.proxy_config_error == "OSError"
     assert health.splitlines()[0] == (
-        "WARNING: proxy config file could not be loaded — "
-        f"running env/default config: {app.proxy_config_error}"
+        "WARNING: proxy config file could not be loaded at startup, "
+        f"and no valid file has been loaded since: {app.proxy_config_error}"
     )

@@ -43,34 +43,65 @@ changes inline only. See the deprecation policy in
 
 - A host write the `claude` CLI makes is now refused when its file is the
   proxy config, as the writes STM makes itself have been since 0.8.0 (issue
-  #1648). `prune` (also `add --from-clients --prune` and
-  `init --prune-originals`) ran `claude mcp remove` on a Claude Code user,
-  project or `.mcp.json` row whose file was the proxy config, and Claude
-  registration (`init`, `init --resume` and `register` with `--client claude`)
-  ran `claude mcp add`, which writes Claude Code's global config, without
-  asking whether that was the proxy config. Three orderings are fixed with it:
-  a fresh `init` whose `--client`/`--mcp` registration target is already the
-  proxy config (the same path, or one existing file), or whose Claude Code
-  config STM cannot name, now refuses before it saves the proxy config, so a
-  plain rerun is not met by "config already exists" — an alias only a save
-  could reveal (a case variant of a file not yet made), and a refusal that
-  depends on what `claude` answers (a failed add's fallback, a replacement),
-  still come after the save; `register --client claude --replace-registration` no longer
+  #1648). `prune` (also `add --from-clients --prune` and `init
+  --prune-originals`) ran `claude mcp remove` on a Claude Code user, project
+  or `.mcp.json` row whose file was the proxy config, and Claude registration
+  (`init`, `init --resume` and `register` with `--client claude`) ran `claude
+  mcp add`, which writes Claude Code's global config, without asking whether
+  that was the proxy config. Three orderings are fixed with it: a fresh `init`
+  whose `--client`/`--mcp` registration target is already the proxy config
+  (the same path, or one existing file), or whose Claude Code config STM
+  cannot name, now refuses before it saves the proxy config, so a plain rerun
+  is not met by "config already exists" — an alias only a save could reveal (a
+  case variant of a file not yet made), and a refusal that depends on what
+  `claude` answers (a failed add's fallback, a replacement), still come after
+  the save; `register --client claude --replace-registration` no longer
   removes the old registration when the `.mcp.json` it falls back to after a
-  failed add is the proxy config; and `eject` refuses such a target when it
+  failed add is the proxy config, and checks Claude Code's config again right
+  before its remove and its add; and `eject` refuses such a target when it
   plans, so its message names the proxy config instead of saying to pass
   `--force` or fix that file. An `eject --to` path that cannot be resolved (an
   unknown `~user`, a symlink loop on Python 3.12) is now a usage error instead
   of a traceback, and an empty `--to` is no longer ignored.
-  **Behavior change**: Claude registration now refuses, before it runs
-  `claude mcp get`, `remove` or `add`, when STM cannot tell which file Claude Code reads its config from
-  (`CLAUDE_CODE_CUSTOM_OAUTH_URL` set, a legacy `.config.json`, an unusable
-  `CLAUDE_CONFIG_DIR` or home directory), as `prune` and `eject` already do;
-  use `--client json` or register by hand. `eject --json` reports a target
-  that is the proxy config at planning time as a `plan` row `error` (with the
-  manual step in its text) instead of a `failed` row, and dry runs report it
-  too; under `--json` an invalid `--to` is now a result document with
-  `"error": "invalid_target"` and exit 2.
+  **Behavior change**: Claude registration now refuses, before it runs `claude
+  mcp get`, `remove` or `add`, when STM cannot tell which file Claude Code
+  reads its config from (`CLAUDE_CODE_CUSTOM_OAUTH_URL` set, a legacy
+  `.config.json`, an unusable `CLAUDE_CONFIG_DIR` or home directory), as
+  `prune` and `eject` already do; use `--client json` or register by hand.
+  `eject --json` reports a target that is the proxy config at planning time as
+  a `plan` row `error` (with the manual step in its text) instead of a
+  `failed` row, and dry runs report it too; under `--json` an invalid `--to`
+  is now a result document with `"error": "invalid_target"` and exit 2.
+- An upstream whose `origin.original` (the host entry an import recorded) is
+  nested very deeply no longer ends `mms list` in a traceback, nor the
+  server's startup copy of its config for daemon discovery (issue #1621).
+  `original` is free-form, so any depth validates.
+  `mms list` and `mms list --json` dumped the validated entries for the table
+  and failed with `ValueError: Maximum serialization depth exceeded` and an
+  empty stdout, from the config file alone (reproduced at 300 levels; 250
+  listed). The server copies its config for daemon discovery before it reads
+  the proxy file, and that copy raised `RecursionError` when `original` reached
+  the settings build: set in the environment (reproduced at 600 levels and
+  deeper), or in the file when the environment overrides another field of that
+  server (reproduced at 700 levels), on Python 3.12 and 3.14. The table now
+  leaves `original` out, as `--json` already did, and the copy shares the
+  `proxy` section, which daemon discovery never reads. The server test for this
+  runs the startup with the proxy disabled; a startup that connects upstreams
+  was not exercised. Still unguarded: the settings library's own merge of
+  a very long variable name with an `_env_file=` argument, and its debug
+  logging under `PYDANTIC_SETTINGS_DEBUG=1`, which no `mms` command or the
+  server passes or sets.
+- `stm_proxy_health` no longer says the server is "running env/default
+  config" after the hot-reload loader has adopted a valid proxy config file
+  (issue #1691). The startup load error is still shown, now as a fact about
+  startup: `proxy config file could not be loaded at startup, and no valid
+  file has been loaded since: <error>`, or, once a reload has adopted a valid
+  file, `...; a valid file has been loaded since, but settings read only at
+  startup keep their startup values: <error>`. Health adds no config read of
+  its own: with upstreams listed, the line reflects the live config read its
+  tool-graph status check already makes; with none, the state the last config
+  read left. A file that breaks again after a valid reload is still not
+  reported here.
 - Two feedback-store failures that nobody awaits are now logged with the
   summary other STM errors show instead of the exception's message (issue
   #1678). A write the caller stopped waiting for logged its exception's
