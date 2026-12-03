@@ -1898,7 +1898,9 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
     tmp_path, monkeypatch, action, argv
 ):
     # The startup-shaped read examines the path before reading it (#1638); a
-    # path that cannot be examined must still yield the one document.
+    # path that cannot be examined must still yield the one document. The
+    # CLI's own read examines it first (#1654), so the failure is injected
+    # into the second examination: the runtime read's.
     config, _ = _gateway_file(tmp_path)
     real_examine = proxy_config_mod._examine_config_path
     probes = {"count": 0}
@@ -1907,14 +1909,15 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_probe(
         present, error = real_examine(expanded)
         if present and expanded.resolve() == config.resolve():
             probes["count"] += 1
-            return False, PermissionError(13, "secret-1583 denied")
+            if probes["count"] == 2:
+                return False, PermissionError(13, "secret-1583 denied")
         return present, error
 
     monkeypatch.setattr(proxy_config_mod, "_examine_config_path", examine)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
 
-    assert probes["count"] == 1
+    assert probes["count"] == 2
     assert result.exit_code == 1
     document = json.loads(result.stdout)
     assert document["action"] == action
