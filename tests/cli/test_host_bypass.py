@@ -395,20 +395,9 @@ def test_codex_seam_forwards_noninteractive_probe_options(monkeypatch, tmp_path)
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, "[]", "")
 
-    monkeypatch.setattr(proxy.subprocess, "run", run)
+    # Decoding and the timeout's group kill are pinned on ``_run_cli_tree`` itself
+    # (``test_host_cli_tree_kill.py``); this pins what the Codex seam forwards to it.
+    monkeypatch.setattr(proxy, "_run_cli_tree", run)
     argv = ["codex", "mcp", "list", "--json"]
     proxy._run_codex_mcp(argv, cwd=str(tmp_path), stdin=subprocess.DEVNULL)
-    assert calls == [
-        (
-            argv,
-            {
-                "capture_output": True,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "timeout": 5,
-                "cwd": str(tmp_path),
-                "stdin": subprocess.DEVNULL,
-            },
-        )
-    ]
+    assert calls == [(argv, {"timeout": 5, "cwd": str(tmp_path), "stdin": subprocess.DEVNULL})]

@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -860,33 +861,87 @@ def _run_claude_mcp(
     from the process cwd, so the restore must run from the recorded origin
     path or it lands in the wrong project.
     """
-    # ``encoding="utf-8"`` is explicit so non-ASCII bytes from the child don't
-    # hit the platform default codec (cp1252/cp949 on Windows). See #302 P0.
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        cwd=cwd,
-    )
+    return _run_cli_tree(cmd, timeout=timeout, cwd=cwd, stdin=None)
 
 
 def _run_codex_mcp(
     cmd: list[str], timeout: int = 5, *, cwd: str | None = None, stdin: int | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the official ``codex mcp`` CLI with Windows-safe decoding."""
-    return subprocess.run(
+    return _run_cli_tree(cmd, timeout=timeout, cwd=cwd, stdin=stdin)
+
+
+def _run_cli_tree(
+    cmd: list[str], *, timeout: float, cwd: str | None, stdin: int | None
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` for a host CLI, except that a timeout kills its process group.
+
+    The ``claude`` launcher Volta installs is not the process doing the work, so
+    ``subprocess.run`` killing only its direct child on timeout left the worker
+    running with PPID 1, still blocked on whatever stopped it (#1704). On POSIX,
+    with ``SIGCHLD`` at its default disposition, the child here leads its own
+    session and a timeout kills that whole group. Being out of the terminal's
+    foreground group also means Ctrl-C reaches only us; the ``KeyboardInterrupt``
+    takes the same path, and kills the group unless ``communicate()`` already
+    reaped the leader during its grace wait. Everywhere else this is plain
+    ``subprocess.run``, which kills the direct child only.
+    """
+    # ``encoding="utf-8"`` is explicit so non-ASCII bytes from the child don't
+    # hit the platform default codec (cp1252/cp949 on Windows). See #302 P0.
+    if sys.platform == "win32" or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        # Windows has no ``killpg``; descendant cleanup there is not done. The
+        # group kill trusts an unset ``returncode`` to mean the leader is unreaped,
+        # so its pid — the group id — cannot have been recycled. That holds only if
+        # nobody but this ``Popen`` reaps children: an ignored ``SIGCHLD`` makes the
+        # kernel reap, and a handler (Python's or one installed from C, which reads
+        # as ``None``) may ``waitpid`` behind our back. Keep the plain call then.
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=cwd,
+            stdin=stdin,
+        )
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         cwd=cwd,
-        stdin=stdin,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        # Only while the leader is unreaped: its pid, which ``start_new_session``
+        # made the group id, cannot have been recycled yet. ``communicate()`` may
+        # already have reaped it during its KeyboardInterrupt grace wait, and then
+        # the number may name someone else's group, so nothing is signalled.
+        try:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    proc.kill()
+            # ``wait``, not ``communicate``: a descendant that left the group could
+            # still hold a pipe open. This is what ``subprocess.run`` does on POSIX.
+            proc.wait()
+        finally:
+            # Also when the cleanup itself is interrupted (a second Ctrl-C during
+            # ``wait``): a traceback kept alive must not keep the pipes open.
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 # PEP 508 dependency specifier: the distribution name is the leading identifier
