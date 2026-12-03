@@ -174,11 +174,15 @@ def _eject(target: str, config: Path, *extra: str):
 def _assert_eject_refused(result, config: Path, before: bytes) -> None:
     assert result.exit_code != 0, result.output
     document = json.loads(result.stdout)
-    [row] = document["failed"]
+    # Refused when the plan is made (#1648), so reported as every plan-time
+    # refusal is: a plan error, never offered for consent or written.
+    [row] = document["plan"]
     assert ALIAS in row["error"], result.output
+    assert row["target"] is None and row["write"] is None
+    assert document["failed"] == []
     # The manual step must not be "paste it into that same file" (#1636).
-    assert "is the proxy config" in row["hint"], row["hint"]
-    assert "mcpServers" not in row["hint"], row["hint"]
+    assert "correct the entry's recorded origin, or pass --to when it has none" in row["error"]
+    assert "mcpServers" not in row["error"], row["error"]
     assert config.read_bytes() == before
 
 
@@ -266,7 +270,7 @@ def test_eject_checks_the_literal_recorded_origin_path_too(home, monkeypatch):
     before = config.read_bytes()
     result = CliRunner().invoke(cli, ["eject", "sv", "--yes", "--json", "--config", str(config)])
     assert result.exit_code != 0, result.output
-    [row] = json.loads(result.stdout)["failed"]
+    [row] = json.loads(result.stdout)["plan"]
     assert ALIAS in row["error"], result.output
     assert "sv" in _upstreams(config)
     assert config.read_bytes() == before
@@ -496,3 +500,499 @@ def test_eject_hint_for_an_undecidable_target_does_not_claim_an_alias(config, ho
         locked.chmod(0o700)
     assert "STM cannot tell whether" in hint
     assert "mcpServers" not in hint
+
+
+# ------------------------------------------- writes the claude CLI makes (#1648)
+
+
+class _FakeClaude:
+    """Stands in for ``_run_claude_mcp``: records argv, answers by verb."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.rc = {"get": 1, "add": 0, "remove": 0}
+
+    def __call__(self, cmd, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN204
+        import subprocess
+
+        self.calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, self.rc.get(cmd[2], 0), "", "")
+
+    def verbs(self) -> list[str]:
+        return [cmd[2] for cmd in self.calls]
+
+
+@pytest.fixture
+def fake_claude(monkeypatch) -> _FakeClaude:
+    fake = _FakeClaude()
+    monkeypatch.setattr(proxy_module, "_run_claude_mcp", fake)
+    return fake
+
+
+def _write_doc(path: Path, **extra) -> Path:
+    doc = _config_doc()
+    doc.update(extra)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return path
+
+
+_SV = {"sv": {"command": "echo", "args": []}}
+
+
+def _prune_config(home: Path, scope: str) -> Path:
+    """A proxy config that is also the file the prune writer for ``scope`` edits.
+
+    Discovery reads it for real (no seam patched), so the row exists the way
+    it does for an operator.
+    """
+    if scope == "user":
+        return _write_doc(home / ".claude.json", mcpServers=_SV)
+    if scope == "local":
+        # The key discovery derives (forward slashes on Windows too).
+        key = proxy_module.claude_project_key(home / "proj")
+        assert key is not None
+        return _write_doc(home / ".claude.json", projects={key: {"mcpServers": _SV}})
+    return _write_doc(home / "proj" / ".mcp.json", mcpServers=_SV)
+
+
+@pytest.mark.parametrize("scope", ["user", "local", "project"])
+def test_prune_from_a_claude_code_config_that_is_the_proxy_config_is_refused(
+    home, fake_claude, scope
+):
+    config = _prune_config(home, scope)
+    before = config.read_bytes()
+    _assert_prune_refused(config, home, before)
+    assert "remove" not in fake_claude.verbs(), fake_claude.calls
+
+
+def test_add_from_clients_with_prune_refuses_the_aliased_claude_code_row(home, fake_claude):
+    # A server STM does not have yet, so the import runs and then the prune.
+    config = _write_doc(
+        home / ".claude.json", mcpServers={"dv": {"command": "echo", "args": ["dv"]}}
+    )
+    result = CliRunner().invoke(
+        cli, ["add", "--from-clients", "--all", "--prune", "--config", str(config)]
+    )
+    assert ALIAS in result.output, result.output
+    assert "give the two separate files" in result.output
+    assert "remove" not in fake_claude.verbs(), fake_claude.calls
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_prune_from_a_distinct_claude_code_config_still_runs(home, fake_claude):
+    # Regression control: the Claude Code config is not the proxy config.
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    config = _write_doc(home / "stm_proxy.json")
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert ["claude", "mcp", "remove", "sv", "-s", "user"] in fake_claude.calls
+
+
+@pytest.mark.parametrize("command", [["register"], ["init", "--resume"]])
+def test_claude_registration_into_the_proxy_config_is_refused(home, fake_claude, command):
+    config = _write_doc(home / ".claude.json")
+    before = config.read_bytes()
+    result = CliRunner().invoke(cli, [*command, "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert fake_claude.calls == []
+    assert config.read_bytes() == before
+    assert not (home / "proj" / ".mcp.json").exists()  # no fallback either
+
+
+def _legacy_claude_config(home: Path) -> Path:
+    # A nonempty legacy file makes the resolver answer "unknown".
+    legacy = home / ".claude" / ".config.json"
+    legacy.parent.mkdir()
+    legacy.write_text("{}", encoding="utf-8")
+    return legacy
+
+
+def test_claude_registration_when_claude_config_is_unknown_is_refused(home, fake_claude):
+    # The proxy config is the legacy file Claude Code may be using; STM cannot
+    # name the file `claude mcp add` writes, so it does not run it.
+    config = _write_doc(home / ".claude" / ".config.json")
+    before = config.read_bytes()
+    result = CliRunner().invoke(cli, ["register", "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert fake_claude.calls == []
+    assert config.read_bytes() == before
+    assert "--client json" in result.output
+    assert "claude mcp add" not in result.output
+
+
+def test_claude_registration_with_a_distinct_claude_config_still_registers(
+    config, home, fake_claude
+):
+    # Regression control.
+    result = CliRunner().invoke(cli, ["register", "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert "add" in fake_claude.verbs()
+
+
+def test_claude_replacement_whose_fallback_is_the_proxy_config_removes_nothing(home, fake_claude):
+    config = _write_doc(home / "proj" / ".mcp.json")
+    fake_claude.rc["get"] = 0  # already registered
+    before = config.read_bytes()
+    result = CliRunner().invoke(
+        cli,
+        ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
+    )
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    # Refused once `get` showed a registration to replace, and only then.
+    assert fake_claude.verbs() == ["get"], fake_claude.calls
+    assert config.read_bytes() == before
+
+
+def test_claude_first_registration_with_the_config_as_mcp_json_still_registers(home, fake_claude):
+    # Control for the replacement refusal: nothing is registered yet, so
+    # nothing is removed, and an add that succeeds never reaches the fallback.
+    config = _write_doc(home / "proj" / ".mcp.json")
+    result = CliRunner().invoke(
+        cli,
+        ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
+    )
+    assert result.exit_code == 0, result.output
+    assert fake_claude.verbs() == ["get", "add"], fake_claude.calls
+
+
+def _cwd_unreadable(monkeypatch) -> None:
+    def cwd_gone() -> Path:
+        raise FileNotFoundError("cwd removed")
+
+    monkeypatch.setattr(proxy_module.Path, "cwd", staticmethod(cwd_gone))
+
+
+def test_claude_replacement_with_an_unreadable_cwd_is_a_json_refusal(
+    config, fake_claude, monkeypatch
+):
+    fake_claude.rc["get"] = 0  # already registered
+    _cwd_unreadable(monkeypatch)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "register",
+            "--client",
+            "claude",
+            "--replace-registration",
+            "--json",
+            "--config",
+            str(config),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    assert "cannot read the current directory" in document["message"]
+    assert fake_claude.verbs() == ["get"], fake_claude.calls
+
+
+def test_fresh_init_json_with_an_unreadable_cwd_is_a_json_refusal(home, monkeypatch):
+    config = home / "stm_proxy.json"
+    _cwd_unreadable(monkeypatch)
+    result = CliRunner().invoke(
+        cli, [*_FRESH_INIT, "--client", "json", "--json", "--config", str(config)]
+    )
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    assert "cannot read the current directory" in document["message"]
+    assert not config.exists()
+
+
+_FRESH_INIT = ["init", "--demo", "--no-validate", "--lang", "en"]
+
+
+@pytest.mark.parametrize("flags", [["--client", "json"], ["--mcp", "json"]])
+def test_fresh_init_refuses_an_aliased_json_registration_before_saving(home, flags):
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, *flags, "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert not config.exists()
+
+
+def test_fresh_init_refuses_an_aliased_claude_registration_before_saving(home, fake_claude):
+    config = home / ".claude.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert not config.exists()
+    assert fake_claude.calls == []
+
+
+def test_fresh_init_auto_reports_the_client_it_resolved_and_refused(home, monkeypatch):
+    monkeypatch.setattr(proxy_module.shutil, "which", lambda _name: None)  # auto -> json
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(
+        cli, [*_FRESH_INIT, "--client", "auto", "--json", "--config", str(config)]
+    )
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    assert document["client"] == "json"
+    assert ALIAS in document["message"]
+    assert not config.exists()
+
+
+def test_fresh_init_with_claude_config_unknown_is_refused_before_saving(home, fake_claude):
+    _legacy_claude_config(home)
+    config = home / "stm_proxy.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--client", "claude", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    assert not config.exists()
+    assert fake_claude.calls == []
+
+
+def test_fresh_interactive_init_answering_skip_still_saves(home):
+    # Regression control: the client is chosen after the save, and "skip"
+    # writes no host config, so nothing may be refused ahead of it.
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="3\n")
+    assert result.exit_code == 0, result.output
+    assert "connect your MCP client to memtomem-stm" in result.output  # the skip branch
+    assert config.exists()
+
+
+def test_fresh_init_selecting_no_server_is_not_refused(home, monkeypatch):
+    # Choosing nothing ends init with nothing saved and nothing registered,
+    # so an aliased registration it never reaches is not a reason to fail.
+    proj_mcp = home / "proj" / ".mcp.json"
+    monkeypatch.setattr(proxy_module, "_pick_imports", lambda _candidates: [])
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    result = CliRunner().invoke(
+        cli,
+        ["init", "--no-validate", "--lang", "en", "--client", "json", "--config", str(proj_mcp)],
+    )
+    assert result.exit_code == 0, result.output
+    assert "No servers selected." in result.output
+    assert not proj_mcp.exists()
+
+
+def test_fresh_init_auto_reports_the_resolved_client_on_a_later_failure(home, monkeypatch):
+    # Not an alias: the run fails later (stdin ends at the server-name
+    # prompt), and the document still names the client `auto` resolved to.
+    monkeypatch.setattr(proxy_module.shutil, "which", lambda _name: None)  # auto -> json
+    config = home / "stm_proxy.json"
+    result = CliRunner().invoke(
+        cli,
+        [
+            "init",
+            "--no-validate",
+            "--lang",
+            "en",
+            "--client",
+            "auto",
+            "--json",
+            "--config",
+            str(config),
+        ],
+        input="",
+    )
+    document = json.loads(result.stdout)
+    assert document["ok"] is False, document
+    assert document["client"] == "json"
+    assert not config.exists()
+
+
+def test_fresh_init_does_not_refuse_an_unproven_case_variant_before_saving(home):
+    # Regression control: before the save, `.MCP.JSON` and `.mcp.json` are
+    # one file only on a case-insensitive filesystem. The post-save check
+    # decides, as before; the pre-save one must not refuse on a guess.
+    config = home / "proj" / ".MCP.JSON"
+    CliRunner().invoke(cli, [*_FRESH_INIT, "--client", "json", "--config", str(config)])
+    assert config.exists()
+
+
+def _eject_doc(config: Path, **extra) -> Path:
+    doc = _config_doc()
+    doc["upstream_servers"]["sv"]["transport"] = "stdio"
+    doc.update(extra)
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize(
+    ("servers", "misleading"),
+    [
+        ({"sv": {"command": "other"}}, "--force"),
+        ([], "fix it before ejecting"),
+    ],
+)
+def test_eject_planning_names_the_alias_not_the_target_contents(home, servers, misleading):
+    config = _eject_doc(home / "proj" / ".mcp.json", mcpServers=servers)
+    before = config.read_bytes()
+    result = _eject(f"mcp-json:{config}", config)
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    [row] = document["plan"]
+    assert ALIAS in row["error"], row
+    assert misleading not in row["error"], row
+    assert row["target"] is None and row["write"] is None
+    assert document["failed"] == []
+    assert config.read_bytes() == before
+
+
+def test_eject_dry_run_reports_the_aliased_target_as_a_failed_plan(config):
+    result = CliRunner().invoke(
+        cli,
+        [
+            "eject",
+            "sv",
+            "--dry-run",
+            "--json",
+            "--config",
+            str(config),
+            "--to",
+            f"mcp-json:{config}",
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    [row] = document["plan"]
+    assert row["write"] is None
+    assert ALIAS in row["error"]
+
+
+def test_eject_planning_skips_the_secret_gate_for_an_aliased_target(config, monkeypatch):
+    doc = json.loads(config.read_text())
+    doc["upstream_servers"]["sv"]["env"] = {"GITHUB_TOKEN": "ghp_" + "a" * 36}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    monkeypatch.setattr(proxy_module, "claude_global_config", lambda: config)
+    result = _eject("claude-user", config)
+    [row] = json.loads(result.stdout)["plan"]
+    assert ALIAS in row["error"], row
+    assert "argv" not in row["error"], row
+
+
+@needs_symlink
+def test_eject_target_aliased_at_planning_is_not_written_after_a_retarget(
+    config, home, monkeypatch
+):
+    # The recorded origin is used as written (unlike `--to`, which is resolved
+    # when parsed), so a link there can move between the plan and the write.
+    # It is the proxy config when the plan is made and a distinct file after:
+    # the plan already refused the row, so nothing is written anywhere.
+    link = home / "link.json"
+    link.symlink_to(config)
+    distinct = home / "distinct.json"
+    doc = json.loads(config.read_text())
+    doc["upstream_servers"]["sv"]["origin"] = {"source": {"kind": "mcp-json", "path": str(link)}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    real_resolve = proxy_module._resolve_eject_plan
+
+    def resolve_then_retarget(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        plan = real_resolve(*args, **kwargs)
+        link.unlink()
+        link.symlink_to(distinct)
+        return plan
+
+    monkeypatch.setattr(proxy_module, "_resolve_eject_plan", resolve_then_retarget)
+    result = CliRunner().invoke(
+        cli, ["eject", "sv", "--yes", "--json", "--keep", "--config", str(config)]
+    )
+    assert result.exit_code == 1, result.output
+    assert not distinct.exists()
+
+
+@needs_symlink
+def test_eject_target_that_becomes_the_proxy_config_after_planning_is_refused(
+    config, home, monkeypatch
+):
+    # The other direction: a distinct file when the plan is made, the proxy
+    # config by the time of the write. The execution-time check refuses it,
+    # into `failed[]` with the manual step that does not paste into it.
+    distinct = home / "distinct.json"
+    distinct.write_text("{}", encoding="utf-8")
+    link = home / "link.json"
+    link.symlink_to(distinct)
+    doc = json.loads(config.read_text())
+    doc["upstream_servers"]["sv"]["origin"] = {"source": {"kind": "mcp-json", "path": str(link)}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    real_resolve = proxy_module._resolve_eject_plan
+
+    def resolve_then_retarget(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        plan = real_resolve(*args, **kwargs)
+        link.unlink()
+        link.symlink_to(config)
+        return plan
+
+    monkeypatch.setattr(proxy_module, "_resolve_eject_plan", resolve_then_retarget)
+    result = CliRunner().invoke(
+        cli, ["eject", "sv", "--yes", "--json", "--keep", "--config", str(config)]
+    )
+    assert result.exit_code == 1, result.output
+    [row] = json.loads(result.stdout)["failed"]
+    assert ALIAS in row["error"]
+    assert "is the proxy config" in row["hint"] and "mcpServers" not in row["hint"]
+    assert config.read_bytes() == before
+
+
+def _assert_invalid_target(result) -> None:
+    assert result.exit_code == 2, result.output
+    document = json.loads(result.stdout)
+    assert document["ok"] is False
+    assert document["error"] == "invalid_target"
+
+
+def test_eject_to_an_unresolvable_path_is_a_json_refusal(config, monkeypatch):
+    import pathlib
+
+    real_resolve = pathlib.Path.resolve
+
+    def resolve(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        if "loop-marker" in str(self):
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", resolve)
+    before = config.read_bytes()
+    _assert_invalid_target(_eject("mcp-json:loop-marker/.mcp.json", config))
+    assert config.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows expands ~user without a lookup")
+def test_eject_to_an_unknown_users_home_is_a_json_refusal(config):
+    _assert_invalid_target(_eject("mcp-json:~nosuchuser1648/x.json", config))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows expands ~user without a lookup")
+def test_eject_to_an_unknown_users_home_is_a_usage_error_in_text_mode(config):
+    result = CliRunner().invoke(
+        cli, ["eject", "sv", "--yes", "--config", str(config), "--to", "mcp-json:~nosuchuser1648/x"]
+    )
+    assert result.exit_code == 2, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+
+
+def test_eject_to_an_empty_target_is_refused_not_ignored(home):
+    # A usable recorded origin would otherwise win and the run would restore
+    # and remove the upstream as if `--to` had not been given.
+    host = home / "host.json"
+    host.write_text("{}", encoding="utf-8")
+    config = home / "stm_proxy.json"
+    doc = _config_doc()
+    doc["upstream_servers"]["sv"]["origin"] = {"source": {"kind": "mcp-json", "path": str(host)}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    config_before, host_before = config.read_bytes(), host.read_bytes()
+    _assert_invalid_target(_eject("", config))
+    assert config.read_bytes() == config_before
+    assert host.read_bytes() == host_before
+
+
+def test_project_prune_hint_without_a_readable_cwd_is_not_the_claude_command(config, monkeypatch):
+    # Positive control first: with a readable cwd the hint is the command.
+    label = ".mcp.json (project)"
+    assert "claude mcp remove" in proxy_module._source_removal_hint_for("sv", label, config)
+
+    def cwd_gone() -> Path:
+        raise FileNotFoundError("cwd removed")
+
+    monkeypatch.setattr(proxy_module.Path, "cwd", staticmethod(cwd_gone))
+    hint = proxy_module._source_removal_hint_for("sv", label, config)
+    assert "claude mcp remove" not in hint
+    assert "by hand" in hint
