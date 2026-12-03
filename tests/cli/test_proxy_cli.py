@@ -5319,35 +5319,28 @@ class TestInitImportFlow:
 
 
 class TestRunClaudeMcp:
-    """The single shell-out seam ``_run_claude_mcp`` must pin
-    ``encoding="utf-8"`` so non-ASCII output from the ``claude`` CLI
-    (em-dash, localized error strings, box drawing) doesn't crash on
-    Windows consoles whose default codec is cp1252/cp949. Regression
-    for memtomem-stm#302 P0."""
+    """The single shell-out seam ``_run_claude_mcp`` goes through
+    ``_run_cli_tree``, which pins ``encoding="utf-8"`` (memtomem-stm#302 P0)
+    and kills the process group on timeout (#1704) — both pinned in
+    ``test_host_cli_tree_kill.py``."""
 
-    def test_passes_explicit_utf8_encoding(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_forwards_to_the_tree_runner(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import subprocess
 
         from memtomem_stm.cli import proxy as proxy_mod
 
-        captured: dict[str, object] = {}
+        calls: list[tuple[list[str], dict[str, object]]] = []
 
-        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return subprocess.CompletedProcess(
-                args=list(args[0]) if args else [], returncode=0, stdout="", stderr=""
-            )
+        def fake_tree(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        monkeypatch.setattr(proxy_mod.subprocess, "run", fake_run)
-        proxy_mod._run_claude_mcp(["claude", "mcp", "list"])
+        monkeypatch.setattr(proxy_mod, "_run_cli_tree", fake_tree)
+        proxy_mod._run_claude_mcp(["claude", "mcp", "list"], cwd="/somewhere")
 
-        kwargs = captured["kwargs"]
-        assert isinstance(kwargs, dict)
-        assert kwargs.get("encoding") == "utf-8"
-        assert kwargs.get("errors") == "replace"
-        assert kwargs.get("text") is True
-        assert kwargs.get("capture_output") is True
+        assert calls == [
+            (["claude", "mcp", "list"], {"timeout": 5, "cwd": "/somewhere", "stdin": None})
+        ]
 
 
 class _FakeClaudeResult:
