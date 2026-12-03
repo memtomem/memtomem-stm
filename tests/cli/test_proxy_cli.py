@@ -9287,6 +9287,7 @@ class TestUnmanagedSources:
                 "tool",
                 {"command": "node", "prefix": "c"},
                 None,
+                proxy_config=tmp_path / "stm_proxy.json",
                 force=False,
                 allow_argv_secrets=False,
                 interactive=False,
@@ -14270,7 +14271,13 @@ class TestEjectCommand:
         args = ["-P", "-m", "memtomem_stm.demo_server"]
         entry = _eject_entry(command="/venv/bin/python", args=args)
         plan = _resolve_eject_plan(
-            "demo", entry, None, force=False, allow_argv_secrets=False, interactive=False
+            "demo",
+            entry,
+            None,
+            proxy_config=config,
+            force=False,
+            allow_argv_secrets=False,
+            interactive=False,
         )
         assert plan.error != "refusing to eject STM's own registration"
 

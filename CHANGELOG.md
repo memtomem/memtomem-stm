@@ -64,6 +64,37 @@ changes inline only. See the deprecation policy in
   once at teardown to close it — and its failure log lines read `Feedback store
   close failed: <summary>`, `Failed to close feedback_tracker: <summary>` and
   `tracker close failed: <summary>`, without a traceback.
+- A host write the `claude` CLI makes is now refused when its file is the
+  proxy config, as the writes STM makes itself have been since 0.8.0 (issue
+  #1648). `prune` (also `add --from-clients --prune` and `init
+  --prune-originals`) ran `claude mcp remove` on a Claude Code user, project
+  or `.mcp.json` row whose file was the proxy config, and Claude registration
+  (`init`, `init --resume` and `register` with `--client claude`) ran `claude
+  mcp add`, which writes Claude Code's global config, without asking whether
+  that was the proxy config. Three orderings are fixed with it: a fresh `init`
+  whose `--client`/`--mcp` registration target is already the proxy config
+  (the same path, or one existing file), or whose Claude Code config STM
+  cannot name, now refuses before it saves the proxy config, so a plain rerun
+  is not met by "config already exists" — an alias only a save could reveal (a
+  case variant of a file not yet made), and a refusal that depends on what
+  `claude` answers (a failed add's fallback, a replacement), still come after
+  the save; `register --client claude --replace-registration` no longer
+  removes the old registration when the `.mcp.json` it falls back to after a
+  failed add is the proxy config, and checks Claude Code's config again right
+  before its remove and its add; and `eject` refuses such a target when it
+  plans, so its message names the proxy config instead of saying to pass
+  `--force` or fix that file. An `eject --to` path that cannot be resolved (an
+  unknown `~user`, a symlink loop on Python 3.12) is now a usage error instead
+  of a traceback, and an empty `--to` is no longer ignored.
+  **Behavior change**: Claude registration now refuses, before it runs `claude
+  mcp get`, `remove` or `add`, when STM cannot tell which file Claude Code
+  reads its config from (`CLAUDE_CODE_CUSTOM_OAUTH_URL` set, a legacy
+  `.config.json`, an unusable `CLAUDE_CONFIG_DIR` or home directory), as
+  `prune` and `eject` already do; use `--client json` or register by hand.
+  `eject --json` reports a target that is the proxy config at planning time as
+  a `plan` row `error` (with the manual step in its text) instead of a
+  `failed` row, and dry runs report it too; under `--json` an invalid `--to`
+  is now a result document with `"error": "invalid_target"` and exit 2.
 - An upstream whose `origin.original` (the host entry an import recorded) is
   nested very deeply no longer ends `mms list` in a traceback, nor the
   server's startup copy of its config for daemon discovery (issue #1621).
