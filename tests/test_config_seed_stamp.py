@@ -381,15 +381,13 @@ def _hook_the_loader_read(
     monkeypatch: pytest.MonkeyPatch,
     path: Path,
     *,
-    on_open: Callable[[], None] | None = None,
     before_read: Callable[[], None] | None = None,
     after_read: Callable[[], None] | None = None,
 ) -> None:
     """Run hooks inside the first read of *path* through ``open_regular_file``.
 
-    *on_open* runs once the descriptor is open and before the reader sees the
-    handle; *before_read* / *after_read* run around the handle's ``read()``. Only
-    the first open of *path* is hooked.
+    *before_read* / *after_read* run around the handle's ``read()``. Only the
+    first open of *path* is hooked.
     """
     import memtomem_stm.utils.fileio as fileio
 
@@ -419,8 +417,6 @@ def _hook_the_loader_read(
             return
         hooked[0] = True
         with real_open(target) as handle:
-            if on_open is not None:
-                on_open()
             yield _Handle(handle)
 
     monkeypatch.setattr(fileio, "open_regular_file", opening)
