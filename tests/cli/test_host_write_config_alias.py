@@ -1088,3 +1088,40 @@ def test_prune_rechecks_the_host_config_after_the_backup_append(home, fake_claud
     assert ALIAS in row["error"], row
     assert "remove" not in fake_claude.verbs(), fake_claude.calls
     assert config.read_bytes() == before
+
+
+def test_eject_planning_with_an_unreadable_cwd_refuses_the_entry_not_the_run(home, monkeypatch):
+    # A relative recorded `.mcp.json` origin is checked as written and joined
+    # to the cwd. With the cwd gone the join cannot be made: the entry is
+    # refused as undecidable, and `--json` still prints its document.
+    config = home / "stm_proxy.json"
+    doc = _config_doc()
+    doc["upstream_servers"]["sv"]["origin"] = {"source": {"kind": "mcp-json", "path": "host.json"}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    _cwd_unreadable(monkeypatch)
+    result = CliRunner().invoke(cli, ["eject", "sv", "--yes", "--json", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    [row] = json.loads(result.stdout)["plan"]
+    assert "cannot tell whether" in row["error"], row
+    assert config.read_bytes() == before
+    assert not (home / "proj" / "host.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot remove the cwd")
+def test_eject_planning_in_a_deleted_cwd_refuses_the_entry_not_the_run(home, monkeypatch):
+    # The same with a cwd that is really gone, where `os.getcwd()` fails too.
+    config = home / "stm_proxy.json"
+    doc = _config_doc()
+    doc["upstream_servers"]["sv"]["origin"] = {"source": {"kind": "mcp-json", "path": "host.json"}}
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    before = config.read_bytes()
+    gone = home / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    result = CliRunner().invoke(cli, ["eject", "sv", "--yes", "--json", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    [row] = json.loads(result.stdout)["plan"]
+    assert "cannot tell whether" in row["error"], row
+    assert config.read_bytes() == before

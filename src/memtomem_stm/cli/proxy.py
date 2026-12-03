@@ -9656,7 +9656,14 @@ def _eject_failure_hint(
     the refusal prevented. The alias is asked again from the same inputs as
     the refusal, not read back out of the error text.
     """
-    for host_config in _eject_alias_paths(kind, path):
+    host_configs = _eject_alias_paths(kind, path)
+    if host_configs is None:
+        return (
+            f"# STM cannot read the current directory, so it cannot tell whether "
+            f"{_disp(str(path))} is the proxy config {_disp(str(proxy_config))}: "
+            f"{_eject_alias_retry(_disp(name))}."
+        )
+    for host_config in host_configs:
         hint = _proxy_config_alias_hint(
             host_config, proxy_config, _eject_alias_retry(_disp(name)) + "."
         )
@@ -9679,14 +9686,15 @@ def _eject_alias_retry(name: str) -> str:
     )
 
 
-def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
+def _eject_alias_paths(kind: str, path: str | None) -> list[Path] | None:
     """Every spelling of an eject target that must not be the proxy config.
 
     The writer expands ``~`` (:func:`atomic_write_text`), while the verify
     opens the recorded path as written, relative to the cwd
     (:func:`_read_host_servers`). A recorded ``~/x`` is therefore checked both
     ways: if either reaches the proxy config, the write or the verify would
-    land there.
+    land there. ``None`` when a relative target cannot be joined to the cwd
+    because the cwd cannot be read: the target is then undecidable.
     """
     host_config = _eject_host_config_path(kind, path)
     if host_config is None:
@@ -9694,13 +9702,25 @@ def _eject_alias_paths(kind: str, path: str | None) -> list[Path]:
     paths = [host_config]
     if not host_config.is_absolute():
         # ``cwd / "~/x"`` no longer starts with ``~``, so it is not expanded.
-        paths.append(Path.cwd() / host_config)
+        try:
+            paths.append(Path.cwd() / host_config)
+        except OSError:
+            return None
     return paths
 
 
 def _eject_alias_error(kind: str, path: str | None, proxy_config: Path) -> str | None:
     """The alias refusal for an eject target, checking each of its spellings."""
-    for host_config in _eject_alias_paths(kind, path):
+    host_configs = _eject_alias_paths(kind, path)
+    if host_configs is None:
+        # Refused as undecidable, per entry, rather than ending the run with
+        # the lookup's exception (#1648).
+        return (
+            f"cannot tell whether the host config {path} is the proxy config "
+            f"{proxy_config} (the current directory cannot be read); refusing to modify "
+            "it, nothing was written"
+        )
+    for host_config in host_configs:
         error = _proxy_config_alias_error(host_config, proxy_config)
         if error is not None:
             return error
