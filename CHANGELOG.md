@@ -41,6 +41,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `stm_proxy_health` no longer says the server is "running env/default
+  config" after the hot-reload loader has adopted a valid proxy config file
+  (issue #1691). The startup load error is still shown, now as a fact about
+  startup: `proxy config file could not be loaded at startup, and no valid
+  file has been loaded since: <error>`, or, once a reload has adopted a valid
+  file, `...; a valid file has been loaded since, but settings read only at
+  startup keep their startup values: <error>`. Health adds no config read of
+  its own: with upstreams listed, the line reflects the live config read its
+  tool-graph status check already makes; with none, the state the last config
+  read left. A file that breaks again after a valid reload is still not
+  reported here.
 - Two feedback-store failures that nobody awaits are now logged with the
   summary other STM errors show instead of the exception's message (issue
   #1678). A write the caller stopped waiting for logged its exception's

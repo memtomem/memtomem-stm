@@ -584,8 +584,8 @@ class TestHealth:
         result = await stm_proxy_health(ctx=ctx)
         lines = result.splitlines()
         assert lines[0] == (
-            "WARNING: proxy config file could not be loaded — "
-            "running env/default config: Expecting value: line 1"
+            "WARNING: proxy config file could not be loaded at startup, "
+            "and no valid file has been loaded since: Expecting value: line 1"
         )
         assert "No upstream servers configured" in result
 
