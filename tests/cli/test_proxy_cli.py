@@ -1796,6 +1796,40 @@ class TestListServers:
         assert servers["plain"] == {"prefix": "pl", "command": "uvx"}
         assert "origin" not in servers["plain"]
 
+    @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+    def test_deeply_nested_origin_original_is_listed(self, runner, config, as_json):
+        """An ``origin.original`` nested past the serializer's depth limit (#1621).
+
+        ``original`` is free-form, so validation accepts any depth, but pydantic's
+        JSON-mode dump has a fixed limit. Dumping the validated entries for the
+        table raised ``ValueError: Maximum serialization depth exceeded`` in both
+        output modes. 300 levels is past that limit and well inside what the
+        file reader decodes; the text is built as a string so nothing here
+        recurses to write it.
+        """
+        depth = 300
+        payload = _config_with_origin()
+        payload["upstream_servers"]["gh"]["origin"]["original"] = "__DEEP__"
+        deep = '{"a": ' * depth + "{}" + "}" * depth
+        config.write_text(json.dumps(payload).replace('"__DEEP__"', deep), encoding="utf-8")
+
+        args = ["list", *(["--json"] if as_json else []), *_cfg_args(config)]
+        result = runner.invoke(cli, args)
+
+        assert result.exception is None, repr(result.exception)
+        assert result.exit_code == 0, result.output
+        if as_json:
+            data = json.loads(result.output)
+            assert data["config_valid"] is True, data["config_error"]
+            origin = data["servers"]["gh"]["origin"]
+            assert "original" not in origin
+            assert origin["has_original"] is True
+            assert set(data["effective_servers"]) == {"gh", "plain"}
+        else:
+            rows = [line.split()[0] for line in result.output.splitlines() if line.strip()]
+            assert "gh" in rows and "plain" in rows
+            assert "claude-user" in result.output
+
     def test_json_redacts_active_env_and_headers(self, runner, config):
         """Same active-``env``/``headers`` value masking as ``status --json``."""
         config.write_text(json.dumps(_config_with_active_secrets()), encoding="utf-8")

@@ -3771,6 +3771,16 @@ class ProxyManager:
     def _config(self) -> ProxyConfig:
         return self._config_loader.get()
 
+    @property
+    def config_file_reloaded(self) -> bool:
+        """Whether the config file has been loaded since this manager was seeded.
+
+        The manager seeds its loader with the startup config, so this says
+        whether a hot reload has adopted a valid file since startup (#1691).
+        Reads no file: it reports what the last config read left behind.
+        """
+        return self._config_loader.loaded_since_seed
+
     def _live_max_upstream_bytes(self) -> int:
         """Current successfully loaded inbound limit for live stream wrappers.
 
