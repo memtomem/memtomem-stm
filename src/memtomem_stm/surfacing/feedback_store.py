@@ -1457,13 +1457,19 @@ class FeedbackStore:
         ``busy_timeout`` caps waiting for the file's lock, not the runtime of a
         wide ``DELETE`` that already holds it — so a caller on the event loop
         must not call this directly. ``store_io.close_store_on_worker`` is how
-        both teardown paths reach it: queued on the same FIFO worker, the
-        close runs *after* the writes rather than competing with them, so it
-        never waits on this lock at all and cannot land between the two
-        statements of a delivery write.
+        both teardown paths reach it: once its slot on the same FIFO worker
+        is reached, the close runs *after* that worker's writes rather than
+        competing with them, so it does not land between the two statements
+        of a delivery write there. If the teardown gives up first and the
+        slot is dropped, or a write is still running on a worker another
+        teardown retired, the close waits here — the case this lock exists
+        for.
 
-        A write queued after the close runs, finds a closed store, and takes
-        the no-op path every method documents.
+        A write queued behind the close's slot on the same worker either is
+        dropped with the queue or runs after a successful close, finds a
+        closed store, and takes the no-op path every method documents. A
+        write that goes to a replacement worker after a retirement is not
+        ordered against a close still waiting here.
         """
         with self._lock:
             if self._db is not None:
