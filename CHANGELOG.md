@@ -398,6 +398,29 @@ changes inline only. See the deprecation policy in
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
   Toolgraph source checkout. Documentation only. (#1685, issue #1585)
+- Closing an upstream connection, and the setup path whose transport cancels
+  the connection's owner, now tell the caller's own cancellation from the
+  owner's or unwind's by where it arrives, not by the caller's `cancelling()`
+  count (issue #1570). The wait no longer uses `asyncio.shield()`, whose
+  `CancelledError` is the same in both cases. A count says how many
+  cancellation requests are outstanding, and it misread two callers.
+  **Behavior change**: a caller whose count is still set from a cancellation it
+  caught earlier without `uncancel()` now gets the outcome of an owner or
+  unwind that itself ended cancelled: for an owner, a clean close when its
+  unwind recorded no failure (and that failure's report when it did); for a
+  stack unwind, a failed close (`ConnectionError`); in setup, the setup
+  failure. Before, it got `CancelledError`, as the 0.8.0 entry for #1646 says.
+  A caller whose
+  cancellation reaches it while its wait is still pending gets its
+  `CancelledError`, even when it is `uncancel()`ed before it resumes; before,
+  closing an owner returned while the owner was still unwinding. An unwind
+  failure that no caller is left to read is no longer reported to asyncio's
+  exception handler as never retrieved (or, as Python 3.14.7 did for the
+  `shield()` wait, as a shielded future's exception), as long as the loop runs
+  the unwind's completion callback. Still reported: an unwind that
+  `asyncio.run()` cancels at shutdown and that then fails, and one that fails
+  as a manually run loop stops, when the loop is closed before it runs that
+  callback.
 
 ## [0.8.0] — 2026-12-01
 

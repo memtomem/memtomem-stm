@@ -1601,17 +1601,32 @@ class TestTransportCancelsOwner:
     async def test_caller_cancelled_after_the_owner_gave_up_still_gets_cancelled_error(self):
         # The owner has already cancelled ``ready`` when the caller is
         # cancelled, before the caller resumes: the cancellation is the
-        # caller's, so it must not be turned into a setup failure.
+        # caller's, so it must not be turned into a setup failure. The owner
+        # is already unwinding on its own, so the caller lets that unwind run
+        # to its end rather than cancel it again.
         cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
         mgr = _make_manager(servers={"srv": cfg})
         mgr._stack = contextlib.AsyncExitStack()
         fail = asyncio.Event()
+        release = asyncio.Event()
+        parked = asyncio.Event()
+        joining = asyncio.Event()
         caller: asyncio.Task | None = None
 
         class CancelCallerOnExit(_TaskGroupTransport):
+            unwound = False
+
             async def __aexit__(self, *exc_info):
+                import anyio
+
                 assert caller is not None
                 caller.cancel()
+                parked.set()
+                # The group's scope is already cancelled here, so an unshielded
+                # wait would be cancelled at once and the unwind never parks.
+                with anyio.CancelScope(shield=True):
+                    await release.wait()
+                self.unwound = True
                 return await super().__aexit__(*exc_info)
 
         transport = CancelCallerOnExit(fail, ConnectionError("refused"))
@@ -1619,17 +1634,36 @@ class TestTransportCancelsOwner:
         async def fail_transport():
             fail.set()
 
+        from memtomem_stm.proxy import manager as manager_mod
+
+        real_join_owner = manager_mod._join_owner
+
+        async def watch_join_owner(task):
+            joining.set()
+            await real_join_owner(task)
+
         with (
             patch.object(mgr, "_open_transport", return_value=transport),
             patch(
                 "memtomem_stm.proxy.manager.ClientSession",
                 side_effect=lambda *_a, **_k: _ParkedSession(fail_transport),
             ),
+            patch("memtomem_stm.proxy.manager._join_owner", side_effect=watch_join_owner),
         ):
             caller = asyncio.create_task(mgr._connect_server("srv", cfg))
+            try:
+                await asyncio.wait_for(parked.wait(), 5)
+                # The cancelled caller joins the unwinding owner instead of
+                # cancelling it, and is still there while the unwind is parked.
+                await asyncio.wait_for(joining.wait(), 5)
+                await asyncio.sleep(0)
+                assert not caller.done()
+            finally:
+                release.set()
             with pytest.raises(asyncio.CancelledError):
-                await caller
+                await asyncio.wait_for(caller, 5)
 
+        assert transport.unwound
         assert transport.exited
         assert "srv" not in mgr._connections
 
@@ -1656,12 +1690,14 @@ class TestTransportCancelsOwner:
         async def fail_transport():
             fail.set()
 
-        real_shield = asyncio.shield
+        from memtomem_stm.proxy import manager as manager_mod
 
-        def watch_shield(awaitable):
-            if isinstance(awaitable, asyncio.Task) and awaitable.get_name().endswith("-owner"):
+        real_join = manager_mod._join_unwind
+
+        async def watch_join(future):
+            if isinstance(future, asyncio.Task) and future.get_name().endswith("-owner"):
                 joining.set()
-            return real_shield(awaitable)
+            await real_join(future)
 
         with (
             patch.object(mgr, "_open_transport", return_value=transport),
@@ -1669,7 +1705,7 @@ class TestTransportCancelsOwner:
                 "memtomem_stm.proxy.manager.ClientSession",
                 side_effect=lambda *_a, **_k: _ParkedSession(fail_transport),
             ),
-            patch("memtomem_stm.proxy.manager.asyncio.shield", side_effect=watch_shield),
+            patch("memtomem_stm.proxy.manager._join_unwind", side_effect=watch_join),
         ):
             caller = asyncio.create_task(mgr._connect_server("srv", cfg))
             try:
@@ -2195,11 +2231,11 @@ class TestInjectedStackUnwindFailure:
     async def test_a_generator_exit_from_the_unwind_passes_through_however_it_is_awaited(
         self,
     ):
-        """A ``GeneratorExit`` is never classified: one from the unwind cannot
-        be told apart from one thrown into the caller, and whether ``shield``
-        delivers it as the stored object depends on how the close is awaited.
-        So it leaves as ``GeneratorExit`` on a direct await, on a retry, and
-        inside a task — what the close did before #1618."""
+        """A ``GeneratorExit`` the unwind raises is not classified: it leaves as
+        ``GeneratorExit`` on a direct await, on a retry, and inside a task —
+        what the close did before #1618. (One thrown into the caller leaves
+        from its wait for the unwind; the unwind's own is read from the
+        finished task afterwards, so the two no longer meet in one handler.)"""
         callback = _raising(lambda: GeneratorExit("from the stack"))
         resources = _injected_resources(callback)
 
@@ -2221,8 +2257,8 @@ class TestInjectedStackUnwindFailure:
         self,
     ):
         """The unwind ends cancelled, then the caller is cancelled before it
-        resumes: the caller's ``cancelling()`` count says the cancellation is
-        its own, so it gets ``CancelledError``, not a failed close."""
+        resumes: that cancellation arrives at the caller's own wait for the
+        unwind, so it gets ``CancelledError``, not a failed close."""
         gate = asyncio.Event()
 
         async def cancelled_close() -> None:
@@ -2427,10 +2463,9 @@ class TestInjectedStackUnwindFailure:
         """The unwind fails, then its caller is cancelled before it resumes to
         read the outcome, and never retries: asyncio must not log the raw
         failure (which can carry the upstream's credentials) past the callers'
-        redaction. ``shield`` reads the outcome itself; this pins that the
-        classification keeps that. (A caller cancelled while the unwind is
-        still running is not covered: on Python 3.14 ``shield`` itself logs
-        the later failure, as it did before #1618.)"""
+        redaction. The unwind's completion callback marks the failure read
+        before the caller resumes. (A caller cancelled while the unwind is
+        still running is covered by ``TestJoinAttribution``.)"""
         loop = asyncio.get_running_loop()
         reported: list[dict] = []
         previous = loop.get_exception_handler()
@@ -2523,6 +2558,443 @@ class TestInjectedStackUnwindFailure:
         assert resources.stack_close is unwind
         assert len(callback.raised) == 1
         assert mgr._connections == {}
+
+
+async def _with_a_caught_cancellation(make_call):
+    """Await *make_call()* in a task whose ``cancelling()`` count is 1: it caught
+    a delivered cancellation earlier and did not call ``uncancel()``."""
+
+    async def run():
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(5)
+        assert task.cancelling() == 1
+        return await make_call()
+
+    return await asyncio.create_task(run())
+
+
+def _gated(gate: asyncio.Event, make_error=None):
+    """An exit callback that waits for *gate*, then raises ``make_error()`` if given."""
+
+    async def unwind() -> None:
+        await gate.wait()
+        if make_error is not None:
+            raise make_error()
+
+    return unwind
+
+
+class TestJoinAttribution:
+    """Whose cancellation a join raises is read from where it arrived, not from
+    the caller's ``cancelling()`` count (#1570). A count says how many requests
+    are outstanding: it stays set in a caller that caught one without
+    ``uncancel()``, and drops to zero in a caller that was cancelled and then
+    uncancelled before it resumed."""
+
+    # ── a caller still counting an earlier, caught cancellation ──
+
+    async def test_an_owner_that_ended_cancelled_closes_cleanly_for_a_counting_caller(self):
+        owner = await _finished_owner(None)
+
+        await _with_a_caught_cancellation(owner.close)
+
+    async def test_an_unwind_that_ended_cancelled_is_a_failed_close_for_a_counting_caller(self):
+        resources = _injected_resources(_raising(asyncio.CancelledError))
+
+        with pytest.raises(ConnectionError, match="upstream connection unwind was cancelled"):
+            await _with_a_caught_cancellation(
+                lambda: ProxyManager._close_connection_resources(resources)
+            )
+
+    async def test_a_transport_that_cancels_the_owner_is_a_setup_failure_for_a_counting_caller(
+        self,
+    ):
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        transport = _TaskGroupTransport()
+
+        async def cancel_owner():
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+
+        with (
+            patch.object(mgr, "_open_transport", return_value=transport),
+            patch(
+                "memtomem_stm.proxy.manager.ClientSession",
+                side_effect=lambda *_a, **_k: _ParkedSession(cancel_owner),
+            ),
+        ):
+            with pytest.raises(ConnectionError, match="transport cancelled the connection setup"):
+                await _with_a_caught_cancellation(lambda: mgr._establish_connection("srv", cfg))
+
+        assert transport.exited
+
+    # ── a caller cancelled, then uncancelled before it resumes ──
+
+    async def test_a_caller_cancelled_and_uncancelled_while_closing_an_owner_is_cancelled(self):
+        loop = asyncio.get_running_loop()
+        owner = _UpstreamConnectionOwner(
+            ready=loop.create_future(), close_requested=asyncio.Event()
+        )
+        release = asyncio.Event()
+
+        async def unwinding() -> None:
+            await owner.close_requested.wait()
+            await release.wait()
+
+        owner.task = asyncio.create_task(unwinding())
+        caller = asyncio.create_task(owner.close())
+        try:
+            await asyncio.sleep(0.05)
+            caller.cancel()
+            caller.uncancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 5)
+            # The close did not report done while the owner was still unwinding.
+            assert not owner.task.done()
+        finally:
+            release.set()
+            await asyncio.wait({owner.task})
+
+    async def test_a_caller_cancelled_and_uncancelled_after_the_owner_gave_up_is_cancelled(self):
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        fail = asyncio.Event()
+        caller: asyncio.Task | None = None
+
+        class CancelCallerOnExit(_TaskGroupTransport):
+            async def __aexit__(self, *exc_info):
+                # ``ready`` is already cancelled: the owner is unwinding.
+                assert caller is not None
+                caller.cancel()
+                caller.uncancel()
+                return await super().__aexit__(*exc_info)
+
+        transport = CancelCallerOnExit(fail, ConnectionError("refused"))
+
+        async def fail_transport():
+            fail.set()
+
+        with (
+            patch.object(mgr, "_open_transport", return_value=transport),
+            patch(
+                "memtomem_stm.proxy.manager.ClientSession",
+                side_effect=lambda *_a, **_k: _ParkedSession(fail_transport),
+            ),
+        ):
+            caller = asyncio.create_task(mgr._establish_connection("srv", cfg))
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 5)
+
+        assert transport.exited
+
+    async def test_a_caller_cancelled_and_uncancelled_while_joining_the_owner_is_cancelled(self):
+        # ``ready`` ended cancelled with no cancellation of the caller, so the
+        # caller is in the owner join after the setup ``try``; it is cancelled
+        # and uncancelled there, while the owner's unwind is parked.
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        mgr._stack = contextlib.AsyncExitStack()
+        fail = asyncio.Event()
+        release = asyncio.Event()
+        joining = asyncio.Event()
+
+        class SlowExit(_TaskGroupTransport):
+            async def __aexit__(self, *exc_info):
+                import anyio
+
+                with anyio.CancelScope(shield=True):
+                    await release.wait()
+                return await super().__aexit__(*exc_info)
+
+        transport = SlowExit(fail, ConnectionError("refused"))
+
+        async def fail_transport():
+            fail.set()
+
+        from memtomem_stm.proxy import manager as manager_mod
+
+        real_join_owner = manager_mod._join_owner
+
+        async def watch_join_owner(task):
+            joining.set()
+            await real_join_owner(task)
+
+        with (
+            patch.object(mgr, "_open_transport", return_value=transport),
+            patch(
+                "memtomem_stm.proxy.manager.ClientSession",
+                side_effect=lambda *_a, **_k: _ParkedSession(fail_transport),
+            ),
+            patch("memtomem_stm.proxy.manager._join_owner", side_effect=watch_join_owner),
+        ):
+            caller = asyncio.create_task(mgr._establish_connection("srv", cfg))
+            try:
+                await asyncio.wait_for(joining.wait(), 5)
+                await asyncio.sleep(0)
+                assert not caller.done()
+                caller.cancel()
+                caller.uncancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(caller, 5)
+            finally:
+                release.set()
+                with contextlib.suppress(BaseException):
+                    await caller
+
+        assert "srv" not in mgr._connections
+
+    async def test_a_caller_cancelled_and_uncancelled_as_its_unwind_ends_cancelled_is_cancelled(
+        self,
+    ):
+        caller: asyncio.Task | None = None
+
+        async def cancelled_close() -> None:
+            assert caller is not None
+            caller.cancel("caller-request")
+            caller.uncancel()
+            raise asyncio.CancelledError
+
+        resources = _injected_resources(cancelled_close)
+        caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await asyncio.wait_for(caller, 5)
+
+        assert raised.value.args == ("caller-request",)
+        assert resources.stack_close is not None and resources.stack_close.cancelled()
+
+    # ── what joining with ``shield`` already gave, kept ──
+
+    async def test_a_failure_the_owner_task_raises_itself_surfaces_from_close(self):
+        """Preservation: passes on the ``shield`` join too, fails on a plain
+        ``asyncio.wait`` join, which does not read the task's outcome."""
+        loop = asyncio.get_running_loop()
+        owner = _UpstreamConnectionOwner(
+            ready=loop.create_future(), close_requested=asyncio.Event()
+        )
+        error = RuntimeError("owner broke")
+
+        async def failing() -> None:
+            await owner.close_requested.wait()
+            raise error
+
+        owner.task = asyncio.create_task(failing())
+
+        with pytest.raises(RuntimeError) as raised:
+            await owner.close()
+
+        assert raised.value is error
+
+    @pytest.mark.parametrize("owner_done", [True, False], ids=["owner-done", "owner-pending"])
+    async def test_a_failure_the_owner_task_raises_after_cancelling_ready_surfaces(
+        self, owner_done
+    ):
+        """Preservation: the owner cancels ``ready`` and its task then fails
+        with its own exception. That exception is raised from the setup, not a
+        generic ``ConnectionError``, and asyncio is left nothing to report."""
+        cfg = UpstreamServerConfig(prefix="srv", connect_timeout_seconds=5.0)
+        mgr = _make_manager(servers={"srv": cfg})
+        loop = asyncio.get_running_loop()
+        reported: list[dict] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        import weakref
+
+        owner_tasks: list[weakref.ref] = []
+        raised_ids: list[int] = []
+
+        async def broken_owner(_name, _cfg, owner) -> None:
+            owner_tasks.append(weakref.ref(asyncio.current_task()))
+            owner.ready.cancel()
+            if not owner_done:
+                await asyncio.sleep(0.01)
+            error = RuntimeError("owner broke")
+            raised_ids.append(id(error))
+            raise error
+
+        async def establish() -> str:
+            # Identity is checked here, while the owner task still holds the
+            # failure; only a verdict leaves this frame, so nothing keeps the
+            # failure, its traceback or the owner task alive.
+            try:
+                await mgr._establish_connection("srv", cfg)
+            except RuntimeError as exc:
+                return "the owner's own failure" if id(exc) in raised_ids else "another error"
+            return "returned"
+
+        try:
+            with patch.object(mgr, "_run_connection_owner", side_effect=broken_owner):
+                outcome = await establish()
+            gc.collect()
+            await asyncio.sleep(0)
+            # Collected while this handler is installed, so an unread failure
+            # would have been reported to it.
+            assert [ref() for ref in owner_tasks] == [None]
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert outcome == "the owner's own failure"
+        assert reported == []
+
+    @pytest.mark.parametrize("path", ["owner", "stack"])
+    async def test_a_pending_caller_cancellation_lands_after_closing_a_finished_unwind(
+        self, path
+    ):
+        """A close of an owner or unwind that is already done completes without
+        yielding, so a cancellation pending on the caller lands at its next
+        await, not inside the close. For the stack this is preservation (a
+        plain ``asyncio.wait`` join would break it). For the owner, the
+        ``shield`` join failed it too: the pending request set the caller's
+        count, so the owner's own cancellation was raised as the caller's."""
+        if path == "owner":
+            target = await _finished_owner(None)
+            close = target.close
+        else:
+            resources = _injected_resources(_gated(asyncio.Event()))
+            assert resources.stack is not None
+            resources.stack = contextlib.AsyncExitStack()  # an unwind with nothing to do
+            await ProxyManager._close_connection_resources(resources)
+            assert resources.stack_close is not None and resources.stack_close.done()
+
+            async def close() -> None:
+                await ProxyManager._close_connection_resources(resources)
+
+        closed = False
+
+        async def caller() -> None:
+            nonlocal closed
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await close()
+            closed = True
+            await asyncio.sleep(0)
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(caller())
+
+        assert closed
+
+    # ── a caller that leaves before the unwind ends ──
+
+    async def test_an_unwind_failing_after_its_caller_left_is_not_reported_raw(self):
+        """A caller cancelled while the unwind is still running never reads its
+        outcome. The failure, which can carry the upstream's credentials, must
+        not reach the loop's exception handler (#1082). With the ``shield``
+        join, 3.14.7 reported it as a shielded future's exception and 3.12.12
+        as never retrieved, at collection."""
+        loop = asyncio.get_running_loop()
+        reported: list[dict] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        try:
+            gate = asyncio.Event()
+            resources = _injected_resources(
+                _gated(gate, lambda: RuntimeError("close failed for https://user:secret@host/"))
+            )
+            caller = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+            await asyncio.sleep(0.05)
+            unwind = resources.stack_close
+            assert unwind is not None
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            assert not unwind.done()
+
+            gate.set()
+            await asyncio.wait({unwind})
+            # Not read here: ``exception()`` would itself mark it retrieved.
+            assert unwind.done() and not unwind.cancelled()
+            del unwind, resources, caller
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert reported == []
+
+    async def test_callers_that_leave_share_one_callback_and_a_waiter_still_gets_the_outcome(
+        self,
+    ):
+        from memtomem_stm.proxy import manager as manager_mod
+
+        calls: list[asyncio.Future] = []
+
+        def counting(future: asyncio.Future) -> None:
+            calls.append(future)
+
+        gate = asyncio.Event()
+        error = RuntimeError("close failed")
+        resources = _injected_resources(_gated(gate, lambda: error))
+        with patch.object(manager_mod, "_mark_outcome_retrieved", counting):
+            waiter = asyncio.create_task(ProxyManager._close_connection_resources(resources))
+            await asyncio.sleep(0.05)
+            leaving = [
+                asyncio.create_task(ProxyManager._close_connection_resources(resources))
+                for _ in range(3)
+            ]
+            await asyncio.sleep(0.05)
+            for task in leaving:
+                task.cancel()
+            await asyncio.wait(leaving)
+            assert all(task.cancelled() for task in leaving)
+
+            gate.set()
+            with pytest.raises(RuntimeError) as raised:
+                await asyncio.wait_for(waiter, 5)
+
+        assert raised.value is error
+        # One call from the waiter's own callback, one from the single callback
+        # the three callers that left share between them.
+        assert len(calls) == 2
+        assert all(future is resources.stack_close for future in calls)
+
+    async def test_a_caller_that_left_does_not_keep_its_context_alive(self):
+        import contextvars
+        import weakref
+
+        class Marker:
+            pass
+
+        var: contextvars.ContextVar[Marker | None] = contextvars.ContextVar(
+            "issue_1570_marker", default=None
+        )
+        gate = asyncio.Event()
+        resources = _injected_resources(_gated(gate))
+        assert resources.stack is not None
+        # Started here, so the unwind task holds this context, not a caller's.
+        resources.stack_close = asyncio.create_task(resources.stack.aclose())
+        refs: list[weakref.ref] = []
+
+        async def caller() -> None:
+            marker = Marker()
+            refs.append(weakref.ref(marker))
+            var.set(marker)
+            del marker
+            await ProxyManager._close_connection_resources(resources)
+
+        try:
+            callers = [asyncio.create_task(caller()) for _ in range(3)]
+            await asyncio.sleep(0.05)
+            for task in callers:
+                task.cancel()
+            await asyncio.wait(callers)
+            del callers, task
+            gc.collect()
+
+            assert len(refs) == 3
+            assert [ref() for ref in refs] == [None, None, None]
+            assert not resources.stack_close.done()
+        finally:
+            gate.set()
+            await asyncio.wait({resources.stack_close})
 
 
 # ── tool name overflow (#261 → exposure-time enforcement via #465) ──────
