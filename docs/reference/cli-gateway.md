@@ -92,8 +92,9 @@ running one that reloads into the same mismatch keeps its previous bundle
 snapshot only if it has one. With the
 proxy disabled, these warnings say the startup consequence applies once it is
 enabled. A bundle path whose `~user` cannot be resolved is not named as a
-publish target. Outside `strict` the path is only expanded for display, not
-checked. It does not validate the bundle's contents; `status` does when
+publish target. Under `review` and `explore`, naming the publish target adds
+no probe of the bundle path: it is only expanded for display. It does not
+validate the bundle's contents; `status` does when
 Toolgraph is enabled in bundle mode, the two profile fields match and the
 bundle path can be resolved and read.
 If the configuration cannot
