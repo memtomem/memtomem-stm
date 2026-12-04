@@ -10076,7 +10076,7 @@ class TestAddFromClientsPrune:
         self._stub_candidates(monkeypatch, candidates)
         asked: list[bool] = []
 
-        def confirm(_cands):
+        def confirm(_cands, _writable, _manual):
             asked.append(True)
             return False
 
@@ -10127,7 +10127,7 @@ class TestAddFromClientsPrune:
         )
 
         assert result.exit_code == 0, result.output
-        assert "mms does not write these configs" in result.output
+        assert "mms leaves these registrations in place" in result.output
         assert "~/.cursor/mcp.json" in result.output
 
     def test_prune_flag_shells_out_with_correct_scope_per_source(
@@ -14577,8 +14577,33 @@ class TestConfigWriteLock:
             # mutator); a non-opted-in command must keep text rendering.
             result = runner.invoke(cli, ["tune", "--apply", "--yes", "--json", *_cfg_args(config)])
         assert result.exit_code == 1
-        assert result.stdout.strip() == ""
-        assert "timed out" in result.output
+        assert result.stdout == ""
+        assert result.stderr.startswith("Error: ")
+        assert "timed out" in result.stderr
+
+    def test_tune_json_preview_neither_locks_nor_writes(
+        self, runner, config, monkeypatch, tmp_path, _hermetic_home
+    ):
+        """A ``tune --json`` preview skips the config lock and never saves, so it
+        cannot meet the lock or write failures docs/cli.md lists (#1605)."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        metrics_db = tmp_path / "metrics.db"
+        TestTune._seed_config(config, metrics_db)
+        TestTune._seed_metrics(metrics_db)
+        before = config.read_bytes()
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("a tune --json preview must not write the config")
+
+        monkeypatch.setattr(proxy_mod, "_save", refuse)
+        monkeypatch.setattr(proxy_mod, "_backup_config_snapshot", refuse)
+        with self._hold_lock(_hermetic_home):
+            result = runner.invoke(cli, ["tune", "--json", *_cfg_args(config)])
+        assert result.exit_code == 0, result.output
+        (change,) = json.loads(result.stdout)["changes"]
+        assert (change["tool"], change["recommended"]) == ("big_tool", "24000")
+        assert config.read_bytes() == before
 
     def test_read_and_dry_run_paths_skip_lock(self, runner, config, monkeypatch, _hermetic_home):
         """`surfacing NAME` (read), `prune --dry-run`, and `tune` without

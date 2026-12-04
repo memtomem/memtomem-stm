@@ -231,6 +231,23 @@ def test_config_lock_open_failure_exits_cleanly(sandbox, monkeypatch):
     assert json.loads(config.read_text(encoding="utf-8")) == CONFIG
 
 
+def test_tune_json_apply_lock_open_failure_is_plain_text(sandbox, monkeypatch):
+    """``tune`` is not opted into the JSON envelope: ``--json --apply`` takes the
+    lock before its usage check, and the failure stays a plain ``Error:`` (#1605)."""
+    config = _config(sandbox["home"])
+    _fail_lock_open(monkeypatch)
+    lock = Path.home() / ".memtomem" / ".stm_proxy.lock"
+
+    result = CliRunner().invoke(
+        cli, ["tune", "--json", "--apply", "--yes", "--config", str(config)]
+    )
+
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert result.stdout == ""
+    assert result.stderr == f"Error: cannot open the write lock {lock} (IsADirectoryError)\n"
+    assert json.loads(config.read_text(encoding="utf-8")) == CONFIG
+
+
 def test_mms_lock_open_failure_exits_cleanly(sandbox, monkeypatch):
     runner = CliRunner()
     _seed_routable_project(runner)
