@@ -79,6 +79,30 @@ and `graph_generation`, which appear only with `valid: true`; outside enabled
 bundle mode the report has no `valid` key. `explain` shows one qualified tool
 decision without calling the upstream.
 
+When the bundle path names a regular file, `status` also reports the provenance
+advisory the server logs at bundle adoption: signs that a user other than the
+one running the check (or root) could substitute the bundle — for example a
+symlink on the path that someone else could re-point, a bundle file writable by
+group or others, or a directory above it that lets others rename its entries
+or that someone else owns. Some findings are conservative: they name a
+possibility from mode and ownership bits, not a confirmed exposure. The bundle
+is unsigned, so whoever can replace it can change the Toolgraph eligibility
+decisions the proxy enforces. It is advisory only: a finding changes neither
+`valid` nor whether the server adopts the bundle. `status --json` carries it as
+`provenance_warnings`, independent of `valid`: absent outside enabled bundle
+mode and when the path does not resolve to a regular file; `null` on Windows, where it is not checked; otherwise a list
+of findings, where `[]` means none were reported, not that the bundle is safe.
+The check reads POSIX owner and mode bits only, so extended ACLs are not seen.
+The text output prints it as a `provenance (this path, now):` line. It is this
+command's own look at the path: its effective user, its working directory for a
+relative `bundle_path`, its `~user` lookup and the current symlink target and
+permissions. It is taken separately from the read behind `bundle_digest`, and a
+running server may have adopted a different file. The server's own findings are
+in its log: one warning when it adopts a bundle with findings, repeated only
+when the reported findings or their order change, or after the bundle state
+was retired or the server restarted, and nothing when there are none — so a
+quiet log is not a record of a check that came back empty.
+
 After `--apply`, `mode` reads the configuration the way the server starts and
 warns when `MEMTOMEM_STM_*` values override a field it wrote (the two profile
 fields or `toolgraph.enabled`, `source`, `bundle_path`). It then names no

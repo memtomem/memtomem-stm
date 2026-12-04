@@ -11,6 +11,20 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Added
+
+- `mms gateway status` now reports the Toolgraph bundle provenance advisory
+  that until now appeared only in the server log (issue #707): signs that a
+  user other than the one running it (or root) could substitute the bundle,
+  as the command sees the path. Some findings are conservative. It is
+  advisory and leaves `valid` unchanged; the check covers POSIX owner and mode
+  bits only and does not run on Windows.
+  **Behavior change**: in enabled bundle mode (`toolgraph.enabled` true and
+  `toolgraph.source` `bundle`) with a regular file at the bundle path,
+  `status --json` gains a `provenance_warnings` key (a list, or `null` on
+  Windows) and the text output gains a `provenance (this path, now):` line;
+  otherwise neither appears.
+
 ### Changed
 
 - A response with two or more text blocks that all carry the same
