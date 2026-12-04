@@ -325,7 +325,8 @@ def test_save_names_the_path_without_touching_the_filesystem_in_the_handler(sand
         monkeypatch.setattr(Path, "resolve", real_resolve)
 
     assert info.value.path == Path("relative.json")
-    assert "cannot write relative.json (PermissionError)" in info.value.raw_message
+    # The path is found unresolvable before the write is tried (#1716).
+    assert "cannot resolve relative.json (FileNotFoundError)" in info.value.raw_message
 
 
 def test_init_json_reports_a_failed_config_write_in_its_own_document(sandbox, monkeypatch):

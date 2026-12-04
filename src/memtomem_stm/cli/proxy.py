@@ -59,6 +59,7 @@ from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
 from memtomem_stm.cli._write_lock import (
     CONFIG_ENV_REJECTED,
+    ConfigPathRefused,
     ConfigWriteError,
     rejected_env_write_error,
     with_config_write_lock,
@@ -71,6 +72,7 @@ from memtomem_stm.cli.host_runtime import (
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
     ClaudeConfigUnknown,
+    claude_config_candidates,
     claude_global_config,
     claude_project_key,
     read_claude_global_config,
@@ -876,6 +878,7 @@ def _save(config_path: Path, data: dict[str, Any]) -> None:
         shown = shown.expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
         pass
+    _refuse_claude_config_path(config_path, shown=shown)
     try:
         payload = _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
     except RecursionError as exc:
@@ -1685,6 +1688,39 @@ _CWD_UNREADABLE = (
     "STM cannot read the current directory, so it cannot tell whether its .mcp.json is "
     "the proxy config; refusing to modify it, nothing was written"
 )
+
+
+def _refuse_claude_config_path(config_path: Path, *, shown: Path | None = None) -> None:
+    """Refuse a proxy-config write to a file Claude Code reads its config from (#1716).
+
+    Each candidate :func:`claude_config_candidates` names is compared with
+    :func:`_proxy_config_alias`, the rule the host-write refusals use (#1636),
+    so a symlink, a dangling symlink, a hard link or an absent file reaches
+    the same answer here as in ``atomic_write_text``. It fails closed as
+    those refusals do: an undecidable comparison refuses too. Raised before
+    anything is written; ``shown`` is the path the message names.
+
+    A proxy-config path that cannot itself be resolved fails here, as a write
+    failure naming that path: ``atomic_write_text`` would resolve it the same
+    way and fail, and stopping now keeps a validation probe from running
+    first, where "cannot tell" would blame a Claude Code file.
+    """
+    try:
+        config_path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigWriteError("resolve", config_path, exc) from exc
+    for candidate in claude_config_candidates():
+        verdict, reason = _proxy_config_alias(candidate, config_path)
+        if verdict == "no":
+            continue
+        if verdict == "yes":
+            why = f"it is {candidate}, a file Claude Code reads its config from"
+        else:
+            why = (
+                f"STM cannot tell whether it is {candidate}, a file Claude Code reads its "
+                f"config from ({reason})"
+            )
+        raise ConfigPathRefused(shown if shown is not None else config_path, why)
 
 
 def _registration_alias_error(
@@ -4735,6 +4771,9 @@ def add(
             _json_fail("add", "invalid_entry", msg, name=name)
         sys.exit(1)
 
+    # Before the probe, which can start the server: `_save` would refuse
+    # this path only after it ran (#1716).
+    _refuse_claude_config_path(path)
     tools_reachable: int | None = None
     if validate:
         if not as_json:
@@ -7573,6 +7612,9 @@ def _add_from_clients(
             info("Import cancelled.")
             return
 
+    # Before the probe, which can start the servers: `_save` would refuse
+    # this path only after it ran (#1716).
+    _refuse_claude_config_path(resolved)
     if validate:
         info("")
         info(f"Validating {len(imported)} server(s) (timeout={validate_timeout}s)...")
@@ -8154,6 +8196,9 @@ def init(
 
     # Before validation too: its failure lines say the config is being saved.
     _check_registration_policy_before_write(resolved, imported)
+    # Before the registration check below and the probe, which can start the
+    # servers; the more specific refusal when both apply (#1716).
+    _refuse_claude_config_path(resolved)
     # A registration the flags already fix is refused before the save, so a
     # plain rerun is not met by "config already exists" (#1648). After the
     # selection, which may still end the run with nothing saved. With no flag
@@ -8810,6 +8855,8 @@ def _backup_config_snapshot(resolved: Path, original_text: str) -> Path:
     as ``_save``. Restore is a plain ``cp`` back over the config; a running
     proxy hot-reloads it.
     """
+    # No backup slot beside a file the write would refuse (#1716).
+    _refuse_claude_config_path(resolved)
     stamp = utc_now_iso().replace("-", "").replace(":", "")
     base = resolved.parent / f"{resolved.name}.bak-{stamp}"
     i = 0
@@ -9366,6 +9413,11 @@ def prune(
         click.echo("")
         click.echo(f"{_ok('Dry run:')} no writes performed.")
         return
+
+    if planned:
+        # The host removals and the backup-log append come before the save
+        # that would refuse this path (#1716).
+        _refuse_claude_config_path(resolved)
 
     if not planned and not as_json:
         # Nothing here is this run's to write, so there is no consent to ask
@@ -10550,6 +10602,11 @@ def eject(
         if as_json:
             _echo_json(_eject_json_payload([], []))
         sys.exit(1)
+
+    if not keep:
+        # The host writes come before the save that would refuse this path
+        # (#1716). `--keep` writes no proxy config.
+        _refuse_claude_config_path(resolved)
 
     if assume_yes:
         proceed = True
