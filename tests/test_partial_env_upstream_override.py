@@ -415,10 +415,11 @@ class TestCompletionSourceIsInert:
         assert caught.value.errors()[0]["loc"] == ("proxy", "upstream_servers", "fake", "prefix")
 
     def test_an_invalid_file_entry_is_not_merged_in(self, tmp_path, monkeypatch):
-        """The gate that keeps the completion from breaking a working config:
-        the file's entry is emitted only when the COMPLETED server validates,
-        so a file field invalid by itself cannot fail a construction that
-        succeeded before. The file's `args` here is not a list."""
+        """The file's entry is emitted only when the COMPLETED server
+        validates, so an invalid top-level file field cannot fail a
+        construction the environment completes alone. (A nested one can: see
+        ``TestEligibilityIsOneLevelDeep``.) The file's `args` here is not a
+        list."""
         path = write_config(tmp_path, {"fake": {"prefix": "fk", "args": 7}})
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__PREFIX", "ev")
@@ -532,6 +533,104 @@ class TestCompletionSourceIsInert:
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CACHE__ENABLED", "false")
 
         assert STMConfig().proxy.upstream_servers == {}
+
+
+class TestEligibilityIsOneLevelDeep:
+    """The completion's check replaces a nested block whole, where the real
+    layering merges it key by key (#1603). Each nested-block case here would
+    come out differently with a deep-merge check, which is why the docs state
+    the condition and the check stays shallow."""
+
+    ORIGIN = {"source": {"kind": "k"}}
+
+    @staticmethod
+    def _env(monkeypatch, path, **fields):
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
+        for field, value in fields.items():
+            monkeypatch.setenv(f"MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__{field}", value)
+
+    @staticmethod
+    def _locs(caught):
+        errors = caught.value.errors()
+        assert all(e["loc"][:3] == ("proxy", "upstream_servers", "gh") for e in errors), errors
+        return sorted((e["loc"][3:], e["type"]) for e in errors)
+
+    def test_a_nested_override_alone_gets_the_file_entry_refused(self, tmp_path, monkeypatch):
+        """The docs' `origin` example: the variable's `origin` has no
+        `source`, so the check refuses the file's entry, which has one."""
+        path = write_config(tmp_path, {"gh": {"prefix": "gh", "origin": self.ORIGIN}})
+        self._env(monkeypatch, path, ORIGIN__IMPORTED_AT="2026-01-01T00:00:00Z")
+
+        with pytest.raises(ValidationError) as caught:
+            STMConfig()
+
+        assert self._locs(caught) == [
+            (("origin", "source"), "missing"),
+            (("prefix",), "missing"),
+        ]
+
+    def test_the_refusal_holds_even_when_the_env_gives_the_prefix(self, tmp_path, monkeypatch):
+        path = write_config(tmp_path, {"gh": {"prefix": "gh", "origin": self.ORIGIN}})
+        self._env(monkeypatch, path, PREFIX="gh", ORIGIN__IMPORTED_AT="2026-01-01T00:00:00Z")
+
+        with pytest.raises(ValidationError) as caught:
+            STMConfig()
+
+        assert self._locs(caught) == [(("origin", "source"), "missing")]
+
+    def test_an_accepted_entry_can_fail_on_a_nested_value_the_env_hid(self, tmp_path, monkeypatch):
+        """The env's `selective` block hides the file's invalid `json_depth`
+        from the check, so the entry is supplied and the real layering then
+        fails on it, although the environment alone would build."""
+        path = write_config(tmp_path, {"gh": {"prefix": "gh", "selective": {"json_depth": 0}}})
+        self._env(monkeypatch, path, PREFIX="gh", SELECTIVE__MAX_PENDING="5")
+
+        with pytest.raises(ValidationError) as caught:
+            STMConfig()
+
+        assert self._locs(caught) == [(("selective", "json_depth"), "greater_than")]
+
+        write_config(tmp_path, {"gh": {"prefix": "gh"}})
+        assert STMConfig().proxy.upstream_servers["gh"].selective.max_pending == 5
+
+    @pytest.mark.parametrize("repair", ["init", "dotenv"])
+    def test_a_higher_precedence_repair_keeps_the_file_prefix(self, tmp_path, monkeypatch, repair):
+        """Why the check is not a deep merge: it does not see init kwargs or a
+        dotenv file, which here replace the file's invalid `json_depth`. A deep
+        check would refuse the entry and lose the file's `prefix`."""
+        path = write_config(tmp_path, {"gh": {"prefix": "gh", "selective": {"json_depth": 0}}})
+        self._env(monkeypatch, path, SELECTIVE__MAX_PENDING="5")
+        if repair == "init":
+            config = STMConfig(proxy={"upstream_servers": {"gh": {"selective": {"json_depth": 7}}}})
+        else:
+            dotenv = tmp_path / ".env"
+            dotenv.write_text(
+                "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__SELECTIVE__JSON_DEPTH=7\n",
+                encoding="utf-8",
+            )
+            config = STMConfig(_env_file=str(dotenv))
+
+        server = config.proxy.upstream_servers["gh"]
+        assert server.prefix == "gh"
+        assert (server.selective.json_depth, server.selective.max_pending) == (7, 5)
+
+    def test_each_server_is_judged_on_its_own(self, tmp_path, monkeypatch):
+        """A refused entry does not keep a sibling's eligible entry out."""
+        path = write_config(
+            tmp_path,
+            {
+                "bad": {"prefix": "bad", "command": "file-bad", "args": 7},
+                "good": {"prefix": "good", "command": "file-good"},
+            },
+        )
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__BAD__PREFIX", "bad")
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GOOD__COMMAND", "env-good")
+
+        servers = STMConfig().proxy.upstream_servers
+
+        assert (servers["bad"].prefix, servers["bad"].command) == ("bad", "")
+        assert (servers["good"].prefix, servers["good"].command) == ("good", "env-good")
 
 
 class TestCliConfigPathInjection:

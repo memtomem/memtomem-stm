@@ -3147,21 +3147,26 @@ def _resolve_config_path_for_completion(
 def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, Any]) -> bool:
     """Whether the file's entry, with the environment's fields on top, stands up.
 
-    The gate that keeps the completion incapable of breaking a config that
-    worked. Emitting the file's entry can only help when the result VALIDATES;
-    when it does not — a file field that is invalid on its own, an entry a
-    higher-precedence source was already completing — contributing nothing
-    leaves exactly the outcome the operator had before this source existed,
-    including the identity of the error they were already getting.
+    The gate on what the completion supplies for one server. When the combined
+    entry does not validate — a file field that is invalid on its own, an entry
+    a higher-precedence source was already completing — the source supplies no
+    file fields for that server, so its outcome is what it would be without
+    them. Other servers' entries are judged on their own.
 
     Asking whether the *environment's* fragment validates alone would be the
     wrong question in both directions: it says "skip" for a per-field override
     of an optional field, where the file has everything else to give
-    (``…__GH__PREFIX`` over a file-declared server), and it says "complete" for
+    (``…__GH__COMMAND`` over a file-declared server), and it says "complete" for
     a fragment that a broken file entry then fails.
 
-    The merge is the shallow approximation of what ``deep_update`` does one
-    level down; it decides eligibility only, and the real layering is settings'.
+    The merge is shallow: an environment block replaces the file's block whole,
+    where the real layering (settings' ``deep_update``) merges it key by key.
+    It decides eligibility only. So an entry it accepts can still fail the real
+    layering on an invalid nested value the environment's block hid from it,
+    and an entry it rejects for a nested block the environment left incomplete
+    could have been completed. A deep merge is not a drop-in fix: this check
+    does not see higher-precedence sources such as init kwargs or a dotenv
+    file, and would refuse an entry whose invalid nested value they replace.
     """
     try:
         UpstreamServerConfig.model_validate({**file_entry, **env_entry})

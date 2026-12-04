@@ -30,6 +30,19 @@ verbatim — `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS='{"GH": {"command": "…"}}'`
 A name that matches no server in the file declares a new one, which must then
 carry every required field itself, `PREFIX` included.
 
+When the settings are built (`STMConfig()`), the file supplies those fields
+only if its entry, with each top-level field the variables set replacing the
+file's, validates as a server. Otherwise the file supplies nothing to that
+server, and the other sources must make a valid server without it. Take an
+otherwise valid `gh` entry, `prefix` included, whose only invalid field is
+`connect_timeout_seconds: Infinity`: overriding only `…__GH__COMMAND` fails
+with `prefix` missing, and adding a positive, finite
+`…__GH__CONNECT_TIMEOUT_SECONDS`, such as `47`, completes it from the file
+again. A nested block is replaced whole by this check, not merged key by key.
+Take instead a valid `gh` entry whose `origin` block has a `source`:
+overriding only `…__GH__ORIGIN__IMPORTED_AT` gets the file's entry refused,
+because the variable's `origin` block has no `source`.
+
 Defaults below are model defaults before config-file or environment overlays.
 Paths containing `~` are expanded at their use sites. Never paste configured
 secret values into issue reports.
