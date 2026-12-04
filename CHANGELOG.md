@@ -41,6 +41,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- An interactive fresh `mms init` (no `--client` or `--mcp`) whose `--config`
+  is already `./.mcp.json` — the same path, or one existing file — now asks
+  which client to register before it saves the proxy config, and choosing
+  "Generate .mcp.json" while that still holds is refused before `init` writes
+  either file, so a plain rerun is not met by a config `init` itself saved
+  (issue #1714).
+  The prompt comes after the validate confirm and the probe, so scripted
+  answers are read in the same order as before; "Saving config anyway" after
+  a failed probe is printed only once the choice lets the save go ahead. When
+  `./.mcp.json` is not proven to be the proxy config (including an alias only
+  a save could reveal), and under `--json`, nothing changes.
 - `mms prune` and import-time `--prune` no longer plan a row whose writer
   would edit the proxy config (issue #1715). A Claude Desktop config or
   project `.mcp.json` that is the file `--config` names was listed as a

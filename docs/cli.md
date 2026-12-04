@@ -124,7 +124,7 @@ Options:
                             'ko' sets the calibrated Korean budget preset.
 ```
 
-Interactive wizard for the first-time setup. It first looks for servers in existing MCP client configs and imports the ones you pick — several are allowed; project-local entries are offered only with `--allow-project-configs`. Picking none exits without writing a config. If no entry is eligible (this can happen even when client config files exist), it prompts for one upstream server (name, prefix, transport, command/URL). `--demo` skips discovery and configures the bundled read-only demo server. Either way it optionally probes connectivity, writes the config, then offers a 3-way MCP-client registration prompt:
+Interactive wizard for the first-time setup. It first looks for servers in existing MCP client configs and imports the ones you pick — several are allowed; project-local entries are offered only with `--allow-project-configs`. Picking none exits without writing a config. If no entry is eligible (this can happen even when client config files exist), it prompts for one upstream server (name, prefix, transport, command/URL). `--demo` skips discovery and configures the bundled read-only demo server. Either way it optionally probes connectivity, writes the config, then offers a 3-way MCP-client registration prompt. In an interactive setup where `./.mcp.json` is already the proxy config (the same path, or one existing file), the prompt comes after the probe but before the config is written, and choosing **Generate `.mcp.json`** while that still holds is refused before `init` writes either file; the answers are still read in the same order:
 
 1. **Add to Claude Code** — shells out to `claude mcp add` for you.
 2. **Generate `.mcp.json`** — writes a project-scoped snippet in the current directory, then prints per-client paste targets for Cursor, Windsurf, Claude Desktop (OS-appropriate path), and Gemini CLI.
@@ -147,7 +147,7 @@ to inspect the current state. No path silently clobbers existing configuration.
 
 It only seeds the initial value; edit `cache.default_ttl_seconds` (or per-tool/per-server `cache_ttl_seconds`) later — see [caching](caching.md).
 
-Validation is **advisory**: probe failures are reported as warnings but the config is still written. That way a flaky network or a cold upstream doesn't block setup; re-run `mms health` later once things are up.
+Validation is **advisory**: probe failures are reported as warnings, and a failed probe alone does not stop the config from being written. That way a flaky network or a cold upstream doesn't block setup; re-run `mms health` later once things are up.
 
 When you import servers that were already directly registered in a source MCP client (`~/.claude.json`, `.mcp.json`, Claude Desktop, Cursor), `init` leaves the direct registrations in place by default — source-client configs are read-only unless you opt in. Pass `--prune-originals` to collapse the dual-path in the same session for the sources `mms` can write; on a TTY you instead get a single y/N prompt (default No). A Cursor registration is never collapsed: `mms` writes no Cursor config, so it is reported with the edit to make and the dual path stays until you make it. Skipped the prompt or didn't pass the flag? Run [`prune`](#prune) afterwards to clean up without re-running the wizard.
 

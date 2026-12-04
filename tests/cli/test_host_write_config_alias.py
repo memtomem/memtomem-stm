@@ -805,14 +805,195 @@ def test_fresh_init_with_claude_config_unknown_is_refused_before_saving(home, fa
     assert fake_claude.calls == []
 
 
+_CLIENT_PROMPT = "Register memtomem-stm with an MCP client?"
+_SAVED = "Saved to:"
+
+
+def _asked_before_saving(output: str) -> bool:
+    assert _CLIENT_PROMPT in output, output
+    return _SAVED not in output or output.index(_CLIENT_PROMPT) < output.index(_SAVED)
+
+
 def test_fresh_interactive_init_answering_skip_still_saves(home):
-    # Regression control: the client is chosen after the save, and "skip"
-    # writes no host config, so nothing may be refused ahead of it.
+    # ./.mcp.json is the proxy config, so the client is asked before the
+    # save (#1714); "skip" writes no host config and the save goes ahead.
     config = home / "proj" / ".mcp.json"
     result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="3\n")
     assert result.exit_code == 0, result.output
     assert "connect your MCP client to memtomem-stm" in result.output  # the skip branch
     assert config.exists()
+    assert _asked_before_saving(result.output), result.output
+
+
+def test_fresh_interactive_init_choosing_json_into_the_config_saves_nothing(home):
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="2\n")
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert _SAVED not in result.output
+    assert not config.exists()
+
+
+_VALIDATING_INIT = ["init", "--demo", "--lang", "en"]
+
+
+@pytest.mark.parametrize(("answer", "saved"), [("3", True), ("2", False)])
+def test_fresh_interactive_init_reads_the_validate_answer_first(home, answer, saved):
+    # The answers come in the order they always did, validate confirm first
+    # (#758): "n" declines the probe, the next line picks the client.
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(
+        cli, [*_VALIDATING_INIT, "--config", str(config)], input=f"n\n{answer}\n"
+    )
+    assert result.exit_code == (0 if saved else 1), result.output
+    assert "Validating" not in result.output
+    assert config.exists() is saved
+
+
+def _failing_probes(monkeypatch, effect=None) -> None:
+    from memtomem_stm.proxy.staged_status import ProbeStage, StagedProbeResult
+
+    async def probe(servers, _timeout):  # noqa: ANN001, ANN202
+        if effect is not None:
+            effect()
+        return {n: StagedProbeResult(stage=ProbeStage.CONFIGURED, error="boom") for n in servers}
+
+    monkeypatch.setattr(proxy_module, "_probe_servers", probe)
+
+
+@pytest.mark.parametrize(("answer", "saved"), [("3", True), ("2", False)])
+def test_a_failed_probe_says_saving_anyway_only_when_it_saves(home, monkeypatch, answer, saved):
+    _failing_probes(monkeypatch)
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(
+        cli, [*_VALIDATING_INIT, "--config", str(config)], input=f"y\n{answer}\n"
+    )
+    assert result.exit_code == (0 if saved else 1), result.output
+    output = result.output
+    assert "probe failed" in output
+    assert ("Saving config anyway" in output) is saved
+    assert config.exists() is saved
+    if saved:
+        marks = ["probe failed", _CLIENT_PROMPT, "Saving config anyway", _SAVED]
+        positions = [output.index(mark) for mark in marks]
+        assert positions == sorted(positions), output
+
+
+@needs_symlink
+def test_an_alias_a_probe_makes_is_asked_before_saving(home, monkeypatch):
+    # The gate is read after the probe, which runs servers in the cwd.
+    config = home / "stm_proxy.json"
+    link = home / "proj" / ".mcp.json"
+    _failing_probes(monkeypatch, lambda: link.symlink_to(config))
+    result = CliRunner().invoke(cli, [*_VALIDATING_INIT, "--config", str(config)], input="y\n2\n")
+    assert result.exit_code == 1, result.output
+    assert ALIAS in result.output
+    assert not config.exists()
+
+
+@needs_symlink
+def test_a_claude_config_alias_a_probe_makes_asks_nothing_more(home, monkeypatch):
+    # Claude Code's config as the proxy config is refused by the save whatever
+    # the client, so it does not open the client prompt early.
+    config = home / "stm_proxy.json"
+    _failing_probes(monkeypatch, lambda: (home / ".claude.json").symlink_to(config))
+    result = CliRunner().invoke(cli, [*_VALIDATING_INIT, "--config", str(config)], input="y\n")
+    assert result.exit_code == 1, result.output
+    assert _CLIENT_PROMPT not in result.output
+    assert CLAUDE_CONFIG_PATH in result.output
+    assert not config.exists()
+
+
+@needs_symlink
+def test_an_alias_a_probe_removes_keeps_todays_order(home, monkeypatch):
+    config = home / "stm_proxy.json"
+    link = home / "proj" / ".mcp.json"
+    link.symlink_to(config)
+    _failing_probes(monkeypatch, link.unlink)
+    result = CliRunner().invoke(cli, [*_VALIDATING_INIT, "--config", str(config)], input="y\n3\n")
+    assert result.exit_code == 0, result.output
+    assert not _asked_before_saving(result.output), result.output
+
+
+def test_fresh_interactive_init_keeps_the_keep_or_replace_prompt(home, fake_claude):
+    fake_claude.rc["get"] = 0  # already registered
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="1\n1\n")
+    assert result.exit_code == 0, result.output
+    assert "[2] Replace (remove + re-add)" in result.output
+    assert "Kept existing registration." in result.output
+    assert fake_claude.verbs() == ["get"], fake_claude.calls
+    assert config.exists()
+
+
+def test_fresh_interactive_init_registers_claude_when_its_config_is_distinct(home, fake_claude):
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="1\n")
+    assert result.exit_code == 0, result.output
+    assert fake_claude.verbs() == ["get", "add"], fake_claude.calls
+    assert config.exists()
+
+
+def test_fresh_interactive_init_claude_with_its_config_unknown_still_saves(home, fake_claude):
+    # Only the chosen destination's proven alias refuses before the save; an
+    # unknown Claude Code config is refused after it, as before (#1714).
+    _legacy_claude_config(home)
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="1\n")
+    assert result.exit_code == 1, result.output
+    assert "STM cannot tell which file Claude Code reads its config from" in result.output
+    assert config.exists()
+    assert fake_claude.calls == []
+
+
+@needs_symlink
+def test_an_alias_gone_while_the_client_prompt_is_open_is_not_refused(home, monkeypatch):
+    config = home / "stm_proxy.json"
+    link = home / "proj" / ".mcp.json"
+    link.symlink_to(config)  # dangling: the config does not exist yet
+
+    def answer_json() -> int:
+        assert not config.exists()  # asked before the save
+        link.unlink()
+        return 2
+
+    monkeypatch.setattr(proxy_module, "_prompt_mcp_choice", answer_json)
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert config.exists()
+    assert not link.is_symlink()
+    assert "memtomem-stm" in json.loads(link.read_text())["mcpServers"]
+
+
+@pytest.mark.parametrize(("name", "saved"), [(".mcp.json", False), ("stm_proxy.json", True)])
+def test_eof_at_the_client_prompt(home, name, saved):
+    # Aliased: the prompt comes before the save, so EOF there saves nothing.
+    config = home / "proj" / name if name == ".mcp.json" else home / name
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="")
+    assert result.exit_code == 1, result.output
+    assert _CLIENT_PROMPT in result.output
+    assert "Aborted!" in result.output
+    assert config.exists() is saved
+
+
+def test_fresh_init_json_mode_on_an_aliased_path_skips_and_saves(home):
+    config = home / "proj" / ".mcp.json"
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--json", "--config", str(config)], input="")
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["client"] == "skip", document
+    assert config.exists()
+
+
+@pytest.mark.parametrize("config_name", ["stm_proxy.json", "proj/.MCP.JSON"])
+def test_fresh_interactive_init_saves_first_when_no_destination_is_proven(home, config_name):
+    # Control (#758): no proven alias, today's order — save, then ask. An
+    # absent case variant is one file only on some filesystems, so it is not
+    # proof before the save.
+    config = home / config_name
+    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="3\n")
+    assert result.exit_code == 0, result.output
+    assert not _asked_before_saving(result.output), result.output
 
 
 def test_fresh_init_selecting_no_server_is_not_refused(home, monkeypatch):
