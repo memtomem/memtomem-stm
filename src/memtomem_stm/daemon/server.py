@@ -399,8 +399,10 @@ class DaemonServer:
                 # the teardown's budget runs out first (#996, #1695).
                 await close_store_on_worker(self._tracker.close)
             except Exception as exc:
-                # The summary, not the traceback: the close's own exception
-                # reaches here (#1695), and its message can quote a path.
+                # The summary, not the traceback: a close that failed in time
+                # with an Exception reaches here (#1695), and its message can
+                # quote a path. Any other BaseException from the close is
+                # logged by store_io (#1713).
                 log_close_failure(logger, logging.DEBUG, "tracker close failed: %s", exc)
         if self._adapter is not None:
             await self._stop_adapter()
