@@ -615,6 +615,12 @@ def _unreachable_parent_step(expanded: Path) -> OSError | None:
     spliced in, the way ``resolve()`` follows it; any other refusal of a link
     (``ELOOP``, ``EACCES``) is the OS's answer, returned as is.
 
+    From ``_cli_config_reading`` only ``FileNotFoundError`` and
+    ``NotADirectoryError`` come back: the OS walks a path left to right, so
+    when it answers ENOENT or ENOTDIR for the whole spelling no prefix can
+    answer EACCES or ELOOP (those already fail ``_examine_config_path``). The
+    other branches guard a direct call and a path that changes mid-walk.
+
     Always ``None`` on Windows: Win32 normalizes ``..`` lexically before it
     looks anything up, so ``resolve()`` already reads such a spelling as the OS
     does, and a stat of ``missing\\sub\\..`` would refuse a file ``init``
