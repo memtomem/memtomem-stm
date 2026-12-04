@@ -358,15 +358,29 @@ def _seed_desktop_row(config: Path) -> None:
     config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 
 
-def _assert_prune_refused(config: Path, home: Path, before: bytes) -> None:
-    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
+def _prune_json(config: Path, *flags: str):
+    return CliRunner().invoke(cli, ["prune", "--all", *flags, "--json", "--config", str(config)])
+
+
+def _assert_prune_held(config: Path, home: Path, before: bytes, source: str) -> None:
+    """The aliased row is a manual row with the alias step, in the plan and the run (#1715).
+
+    Not "edit the Desktop config": that file is the proxy config (#1636). And
+    not planned: the real run would refuse it, so the preview must not list it.
+    """
+    preview = _prune_json(config, "--dry-run")
+    assert preview.exit_code == 0, preview.output
+    plan = json.loads(preview.stdout)
+    assert plan["planned"] == [], plan
+    [held] = plan["manual"]
+    assert (held["name"], held["source"]) == ("sv", source), held
+    assert "give the two separate files" in held["hint"], held
+    result = _prune_json(config, "--yes")
+    assert result.exit_code == 0, result.output
     document = json.loads(result.stdout)
-    assert document["pruned"] == [], result.output
-    [row] = document["failed"]
-    assert ALIAS in row["error"], result.output
-    # Not "edit the Desktop config": that file is the proxy config (#1636).
-    assert "give the two separate files" in row["hint"], row["hint"]
-    assert result.exit_code == 1, result.output
+    assert document["ok"] is True, document
+    assert document["pruned"] == [] and document["failed"] == [], document
+    assert document["manual"] == [held], document
     assert config.read_bytes() == before
     assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
 
@@ -391,15 +405,17 @@ def test_prune_text_mode_does_not_tell_the_user_to_edit_the_proxy_config(config,
     _seed_desktop_row(config)
     monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
     result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--config", str(config)])
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 0, result.output
+    assert "(manual)" in result.output
     assert "give the two separate files" in result.output
     assert "remove 'sv' under mcpServers" not in result.output
+    assert "remove the (manual) rows by hand" not in result.output
 
 
 def test_prune_from_a_desktop_config_that_is_the_proxy_config_is_refused(config, home, monkeypatch):
     _seed_desktop_row(config)
     monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
-    _assert_prune_refused(config, home, config.read_bytes())
+    _assert_prune_held(config, home, config.read_bytes(), "Claude Desktop")
 
 
 @needs_symlink
@@ -411,7 +427,7 @@ def test_prune_from_a_desktop_config_symlinked_to_the_proxy_config_is_refused(
     desktop.parent.mkdir()
     desktop.symlink_to(config)
     monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: desktop)
-    _assert_prune_refused(config, home, config.read_bytes())
+    _assert_prune_held(config, home, config.read_bytes(), "Claude Desktop")
 
 
 # --------------------------------------------- routes the earlier tests missed
@@ -562,18 +578,29 @@ CLAUDE_CONFIG_PATH = "a file Claude Code reads its config from"
 def test_prune_from_a_project_mcp_json_that_is_the_proxy_config_is_refused(home, fake_claude):
     config = _prune_config(home, "project")
     before = config.read_bytes()
-    _assert_prune_refused(config, home, before)
+    _assert_prune_held(config, home, before, ".mcp.json (project)")
     assert "remove" not in fake_claude.verbs(), fake_claude.calls
 
 
-@pytest.mark.parametrize("scope", ["user", "local"])
+@pytest.mark.parametrize(
+    ("scope", "source"), [("user", "Claude Code (user)"), ("local", "Claude Code (project)")]
+)
 def test_prune_with_claude_codes_config_as_the_proxy_config_is_refused_before_any_write(
-    home, fake_claude, scope
+    home, fake_claude, scope, source
 ):
     # The proxy config is Claude Code's own config, which STM refuses to
     # write at all (#1716): refused before the host removal, not per row.
     config = _prune_config(home, scope)
     before = config.read_bytes()
+    # The preview classifies the row: without this, the refusal below passes
+    # whether or not these scopes are held as manual (#1715).
+    preview = _prune_json(config, "--dry-run")
+    assert preview.exit_code == 0, preview.output
+    plan = json.loads(preview.stdout)
+    assert plan["planned"] == [], plan
+    [held] = plan["manual"]
+    assert held["source"] == source, held
+    assert "give the two separate files" in held["hint"], held
     result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
     assert result.exit_code == 1, result.output
     document = json.loads(result.stdout)
@@ -1179,3 +1206,274 @@ def test_eject_planning_in_a_deleted_cwd_refuses_the_entry_not_the_run(home, mon
     [row] = json.loads(result.stdout)["plan"]
     assert "cannot tell whether" in row["error"], row
     assert config.read_bytes() == before
+
+
+# ------------------------------- prune plans a held row as manual (#1715)
+
+_HOST_ONLY = {"command": "echo", "args": ["hv"]}
+
+
+def _seed_desktop_servers(config: Path, **servers: dict) -> None:
+    doc = json.loads(config.read_text())
+    doc["mcpServers"] = servers
+    config.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _retarget_desktop_after_the_split(monkeypatch, to: Path) -> None:
+    # The Desktop config names another file once the plan split has returned:
+    # it was retargeted between planning and the rendering or the writer.
+    real = proxy_module._prune_targets
+
+    def split_then_retarget(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        result = real(*args, **kwargs)
+        monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: to)
+        return result
+
+    monkeypatch.setattr(proxy_module, "_prune_targets", split_then_retarget)
+
+
+def _still_registered_block(output: str) -> str:
+    marker = "remove the direct registrations:"
+    assert marker in output, output
+    return output.split(marker, 1)[1]
+
+
+def _manual_block(output: str) -> str:
+    marker = "(manual) — mms leaves these registrations in place; the step for each:"
+    assert marker in output, output
+    return output.split(marker, 1)[1]
+
+
+def _manual_lines(output: str) -> list[str]:
+    lines = []
+    for line in _manual_block(output).splitlines()[1:]:
+        if not line.startswith("    "):
+            break
+        lines.append(line.strip())
+    return lines
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_a_held_rows_step_does_not_follow_a_retargeted_desktop_config(
+    config, home, monkeypatch, as_json
+):
+    _seed_desktop_row(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    other = home / "other_desktop.json"
+    other.write_text(json.dumps({"mcpServers": {"sv": {"command": "other"}}}), encoding="utf-8")
+    _retarget_desktop_after_the_split(monkeypatch, other)
+    flags = ["--json"] if as_json else []
+    result = CliRunner().invoke(
+        cli, ["prune", "--all", "--dry-run", *flags, "--config", str(config)]
+    )
+    assert result.exit_code == 0, result.output
+    if as_json:
+        [held] = json.loads(result.stdout)["manual"]
+        hint = held["hint"]
+    else:
+        [hint] = _manual_lines(result.output)
+    assert "give the two separate files" in hint, hint
+    assert "remove 'sv' under mcpServers" not in result.output
+
+
+def test_an_import_held_rows_step_does_not_follow_a_retargeted_desktop_config(
+    config, home, monkeypatch
+):
+    # A name only the host has, so `add` imports it and reaches the split.
+    _seed_desktop_servers(config, hv=_HOST_ONLY)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    other = home / "other_desktop.json"
+    other.write_text(json.dumps({"mcpServers": {"hv": {"command": "other"}}}), encoding="utf-8")
+    other_before = other.read_bytes()
+    _retarget_desktop_after_the_split(monkeypatch, other)
+    result = CliRunner().invoke(
+        cli, ["add", "--from-clients", "--all", "--prune", "--config", str(config)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "hv" in _upstreams(config)  # the import itself ran
+    block = _still_registered_block(result.output)
+    assert "give the two separate files" in block, block
+    assert "remove 'hv' under mcpServers" not in block, block
+    assert other.read_bytes() == other_before
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_prune_imported_candidates_without_an_allowlist_holds_the_aliased_row(
+    config, home, monkeypatch
+):
+    # Both production callers pass the allowlist; the default path classifies
+    # through the same split.
+    _seed_desktop_row(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    dual = proxy_module._find_dual_registered(_upstreams(config), Path.cwd())
+    assert [c.name for c in dual] == ["sv"]
+    outcome = proxy_module._prune_imported_candidates(
+        dual, pruned_at="2026-12-04T00:00:00Z", proxy_config=config
+    )
+    assert outcome == ([], [])
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_prune_mixed_plan_removes_the_writable_row_and_holds_the_aliased_one(
+    config, home, monkeypatch, fake_claude
+):
+    _seed_desktop_row(config)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert ["claude", "mcp", "remove", "sv", "-s", "user"] in fake_claude.calls
+    [line] = _manual_lines(result.output)
+    assert line.startswith("# 'sv' (Claude Desktop): "), line
+    assert "give the two separate files" in line, line
+    assert "sv" in json.loads(config.read_text())["mcpServers"]
+
+
+def test_import_prune_reports_each_held_row_by_name_and_source(
+    config, home, monkeypatch, fake_claude
+):
+    # Two held Desktop rows beside a writable Claude Code row: after the real
+    # prune, each held row is named, not printed as two identical alias lines.
+    hw = {"command": "echo", "args": ["hw"]}
+    _seed_desktop_servers(config, hv=_HOST_ONLY, hw=hw)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"hv": _HOST_ONLY}}), encoding="utf-8"
+    )
+    result = CliRunner().invoke(
+        cli, ["add", "--from-clients", "--all", "--prune", "--config", str(config)]
+    )
+    assert result.exit_code == 0, result.output
+    assert ["claude", "mcp", "remove", "hv", "-s", "user"] in fake_claude.calls
+    lines = _manual_lines(result.output)
+    assert [line.split(":", 1)[0] for line in lines] == [
+        "# 'hv' (Claude Desktop)",
+        "# 'hw' (Claude Desktop)",
+    ], lines
+    assert all("give the two separate files" in line for line in lines), lines
+    origin = _upstreams(config)["hv"]["origin"]
+    rows = [origin["source"], *(origin.get("duplicates") or [])]
+    assert {row["kind"]: bool(row.get("pruned")) for row in rows} == {
+        "claude-user": True,
+        "claude-desktop": False,
+    }, rows
+
+
+def test_add_from_clients_prune_json_lists_the_aliased_row_as_manual(config, home, monkeypatch):
+    _seed_desktop_servers(config, hv=_HOST_ONLY)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    # Retargeted once the split has returned: a serializer that worked the
+    # hint out again would name the other file's entry.
+    other = home / "other_desktop.json"
+    other.write_text(json.dumps({"mcpServers": {"hv": {"command": "other"}}}), encoding="utf-8")
+    _retarget_desktop_after_the_split(monkeypatch, other)
+    result = CliRunner().invoke(
+        cli, ["add", "--from-clients", "--all", "--prune", "--json", "--config", str(config)]
+    )
+    assert result.exit_code == 0, result.output
+    prune = json.loads(result.stdout)["prune"]
+    assert prune["pruned"] == [] and prune["failed"] == [], prune
+    [held] = prune["manual"]
+    assert (held["name"], held["source"]) == ("hv", "Claude Desktop"), held
+    assert ALIAS in held["hint"] and "give the two separate files" in held["hint"], held
+    assert "hv" in json.loads(config.read_text())["mcpServers"]
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+def test_the_confirm_prompt_marks_the_aliased_row_manual(config, home, monkeypatch, fake_claude):
+    _seed_desktop_servers(config, hv=_HOST_ONLY)
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: config)
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"hv": _HOST_ONLY}}), encoding="utf-8"
+    )
+    # Retargeted at a distinct file once the split has returned: a prompt that
+    # split again would list the Desktop row as a removal.
+    other = home / "other_desktop.json"
+    other.write_text(json.dumps({"mcpServers": {"hv": _HOST_ONLY}}), encoding="utf-8")
+    _retarget_desktop_after_the_split(monkeypatch, other)
+    monkeypatch.setattr(proxy_module, "_should_use_tui", lambda: True)
+    monkeypatch.setattr(proxy_module, "_pick_imports", lambda cands: list(range(len(cands))))
+    result = CliRunner().invoke(
+        cli,
+        ["add", "--from-clients", "--config", str(config)],
+        input="\nn\n",  # accept the default prefix, then decline the prune
+    )
+    assert result.exit_code == 0, result.output
+    assert "Remove from source(s)?" in result.output  # the real prompt ran
+    assert "hv — Claude Desktop  (manual, not removed)" in result.output
+    assert "hv — Claude Code (user)\n" in result.output
+    assert "remove" not in fake_claude.verbs(), fake_claude.calls
+
+
+def test_a_desktop_config_that_becomes_the_proxy_config_after_planning_is_refused(
+    config, home, monkeypatch
+):
+    # Distinct at planning, the proxy config by the time the writer runs: the
+    # pre-backup check, not the split, refuses it.
+    desktop = home / "desktop.json"
+    desktop.write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    desktop_before = desktop.read_bytes()
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: desktop)
+    _seed_desktop_row(config)
+    _retarget_desktop_after_the_split(monkeypatch, config)
+    before = config.read_bytes()
+    result = _prune_json(config, "--yes")
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["pruned"] == [], document
+    [row] = document["failed"]
+    assert ALIAS in row["error"], row
+    assert config.read_bytes() == before
+    assert desktop.read_bytes() == desktop_before
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions that apply to the running user",
+)
+def test_an_undecidable_desktop_comparison_holds_the_row_as_manual(config, home, monkeypatch):
+    locked = home / "locked"
+    locked.mkdir()
+    desktop = locked / "claude_desktop_config.json"
+    desktop.write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    monkeypatch.setattr(proxy_module, "_desktop_config_path", lambda: desktop)
+    dual = proxy_module._find_dual_registered(_upstreams(config), Path.cwd())
+    assert [(c.name, [r.source for r in c.registrations]) for c in dual] == [
+        ("sv", ["Claude Desktop"])
+    ]
+    locked.chmod(0)
+    try:
+        writable, manual, aliased = proxy_module._prune_targets(dual, proxy_config=config)
+    finally:
+        locked.chmod(0o700)
+    assert writable == []
+    [row] = manual
+    assert aliased == [row]
+    assert "STM cannot tell whether" in row["hint"], row
+    assert "give the two separate files" in row["hint"], row
+
+
+def test_a_claude_config_that_turns_unknown_during_the_split_stores_no_remove_command(
+    home, monkeypatch
+):
+    # Known when ``_prune_refusal`` asks, unknown when the alias probe asks,
+    # known again for any later lookup: the held step comes from the second
+    # answer, not from a third lookup that would yield `claude mcp remove`.
+    from memtomem_stm.mms.claude_config import ClaudeConfigUnknown
+
+    known = home / ".claude.json"
+    known.write_text(json.dumps({"mcpServers": _SV}), encoding="utf-8")
+    config = _write_doc(home / "stm_proxy.json")
+    dual = proxy_module._find_dual_registered(_upstreams(config), Path.cwd())
+    assert [(c.name, [r.source for r in c.registrations]) for c in dual] == [
+        ("sv", ["Claude Code (user)"])
+    ]
+    answers = iter([known, ClaudeConfigUnknown("config_dir")])
+    monkeypatch.setattr(proxy_module, "claude_global_config", lambda: next(answers, known))
+    writable, manual, aliased = proxy_module._prune_targets(dual, proxy_config=config)
+    assert writable == []
+    [row] = manual
+    assert aliased == [row]
+    assert "STM cannot tell which file Claude Code reads its config from" in row["hint"], row
+    assert "claude mcp remove" not in row["hint"], row

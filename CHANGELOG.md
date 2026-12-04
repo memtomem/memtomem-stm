@@ -41,6 +41,31 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms prune` and import-time `--prune` no longer plan a row whose writer
+  would edit the proxy config (issue #1715). A Claude Desktop config or
+  project `.mcp.json` that is the file `--config` names was listed as a
+  removal by `--dry-run` and the confirm prompt, and the real run then refused
+  it as a failed row. Such a row, one for which STM cannot tell, and a project
+  `.mcp.json` row with an unreadable current directory are now listed as
+  `(manual)` (in `manual` under `--json`) with the step to take, decided once
+  when the plan is made: a host config retargeted afterwards does not change
+  it. A file the writer's own checks find to be the proxy config after
+  planning is still refused, as a failed row. **Behavior change**: such a row
+  is no longer in `planned` or `failed`, and the confirm prompt marks it
+  `(manual, not removed)`. A standalone `prune` whose rows are all of this
+  kind exits 0 with `ok: true`, where it exited 1 after consent, and in text
+  mode asks no confirmation (`--json` still needs `--yes` or `--dry-run`); a
+  run mixing one with writable rows exits 0 when those succeed. The #1716
+  exception below still applies. An import whose only prunable rows are of
+  this kind prints the "still registered" note instead of the "could not
+  remove" warning, and `add` and `init` exit codes do not change. The
+  `(manual)` heading now reads "mms leaves these registrations in place; the
+  step for each:", a held row there is named with its server and source, and a
+  run with nothing to remove says to follow the step for each `(manual)` row.
+  When the proxy config is one of Claude Code's own config files, a real
+  `prune` with such a row is still refused as a whole (#1716), and `--dry-run`
+  now lists the row as manual instead of planned.
+
 - `mms eject` and `mms prune` no longer block forever when their host target
   is replaced by a FIFO after planning (issue #1722). The `.mcp.json` and
   Claude Desktop writer that `eject` uses, and the Claude Desktop remover

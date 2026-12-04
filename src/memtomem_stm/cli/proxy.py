@@ -5008,16 +5008,28 @@ def _echo_claude_config_gap(cwd: Path, *, err: bool) -> None:
 
 def _prune_targets(
     candidates: list[_DiscoveredCandidate],
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    *,
+    proxy_config: Path,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
     """Split ``(name, source)`` prune targets into writable and manual-only.
 
     One iteration feeds the human preview, confirm prompt, JSON plan, and
     standalone writer allowlist. Unmanaged sources such as Cursor stay visible
     to the operator but are never executed or counted as failures. Deduped on
     ``(name, source)`` because a candidate can name the same source twice.
+
+    A managed row whose writer would edit the proxy config, or for which STM
+    cannot tell, is manual too (#1715): the writer would refuse it, so a plan
+    listing it would promise a removal that cannot happen. Such a row carries
+    the step for it under ``"hint"``, taken from the same probe that held it,
+    and is also returned in the third list (``aliased``). Readers print that
+    text rather than asking the filesystem again, so a host config retargeted
+    after planning cannot turn it into "remove ``<name>``" for whatever entry
+    the new file holds. ``writable`` rows stay ``{name, source}``.
     """
     writable: list[dict[str, str]] = []
     manual: list[dict[str, str]] = []
+    aliased: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for cand in candidates:
         for registration in cand.registrations:
@@ -5026,11 +5038,17 @@ def _prune_targets(
                 continue
             seen.add(key)
             row = {"name": cand.name, "source": registration.source}
-            if _prune_refusal(registration.spec, cand.name) is None:
+            if _prune_refusal(registration.spec, cand.name) is not None:
+                manual.append(row)
+                continue
+            hint = _prune_alias_hint(registration.spec, cand.name, proxy_config)
+            if hint is None:
                 writable.append(row)
             else:
-                manual.append(row)
-    return writable, manual
+                held = {**row, "hint": hint}
+                manual.append(held)
+                aliased.append(held)
+    return writable, manual, aliased
 
 
 def _conflict_rows(candidates: list[_DiscoveredCandidate]) -> list[dict[str, str]]:
@@ -6155,34 +6173,71 @@ def _overlap_hint(cand: _DiscoveredCandidate) -> str:
     return f"  ({'; '.join(parts)})"
 
 
+def _prune_alias_hint(spec: _SourceSpec, name: str, proxy_config: Path) -> str | None:
+    """The manual step for a managed row whose writer would edit the proxy config.
+
+    ``None`` when the file that ``spec``'s writer edits is known to be
+    another file than the proxy config. When that file is the proxy config
+    (#1636, #1648), "edit that file by hand" or ``claude mcp remove`` is the
+    write the prune refusal exists to prevent. A file STM cannot name is
+    never ``None`` either: the writer would refuse it as well. The alias is
+    asked from the same inputs as the refusal, never read back out of an
+    error text.
+    """
+    # Resolved once: a second lookup could fail where the first succeeded and
+    # skip the alias check below (#1717).
+    host_config = _prune_host_config(spec)
+    if host_config is None:
+        if spec.kind == "mcp-json":
+            # The cwd cannot be read; `claude mcp remove -s project` run from
+            # another directory edits another project.
+            return (
+                "# STM cannot read the current directory: remove "
+                f"'{_disp(name)}' from that project's .mcp.json by hand."
+            )
+        # Claude Code's config became unknown after ``_prune_refusal`` asked.
+        # Worded from this answer, not by asking the resolver again: a third
+        # lookup that succeeds would store a `claude mcp remove` command for
+        # a file this probe could not name.
+        return _claude_config_unknown_hint(name)
+    return _proxy_config_alias_hint(
+        host_config, proxy_config, "give the two separate files, then prune."
+    )
+
+
 def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
     """:func:`_source_removal_hint`, unless the source file is the proxy config.
 
-    Used wherever a removal hint is printed for a prunable source — a failed
-    prune row, or the import-only "still registered" note. When the file that
-    source's writer edits is the proxy config (#1636, #1648), "edit that file
-    by hand" or ``claude mcp remove`` is the write the prune refusal exists to
-    prevent. The alias is asked from the same inputs as the refusal, never
-    read back out of an error text.
+    Used wherever a removal hint is printed for a prunable source and no
+    planning-time step is at hand — a failed prune row, or the import-only
+    "still registered" note for a row the split found writable. See
+    :func:`_prune_alias_hint`.
     """
     spec = _SOURCE_BY_LABEL.get(source)
-    # Resolved once: a second lookup could fail where the first succeeded and
-    # skip the alias check below (#1717).
-    host_config = _prune_host_config(spec) if spec is not None and spec.managed else None
-    if spec is not None and spec.kind == "mcp-json" and host_config is None:
-        # The writer refused because the cwd cannot be read; `claude mcp
-        # remove -s project` run from another directory edits another project.
-        return (
-            "# STM cannot read the current directory: remove "
-            f"'{_disp(name)}' from that project's .mcp.json by hand."
-        )
-    if host_config is not None:
-        hint = _proxy_config_alias_hint(
-            host_config, proxy_config, "give the two separate files, then prune."
-        )
+    if spec is not None and spec.managed:
+        hint = _prune_alias_hint(spec, name, proxy_config)
         if hint is not None:
             return hint
     return _source_removal_hint(name, source)
+
+
+def _manual_row_hint(row: dict[str, str]) -> str:
+    """The step printed for a manual prune row.
+
+    A row :func:`_prune_targets` held because its writer would edit the proxy
+    config carries its own step; any other manual row has no writer, and its
+    step is :func:`_source_removal_hint`.
+    """
+    held = row.get("hint")
+    return held if held is not None else _source_removal_hint(row["name"], row["source"])
+
+
+def _claude_config_unknown_hint(name: str) -> str:
+    """The manual step for a Claude Code row when STM cannot name Claude Code's config."""
+    return (
+        "# STM cannot tell which file Claude Code reads its config from: "
+        f"remove '{_disp(name)}' from the active one by hand."
+    )
 
 
 def _source_removal_hint(name: str, source: str) -> str:
@@ -6209,10 +6264,7 @@ def _source_removal_hint(name: str, source: str) -> str:
         claude_global_config(), ClaudeConfigUnknown
     ):
         # `claude mcp remove` would act on a file STM cannot name (#1271).
-        return (
-            "# STM cannot tell which file Claude Code reads its config from: "
-            f"remove '{_disp(name)}' from the active one by hand."
-        )
+        return _claude_config_unknown_hint(name)
     if spec.claude_scope is not None:
         return _shell_join(["claude", "mcp", "remove", name, "-s", spec.claude_scope])
     if not spec.managed:
@@ -6231,13 +6283,21 @@ def _print_manual_prune_rows(manual: list[dict[str, str]]) -> None:
     Shared by the standalone ``prune`` preview and the import-time prune
     report so a row nothing writes reads the same on both surfaces (#955
     review). No-op on an empty list.
+
+    A row held because its file is the proxy config is named with its
+    server and source (#1715): that step names the two files, not the
+    entry, so two held rows would otherwise print as one repeated line.
     """
     if not manual:
         return
     click.echo("")
-    click.echo("  (manual) — mms does not write these configs; remove by hand:")
+    # A held row's file may be the proxy config, which STM does write.
+    click.echo("  (manual) — mms leaves these registrations in place; the step for each:")
     for row in manual:
-        click.echo(f"    {_source_removal_hint(row['name'], row['source'])}")
+        hint = _manual_row_hint(row)
+        if "hint" in row:
+            hint = f"# '{_disp(row['name'])}' ({row['source']}): {hint.removeprefix('# ')}"
+        click.echo(f"    {hint}")
 
 
 def _print_conflict_rows(candidates: list[_DiscoveredCandidate]) -> None:
@@ -6275,21 +6335,31 @@ def _print_conflict_rows(candidates: list[_DiscoveredCandidate]) -> None:
 
 
 def _print_source_removal_hints(
-    imported_candidates: list[_DiscoveredCandidate], *, config_path: Path
+    imported_candidates: list[_DiscoveredCandidate],
+    *,
+    config_path: Path,
+    manual: list[dict[str, str]],
 ) -> None:
     """Print the post-import dual-registration warning, deduped across sources.
 
     A single server can be discovered in more than one client (e.g. Claude
     Code and Claude Desktop both list ``playwright``), so each candidate's
     primary ``source`` plus any ``duplicate_in`` entries all get a line.
+
+    ``manual`` is the split :func:`_prune_targets` made for these candidates:
+    a row it held because its file is the proxy config prints the step it
+    carries, from the same probe that held it (#1715).
     """
     if not imported_candidates:
         return
+    held = {(row["name"], row["source"]): row["hint"] for row in manual if "hint" in row}
     lines: list[str] = []
     seen: set[str] = set()
     for cand in imported_candidates:
         for registration in cand.registrations:
-            line = _source_removal_hint_for(cand.name, registration.source, config_path)
+            line = held.get((cand.name, registration.source))
+            if line is None:
+                line = _source_removal_hint_for(cand.name, registration.source, config_path)
             if line in seen:
                 continue
             seen.add(line)
@@ -6591,13 +6661,15 @@ def _prune_imported_candidates(
     it means "every writable source of these candidates" — the same
     :func:`_prune_targets` split the standalone command passes in, so the two
     prune surfaces classify a row identically instead of one calling it manual
-    and the other a failure (#955 review).
+    and the other a failure (#955 review). That split holds a row whose file
+    is the proxy config (#1715); the checks below still refuse a file that
+    became the proxy config after planning.
 
     Returns ``(pruned, failed)`` where ``pruned`` is ``[(name, source), ...]``
     and ``failed`` is ``[(name, source, error), ...]``.
     """
     if allowed_sources is None:
-        writable, _manual = _prune_targets(imported_candidates)
+        writable, _manual, _aliased = _prune_targets(imported_candidates, proxy_config=proxy_config)
         allowed_sources = {(row["name"], row["source"]) for row in writable}
     pruned: list[tuple[str, str]] = []
     failed: list[tuple[str, str, str]] = []
@@ -6713,13 +6785,20 @@ def _mark_pruned_sources(
     return changed
 
 
-def _confirm_prune_prompt(imported_candidates: list[_DiscoveredCandidate]) -> bool:
+def _confirm_prune_prompt(
+    imported_candidates: list[_DiscoveredCandidate],
+    writable: list[dict[str, str]],
+    manual: list[dict[str, str]],
+) -> bool:
     """Post-import prompt offering to prune direct registrations. Default No.
 
     Only called on TTY (callers gate via :func:`_should_use_tui`). Lists the
     exact (name, source) pairs so the user can see what would be written
     before consenting — the prompt is the point where the read-only invariant
-    relaxes and visibility matters.
+    relaxes and visibility matters. ``writable`` and ``manual`` are the
+    caller's split, the one whose writable rows become the writer allowlist:
+    a second split here would probe the filesystem again and could list
+    another set than the one consented to (#1715).
     """
     click.echo("")
     click.echo("The server(s) above are still registered directly in their source MCP client(s).")
@@ -6728,7 +6807,6 @@ def _confirm_prune_prompt(imported_candidates: list[_DiscoveredCandidate]) -> bo
         "(adds compression / caching / LTM surfacing; avoids duplicate tool advertisements)."
     )
     click.echo("Affected entries:")
-    writable, manual = _prune_targets(imported_candidates)
     for row in writable:
         click.echo(f"    {_disp(row['name'])} — {row['source']}")
     for row in manual:
@@ -6791,20 +6869,20 @@ def _handle_source_prune(
     if not imported_candidates:
         return [], [], []
 
-    writable, manual = _prune_targets(imported_candidates)
+    writable, manual, _aliased = _prune_targets(imported_candidates, proxy_config=config_path)
 
     if not writable:
         should_prune = False
     elif prune:
         should_prune = True
     elif interactive and _should_use_tui():
-        should_prune = _confirm_prune_prompt(imported_candidates)
+        should_prune = _confirm_prune_prompt(imported_candidates, writable, manual)
     else:
         should_prune = False
 
     if not should_prune:
         if not quiet:
-            _print_source_removal_hints(imported_candidates, config_path=config_path)
+            _print_source_removal_hints(imported_candidates, config_path=config_path, manual=manual)
             _print_conflict_rows(imported_candidates)
         return [], [], manual
 
@@ -7730,9 +7808,7 @@ def _add_from_clients(
             # Same row shape as `prune --json`'s `manual`: a source with no
             # writer is a reported outcome, not a failed attempt, and a script
             # branching on `failed` must not see it there (#955 review).
-            "manual": [
-                {**row, "hint": _source_removal_hint(row["name"], row["source"])} for row in manual
-            ],
+            "manual": [{**row, "hint": _manual_row_hint(row)} for row in manual],
             # A source holding a different server under the same name is
             # neither attempted nor recommended for a hand-edit (#981).
             "conflicts": _conflict_rows(selected_candidates),
@@ -9292,12 +9368,10 @@ def prune(
             "config_path": str(resolved),
             "planned": planned,
             # Rows this command will not attempt: their source has no writer,
-            # so listing them under `planned` would promise an action the
-            # writer refuses (#955). Each carries the manual edit to make.
-            "manual": [
-                {**row, "hint": _source_removal_hint(row["name"], row["source"])}
-                for row in manual or []
-            ],
+            # or its writer would edit the proxy config (#1715), so listing
+            # them under `planned` would promise an action the writer refuses
+            # (#955). Each carries the step to take.
+            "manual": [{**row, "hint": _manual_row_hint(row)} for row in manual or []],
             # Sources holding a different server under the same name (#981).
             # Neither planned nor manual: there is no edit to recommend,
             # because that entry is not this server's registration.
@@ -9390,7 +9464,7 @@ def prune(
     disp_names = {c.name: _disp(c.name) for c in dual}
     name_width = max((len(n) for n in disp_names.values()), default=0)
     details = {c.name: _format_candidate_detail(c.entry) for c in dual}
-    planned, manual = _prune_targets(dual)
+    planned, manual, aliased = _prune_targets(dual, proxy_config=resolved)
     if not as_json:
         for row in planned:
             click.echo(
@@ -9415,9 +9489,13 @@ def prune(
         click.echo(f"{_ok('Dry run:')} no writes performed.")
         return
 
-    if planned:
+    if planned or aliased:
         # The host removals and the backup-log append come before the save
-        # that would refuse this path (#1716).
+        # that would refuse this path (#1716). ``aliased`` keeps the rows the
+        # split held for the proxy config in that set: together the two are
+        # the rows ``_prune_refusal`` passed, which ``planned`` alone was
+        # before #1715, so a proxy config that is Claude Code's own config is
+        # still refused as a whole rather than reported as nothing to do.
         _refuse_claude_config_path(resolved)
 
     if not planned and not as_json:
@@ -9427,8 +9505,8 @@ def prune(
         # (#955). ``--json`` keeps its own contract.
         click.echo("")
         click.echo(
-            f"{_ok('Nothing to remove automatically:')} remove the (manual) rows by hand. "
-            "No changes made."
+            f"{_ok('Nothing to remove automatically:')} follow the step for each (manual) "
+            "row above. No changes made."
         )
         return
 
