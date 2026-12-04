@@ -837,8 +837,9 @@ async def _daemon_teardown(
 
     By default ``close_store_on_worker`` itself is replaced by one raising
     ``TimeoutError``. With *tracker_close_raises*, the real one runs and the
-    tracker's ``close`` raises that instead, and a handshake is written so its
-    removal can be checked.
+    tracker's ``close`` raises that instead; the daemon is marked as having
+    written a handshake, and ``discovery``'s path and removal are replaced by
+    recorders, so the test can check the removal's path, pid and token.
     """
     from unittest.mock import AsyncMock, MagicMock
 
@@ -888,7 +889,6 @@ async def _server_teardown(*, tracker_close_raises: BaseException | None = None)
     tracker's ``close`` raises that instead.
     """
     import contextlib
-    from pathlib import Path
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from memtomem_stm import server as stm_server
