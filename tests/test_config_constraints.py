@@ -334,8 +334,9 @@ class TestProxyDeadlinesFinite:
         """An env override of a file upstream is completed from the file only
         when the file entry with the env fields on top validates. With an
         ``Infinity`` deadline in the file and only ``COMMAND`` overridden it does
-        not, so the env entry stands alone and lacks ``prefix``; a finite env
-        override of that deadline as well makes the combination validate."""
+        not, so the env entry stands alone and lacks ``prefix``; a positive,
+        finite env override of that deadline as well makes the combination
+        validate, and ``0`` (finite but invalid) does not."""
         cfg_file = tmp_path / "stm_proxy.json"
         cfg_file.write_text(
             '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
@@ -349,6 +350,14 @@ class TestProxyDeadlinesFinite:
             STMConfig()
         assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
             (("proxy", "upstream_servers", "gh", "prefix"), "missing")
+        ]
+
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__CONNECT_TIMEOUT_SECONDS", "0")
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+        assert sorted((e["loc"], e["type"]) for e in excinfo.value.errors()) == [
+            (("proxy", "upstream_servers", "gh", "connect_timeout_seconds"), "greater_than"),
+            (("proxy", "upstream_servers", "gh", "prefix"), "missing"),
         ]
 
         monkeypatch.setenv(
