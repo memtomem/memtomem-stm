@@ -38,6 +38,31 @@ changes inline only. See the deprecation policy in
   cache key schema moves to v10, so rows cached by 0.8.0 (schema v9) are
   purged once on the first successful open after the upgrade. See
   [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
+- An upstream's `reconnect_delay_seconds`, `max_reconnect_delay_seconds` and
+  `circuit_reset_seconds`, and `surfacing.circuit_reset_seconds`, must now be
+  finite, as the deadline fields are since #1601 (issue #1602).
+  `reconnect_delay_seconds: inf` made a retrying call wait out its
+  `overall_deadline_seconds` without another attempt, a cap of `inf` retried
+  as any cap at or above that deadline does, and a `circuit_reset_seconds` of
+  `inf` kept a tripped breaker from ever probing again on a timer.
+  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is refused for
+  these four fields and the config is handled like any other invalid one;
+  `nan` and `-inf` were already refused and now report `finite_number`.
+  `mms config validate` checks the file as written and fails on it. When the
+  config with `MEMTOMEM_STM_PROXY__*` overrides applied still carries it, the
+  file is not loaded (its upstreams are not started; a hot reload keeps the
+  previous config) and `mms tune` fails; a finite env override of the field
+  makes it load again. An `inf` env value stops the MCP server from starting,
+  and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the daemon,
+  while the hook passes tool output through unchanged. Replacements: for a cap
+  of `inf`, keep `reconnect_delay_seconds` and set the cap to at least
+  `max(reconnect_delay_seconds, overall_deadline_seconds)`; for both delays
+  `inf`, set both to `overall_deadline_seconds`; `max_retries: 0` instead
+  fails a call at its first retryable error. The "never probe again" breaker
+  is gone, and a large finite reset such as `1e9` approximates it.
+  `surfacing.cooldown_seconds`, `cache_ttl_seconds` and `dedup_ttl_seconds`
+  keep accepting `inf`, now documented as "no age limit" in
+  [Surfacing configuration](docs/surfacing.md).
 
 ### Fixed
 

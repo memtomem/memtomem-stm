@@ -381,6 +381,172 @@ class TestProxyDeadlinesFinite:
         )
 
 
+_LARGEST_FINITE = 1.7976931348623157e308
+
+# (model, field, the other fields it needs). Each reconnect delay has a finite
+# partner. For ``reconnect_delay_seconds=inf`` the ``<=`` ordering check could also
+# object (no finite cap is above it); the exact ``finite_number`` assertion is what
+# tells the field's own error from an ordering ``value_error``.
+_RETRY_AND_CIRCUIT_FIELDS = [
+    (
+        UpstreamServerConfig,
+        "reconnect_delay_seconds",
+        {**_UPSTREAM, "max_reconnect_delay_seconds": _LARGEST_FINITE},
+    ),
+    (
+        UpstreamServerConfig,
+        "max_reconnect_delay_seconds",
+        {**_UPSTREAM, "reconnect_delay_seconds": 0.0},
+    ),
+    (UpstreamServerConfig, "circuit_reset_seconds", _UPSTREAM),
+    (SurfacingConfig, "circuit_reset_seconds", {}),
+]
+
+
+class TestRetryAndCircuitDurationsFinite:
+    """``inf`` in a reconnect delay only makes a retry wait out the call's deadline,
+    and in a ``circuit_reset_seconds`` it keeps a tripped breaker from ever probing
+    again on its own; these fields must be finite (#1602)."""
+
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+    @pytest.mark.parametrize(
+        ("model", "field", "extra"),
+        _RETRY_AND_CIRCUIT_FIELDS,
+        ids=[f"{m.__name__}.{f}" for m, f, _ in _RETRY_AND_CIRCUIT_FIELDS],
+    )
+    def test_non_finite_is_rejected(
+        self, model: type, field: str, extra: dict[str, object], value: float
+    ) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            model(**{**extra, field: value})
+
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            ((field,), "finite_number")
+        ]
+
+    def test_both_reconnect_delays_infinite_report_both(self) -> None:
+        """Accepted before #1602: ``inf <= inf`` passed the ordering validator."""
+        with pytest.raises(ValidationError) as excinfo:
+            UpstreamServerConfig(
+                **_UPSTREAM,
+                reconnect_delay_seconds=float("inf"),
+                max_reconnect_delay_seconds=float("inf"),
+            )
+
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            (("reconnect_delay_seconds",), "finite_number"),
+            (("max_reconnect_delay_seconds",), "finite_number"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "field", "extra"),
+        _RETRY_AND_CIRCUIT_FIELDS,
+        ids=[f"{m.__name__}.{f}" for m, f, _ in _RETRY_AND_CIRCUIT_FIELDS],
+    )
+    def test_largest_finite_value_is_accepted(
+        self, model: type, field: str, extra: dict[str, object]
+    ) -> None:
+        built = model(**{**extra, field: _LARGEST_FINITE})
+
+        assert getattr(built, field) == _LARGEST_FINITE
+
+    @pytest.mark.parametrize("raw", ["inf", "infinity"])
+    def test_env_spelling_of_infinity_fails_config_construction(
+        self, raw: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS", raw)
+
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            (("surfacing", "circuit_reset_seconds"), "finite_number")
+        ]
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            ["max_reconnect_delay_seconds"],
+            ["reconnect_delay_seconds", "max_reconnect_delay_seconds"],
+        ],
+        ids=["cap-only", "both-delays"],
+    )
+    def test_env_upstream_with_infinite_delay_fails_config_construction(
+        self, fields: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both were accepted before #1602 (``inf <= inf`` for the pair)."""
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__PREFIX", "gh")
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__COMMAND", "echo")
+        for field in fields:
+            monkeypatch.setenv(f"MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__{field.upper()}", "inf")
+
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            (("proxy", "upstream_servers", "gh", field), "finite_number") for field in fields
+        ]
+
+    def test_file_upstream_with_infinite_circuit_reset_is_not_completed_from_env(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With ``Infinity`` in the file and only ``COMMAND`` overridden, the
+        merged entry does not validate, so the env entry stands alone and lacks
+        ``prefix``; a finite env override of the same field completes it."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(
+            '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
+            '"command": "echo", "circuit_reset_seconds": Infinity}}}',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(cfg_file))
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__COMMAND", "cat")
+
+        with pytest.raises(ValidationError) as excinfo:
+            STMConfig()
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            (("proxy", "upstream_servers", "gh", "prefix"), "missing")
+        ]
+
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__GH__CIRCUIT_RESET_SECONDS", "45")
+        server = STMConfig().proxy.upstream_servers["gh"]
+        assert (server.prefix, server.command, server.circuit_reset_seconds) == (
+            "gh",
+            "cat",
+            45.0,
+        )
+
+
+class TestSurfacingNoAgeLimitDurations:
+    """``inf`` stays valid where it means "no age limit" (#1602): the cooldown
+    window, the result-cache TTL and the cross-session dedup TTL. ``nan`` and
+    ``-inf`` are still refused."""
+
+    _FIELDS = ["cooldown_seconds", "cache_ttl_seconds", "dedup_ttl_seconds"]
+
+    @pytest.mark.parametrize("field", _FIELDS)
+    def test_inf_is_accepted(self, field: str) -> None:
+        assert getattr(SurfacingConfig(**{field: float("inf")}), field) == float("inf")
+
+    @pytest.mark.parametrize("field", _FIELDS)
+    def test_env_spelling_of_infinity_is_accepted(
+        self, field: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(f"MEMTOMEM_STM_SURFACING__{field.upper()}", "inf")
+
+        assert getattr(STMConfig().surfacing, field) == float("inf")
+
+    @pytest.mark.parametrize("value", [float("-inf"), float("nan")])
+    @pytest.mark.parametrize("field", _FIELDS)
+    def test_negative_infinity_and_nan_are_rejected(self, field: str, value: float) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            SurfacingConfig(**{field: value})
+
+        assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+            ((field,), "greater_than_equal")
+        ]
+
+
 class TestSurfacingMinScoreDefault:
     """#875 — the default ``min_score`` is drawn on the baseline RRF scale.
 
