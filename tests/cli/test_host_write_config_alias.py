@@ -1477,3 +1477,24 @@ def test_a_claude_config_that_turns_unknown_during_the_split_stores_no_remove_co
     assert aliased == [row]
     assert "STM cannot tell which file Claude Code reads its config from" in row["hint"], row
     assert "claude mcp remove" not in row["hint"], row
+
+
+def test_a_claude_config_unknown_at_planning_keeps_its_step_when_named_again(home, monkeypatch):
+    # Unknown when ``_prune_refusal`` asks, then known — and the proxy config
+    # — for every later lookup: the manual row's step must not become the
+    # `claude mcp remove` command a later lookup would produce.
+    from memtomem_stm.mms.claude_config import ClaudeConfigUnknown
+
+    config = _write_doc(home / ".claude.json", mcpServers=_SV)
+    dual = proxy_module._find_dual_registered(_upstreams(config), Path.cwd())
+    assert [(c.name, [r.source for r in c.registrations]) for c in dual] == [
+        ("sv", ["Claude Code (user)"])
+    ]
+    answers = iter([ClaudeConfigUnknown("config_dir")])
+    monkeypatch.setattr(proxy_module, "claude_global_config", lambda: next(answers, config))
+    writable, manual, aliased = proxy_module._prune_targets(dual, proxy_config=config)
+    assert writable == [] and aliased == []
+    [row] = manual
+    hint = proxy_module._manual_row_hint(row)
+    assert "STM cannot tell which file Claude Code reads its config from" in hint, hint
+    assert "claude mcp remove" not in hint, hint

@@ -5022,7 +5022,9 @@ def _prune_targets(
     cannot tell, is manual too (#1715): the writer would refuse it, so a plan
     listing it would promise a removal that cannot happen. Such a row carries
     the step for it under ``"hint"``, taken from the same probe that held it,
-    and is also returned in the third list (``aliased``). Readers print that
+    and is also returned in the third list (``aliased``). A managed row
+    ``_prune_refusal`` refuses (Claude Code's config cannot be named) carries
+    its step the same way, and is not in ``aliased``. Readers print that
     text rather than asking the filesystem again, so a host config retargeted
     after planning cannot turn it into "remove ``<name>``" for whatever entry
     the new file holds. ``writable`` rows stay ``{name, source}``.
@@ -5039,6 +5041,13 @@ def _prune_targets(
             seen.add(key)
             row = {"name": cand.name, "source": registration.source}
             if _prune_refusal(registration.spec, cand.name) is not None:
+                if registration.spec.managed:
+                    # Refused because Claude Code's config could not be named.
+                    # The step is worded from that answer now: rendered later,
+                    # a resolver that names the file again would print a
+                    # `claude mcp remove` command for it. Not in ``aliased``:
+                    # ``_prune_refusal`` did not pass this row.
+                    row = {**row, "hint": _claude_config_unknown_hint(cand.name)}
                 manual.append(row)
                 continue
             hint = _prune_alias_hint(registration.spec, cand.name, proxy_config)
@@ -6284,8 +6293,8 @@ def _print_manual_prune_rows(manual: list[dict[str, str]]) -> None:
     report so a row nothing writes reads the same on both surfaces (#955
     review). No-op on an empty list.
 
-    A row held because its file is the proxy config is named with its
-    server and source (#1715): that step names the two files, not the
+    A row that carries its own step is named with its server and source
+    (#1715): the step for a proxy-config alias names the two files, not the
     entry, so two held rows would otherwise print as one repeated line.
     """
     if not manual:
