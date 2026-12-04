@@ -1761,6 +1761,20 @@ def _registration_alias_error(
     return _proxy_config_alias_error(dest, config_path)
 
 
+def _proven_mcp_json_alias(config_path: Path) -> Path | None:
+    """``./.mcp.json`` when it is proven to be the proxy config, else ``None`` (#1714).
+
+    Proof is :func:`_proven_proxy_config_alias`, so a working directory that
+    cannot be read proves nothing; the check the registration makes when it
+    writes still applies. Claude Code's config is not asked about: when it is
+    the proxy config, ``_save`` refuses whatever client is chosen (#1716).
+    """
+    mcp_json = _cwd_mcp_json()
+    if mcp_json is None or not _proven_proxy_config_alias(mcp_json, config_path):
+        return None
+    return mcp_json
+
+
 def _refuse_registration(message: str) -> NoReturn:
     """One ``Error:`` line, the last on stderr (the ``--json`` setup message), exit 1."""
     click.echo(f"{_err('Error:')} {_disp(message)}.", err=True)
@@ -1992,6 +2006,7 @@ def _run_mcp_integration(
     client_mode: str | None = None,
     config_path: Path = _DEFAULT_CONFIG,
     replace_registration: bool = False,
+    answered_choice: int | None = None,
 ) -> None:
     """Run the 3-way MCP registration flow.
 
@@ -2003,6 +2018,10 @@ def _run_mcp_integration(
     ``preselected`` is 1 and a duplicate is detected, we default to
     ``keep`` (non-destructive) rather than prompting, so CI / scripted
     callers don't hit ``click.Abort`` on EOF.
+
+    ``answered_choice`` is the user's answer to that prompt when ``init``
+    already asked it (#1714): the prompt is not shown again, and the run
+    stays interactive, Keep/Replace prompt included.
     """
     if preselected is None and client_mode is None and _SETUP_JSON_MODE.get():
         # JSON setup output captures stdout, making the interactive choice
@@ -2099,7 +2118,12 @@ def _run_mcp_integration(
         preselected = 1
 
     interactive = preselected is None and client_mode is None
-    choice = preselected if preselected is not None else _prompt_mcp_choice()
+    if preselected is not None:
+        choice = preselected
+    elif answered_choice is not None:
+        choice = answered_choice
+    else:
+        choice = _prompt_mcp_choice()
     click.echo("")
 
     if choice == 3:
@@ -8288,32 +8312,54 @@ def init(
     # A registration the flags already fix is refused before the save, so a
     # plain rerun is not met by "config already exists" (#1648). After the
     # selection, which may still end the run with nothing saved. With no flag
-    # the client is asked after the save — and may be "skip" — so nothing is
-    # checked ahead of it.
+    # the client is asked after the save — and may be "skip" — unless
+    # ./.mcp.json is proven to be the proxy config (below, #1714).
     alias = _registration_alias_error(client_mode or mcp_mode, resolved, before_save=True)
     if alias is not None:
         _refuse_registration(alias)
     do_validate = not no_validate and (json_mode or _confirm_validation())
+    probes: dict[str, StagedProbeResult] = {}
     if do_validate:
         probe_map = {n: e for n, e in imported.items()}
         click.echo(f"Validating {len(probe_map)} server(s) (timeout=10s)...")
         probes = asyncio.run(_probe_servers(probe_map, 10))
-        for n, probe in probes.items():
-            if probe.connected:
-                click.echo(
-                    f"  {_ok('Reachable:')} {_disp(n)} — {probe.tools} tool(s)"
-                    f"{probe.nonconforming_note}."
-                )
+    # Read after the probe, which can change the file. Asked after the
+    # validate confirm, so scripted answers keep their order (#758); under
+    # --json an unanswered client is "skip", which writes no host file.
+    ask_first = (
+        selected_client is None and not json_mode and _proven_mcp_json_alias(resolved) is not None
+    )
+    # Held back while the client is still to be asked: a refusal saves nothing.
+    saving_anyway: list[str] = []
+    for n, probe in probes.items():
+        if probe.connected:
+            click.echo(
+                f"  {_ok('Reachable:')} {_disp(n)} — {probe.tools} tool(s)"
+                f"{probe.nonconforming_note}."
+            )
+        else:
+            click.echo(
+                f"  {_warn('Warning:')} {_disp(n)} — probe failed: {_disp(probe.error or '')}",
+                err=True,
+            )
+            suffix = " (--save-unverified acknowledged)" if save_unverified else ""
+            line = f"  Saving config anyway{suffix}. Run `mms health` later to retry."
+            if ask_first:
+                saving_anyway.append(line)
             else:
-                click.echo(
-                    f"  {_warn('Warning:')} {_disp(n)} — probe failed: {_disp(probe.error or '')}",
-                    err=True,
-                )
-                suffix = " (--save-unverified acknowledged)" if save_unverified else ""
-                click.echo(
-                    f"  Saving config anyway{suffix}. Run `mms health` later to retry.",
-                    err=True,
-                )
+                click.echo(line, err=True)
+
+    early_choice: int | None = None
+    if ask_first:
+        early_choice = _prompt_mcp_choice()
+        # Asked again: the file can have changed while the prompt was open.
+        dest = _proven_mcp_json_alias(resolved) if early_choice == 2 else None
+        if dest is not None:
+            message = _proxy_config_alias_error(dest, resolved)
+            if message is not None:
+                _refuse_registration(message)
+        for line in saving_anyway:
+            click.echo(line, err=True)
 
     cache_block = _new_config_cache_block()
     if freshness != "balanced":
@@ -8361,6 +8407,7 @@ def init(
         client_mode=client_mode,
         config_path=resolved,
         replace_registration=replace_registration,
+        answered_choice=early_choice,
     )
 
     # Post-registration prune of source-client originals, opt-in only.
