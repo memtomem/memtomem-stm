@@ -3167,8 +3167,8 @@ def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, 
     ``_deep_merge`` here is not a drop-in fix: this check sees only the file and
     the environment, so it would refuse an entry whose invalid nested value
     init kwargs or a dotenv file replace, and it would let some constructions
-    that fail today on an invalid nested file value build and run without the
-    file's entry.
+    that fail today on an invalid nested file value succeed without the file's
+    entry for that server.
     """
     try:
         UpstreamServerConfig.model_validate({**file_entry, **env_entry})

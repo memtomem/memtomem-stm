@@ -36,7 +36,7 @@ validates as a server; otherwise the file contributes nothing to that server
 and the other sources must make it valid on their own. With
 `connect_timeout_seconds: Infinity` in the file's `gh` entry, overriding only
 `…__GH__COMMAND` therefore fails with `prefix` missing unless another source
-supplies `prefix`. The check is one level deep: `…__GH__ORIGIN__IMPORTED_AT`
+supplies `prefix` or replaces that server. The check is one level deep: `…__GH__ORIGIN__IMPORTED_AT`
 alone is checked as an `origin` block without its required `source`, so the
 file's entry is not used even though it holds the rest. An entry that passes is
 merged key by key with the other sources and validated again with them, so a
