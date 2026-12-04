@@ -41,6 +41,19 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms eject` no longer blocks forever reading a target host config that is
+  a FIFO (issue #1703). The no-clobber pre-check and the verify after the
+  host write, which read Claude Code's config, the Claude Desktop config or
+  the recorded `.mcp.json`, previously used a plain read, which waits for a
+  writer that never comes. Both reads now refuse anything but a regular
+  file: the pre-check before any host write, the verify before the STM entry
+  is removed. The `.mcp.json` and Claude Desktop writer itself still reads
+  with a plain read, so a target replaced by a FIFO between the pre-check and
+  the write is not covered.
+  **Behavior change**: a FIFO encountered by either check now fails with
+  `cannot read target config <path> (OSError); fix it before ejecting`
+  instead of waiting; a directory at the target is reported as `(OSError)`,
+  where it was `(IsADirectoryError)` on macOS.
 - Stopping the LTM adapter no longer waits without limit for an owner task
   that keeps unwinding after it is cancelled (issue #1612). `stop()` waited
   5s, cancelled the owner, and then waited for it to finish however long
