@@ -10076,7 +10076,7 @@ class TestAddFromClientsPrune:
         self._stub_candidates(monkeypatch, candidates)
         asked: list[bool] = []
 
-        def confirm(_cands):
+        def confirm(_cands, _writable, _manual):
             asked.append(True)
             return False
 
@@ -10127,7 +10127,7 @@ class TestAddFromClientsPrune:
         )
 
         assert result.exit_code == 0, result.output
-        assert "mms does not write these configs" in result.output
+        assert "mms leaves these registrations in place" in result.output
         assert "~/.cursor/mcp.json" in result.output
 
     def test_prune_flag_shells_out_with_correct_scope_per_source(
