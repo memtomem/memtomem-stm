@@ -41,6 +41,21 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms eject` and `mms prune` no longer block forever when their host target
+  is replaced by a FIFO after planning (issue #1722). The `.mcp.json` and
+  Claude Desktop writer that `eject` uses, and the Claude Desktop remover
+  that `prune` and `--prune` use, read the target with a plain read, which
+  waits for a writer that never comes; a FIFO swapped in while the
+  confirmation prompt waited reached them. Both now refuse anything but a
+  regular file and report the write as failed; `eject` keeps the STM entry.
+  **Behavior change**: when either writer reads a target replaced after
+  planning, a FIFO there now fails the write with `read error: [Errno 22] not
+  a regular file` instead of blocking, and a directory there reports that same
+  text, where it was `read error: [Errno 21] Is a directory: '<path>'` on
+  macOS; the failure row's manual hint still names the target file. A FIFO
+  already there during `eject` planning keeps the existing `cannot read
+  target config` refusal, and a Claude Desktop config that discovery cannot
+  read produces no `prune` row.
 - A proxy-config write to a file Claude Code reads its config from is now
   refused (issue #1716). `--config` could name Claude Code's
   `.claude.json`, `.claude-custom-oauth.json` or legacy `.config.json`;
@@ -65,9 +80,7 @@ changes inline only. See the deprecation policy in
   the recorded `.mcp.json`, previously used a plain read, which waits for a
   writer that never comes. Both reads now refuse anything but a regular
   file: the pre-check before any host write, the verify before the STM entry
-  is removed. The `.mcp.json` and Claude Desktop writer itself still reads
-  with a plain read, so a target replaced by a FIFO between the pre-check and
-  the write is not covered.
+  is removed.
   **Behavior change**: a FIFO encountered by either check now fails with
   `cannot read target config <path> (OSError); fix it before ejecting`
   instead of waiting; a directory at the target is reported as `(OSError)`,
