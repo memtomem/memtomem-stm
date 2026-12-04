@@ -9525,7 +9525,8 @@ def _read_eject_host_json(path: Path, *, strict: bool) -> dict[str, Any] | None:
     if not strict:
         return _read_json_safely(path)
     try:
-        raw = path.read_text(encoding="utf-8")
+        # A FIFO here would block the read until a writer appears (#1703).
+        raw = read_regular_text(path)
     except FileNotFoundError:
         return None
     except UnicodeDecodeError as exc:

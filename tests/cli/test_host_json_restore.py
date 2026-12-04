@@ -1,13 +1,15 @@
 """Host restore must refuse unreadable JSON without changing the file."""
 
 import json
+import os
 
 import pytest
 from click.testing import CliRunner
 
-from helpers import claude_key, set_home
+from helpers import bounded_outcome, claude_key, set_home
 
 from memtomem_stm.cli import proxy
+from memtomem_stm.mms import import_hosts
 
 
 @pytest.mark.parametrize("filename", [".mcp.json", "claude_desktop_config.json"])
@@ -99,7 +101,7 @@ def test_strict_eject_read_refuses_io_error(tmp_path, monkeypatch):
     def read(*args, **kwargs):
         raise PermissionError("private-canary")
 
-    monkeypatch.setattr(type(target), "read_text", read)
+    monkeypatch.setattr(proxy, "read_regular_text", read)
     with pytest.raises(proxy._HostConfigReadError, match="PermissionError") as exc:
         proxy._host_existing_entry("mcp-json", str(target), "demo", strict=True)
     assert "private-canary" not in str(exc.value)
@@ -216,3 +218,91 @@ def test_strict_layout_error_identifies_target_file(tmp_path, monkeypatch, shape
         proxy._host_existing_entry("claude-project", project, "demo", strict=True)
     assert str(path) in str(exc.value)
     assert "private-canary" not in str(exc.value)
+
+
+_EJECT_IN_CHILD = """
+import json, sys
+from click.testing import CliRunner
+from memtomem_stm.cli import proxy
+calls = []
+proxy._run_claude_mcp = lambda *a, **k: calls.append(a)
+if sys.argv[1] == "swap-on-write":
+    import os
+    from pathlib import Path
+
+    def swap(plan):
+        target = Path(plan.path)
+        target.unlink()
+        os.mkfifo(target)
+        return True, None
+
+    proxy._eject_host_write = swap
+r = CliRunner().invoke(proxy.cli, sys.argv[2:])
+print(json.dumps({"exit": r.exit_code, "calls": len(calls), "output": r.stdout}))
+"""
+
+
+def _eject_fixture(monkeypatch, tmp_path, kind):
+    set_home(monkeypatch, tmp_path)
+    # tmp_path is its own repository, so the project entry Claude Code uses
+    # for it is tmp_path wherever the temp dir lives (#1271).
+    (tmp_path / ".git").mkdir()
+    if kind == "claude-desktop":
+        target = import_hosts._desktop_config_path()
+        target.parent.mkdir(parents=True)
+    else:
+        target = tmp_path / (".mcp.json" if kind == "mcp-json" else ".claude.json")
+    dest = kind
+    if kind == "claude-project":
+        dest += ":" + str(tmp_path)
+    elif kind == "mcp-json":
+        dest += ":" + str(target)
+    config = tmp_path / "stm.json"
+    config.write_text(
+        json.dumps({"upstream_servers": {"demo": {"command": "x", "prefix": "demo"}}})
+    )
+    return target, dest, config
+
+
+def _eject_outcome(mode, dest, config):
+    args = ["eject", "demo", "--to", dest, "--yes", "--json", "--config", str(config)]
+    outcome = json.loads(bounded_outcome(_EJECT_IN_CHILD, mode, *args))
+    return outcome, json.loads(outcome["output"])
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+@pytest.mark.parametrize("kind", ["claude-user", "claude-project", "mcp-json", "claude-desktop"])
+def test_eject_refuses_a_fifo_target_instead_of_blocking(tmp_path, monkeypatch, kind):
+    target, dest, config = _eject_fixture(monkeypatch, tmp_path, kind)
+    os.mkfifo(target)
+    before = config.read_bytes()
+
+    outcome, report = _eject_outcome("plain", dest, config)
+
+    assert outcome["exit"] == 1, outcome
+    assert outcome["calls"] == 0
+    assert [row["error"] for row in report["plan"]] == [
+        f"cannot read target config {target} (OSError); fix it before ejecting"
+    ]
+    assert report["restored"] == []
+    assert report["removed_from_stm"] == []
+    assert config.read_bytes() == before
+    assert target.is_fifo()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_eject_verify_refuses_a_fifo_swapped_in_after_the_write(tmp_path, monkeypatch):
+    target, dest, config = _eject_fixture(monkeypatch, tmp_path, "mcp-json")
+    target.write_text("{}")
+    before = config.read_bytes()
+
+    outcome, report = _eject_outcome("swap-on-write", dest, config)
+
+    assert outcome["exit"] == 1, outcome
+    assert [row["error"] for row in report["failed"]] == [
+        f"cannot verify the host entry: cannot read target config {target} (OSError); "
+        "fix it before ejecting — the STM entry is kept"
+    ]
+    assert report["removed_from_stm"] == []
+    assert config.read_bytes() == before
+    assert target.is_fifo()
