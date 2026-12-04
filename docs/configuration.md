@@ -44,9 +44,11 @@ flowchart LR
 
 Layering applies per field, including inside an upstream server: setting
 `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__<FIELD>` overrides that one
-field and the file supplies the rest of the server. See the
-[environment variable reference](reference/environment-variables.md) for how
-`<NAME>` is matched.
+field and the file supplies the rest of the server. While the settings are
+built, it does so only when the file's entry passes an eligibility check with
+the override applied; see the
+[environment variable reference](reference/environment-variables.md) for that
+check and for how `<NAME>` is matched.
 
 For most quick-start scenarios you can ignore the config file entirely and use the [CLI](cli.md) (`mms add ...`) plus a few env vars.
 

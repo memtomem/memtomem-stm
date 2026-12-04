@@ -30,6 +30,19 @@ verbatim — `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS='{"GH": {"command": "…"}}'`
 A name that matches no server in the file declares a new one, which must then
 carry every required field itself, `PREFIX` included.
 
+While the settings are built, the file fills in an env-named server only if the
+file's entry, with the environment's top-level fields replacing its own,
+validates as a server; otherwise the file contributes nothing to that server
+and the other sources must make it valid on their own. With
+`connect_timeout_seconds: Infinity` in the file's `gh` entry, overriding only
+`…__GH__COMMAND` therefore fails with `prefix` missing unless another source
+supplies `prefix`. The check is one level deep: `…__GH__ORIGIN__IMPORTED_AT`
+alone is checked as an `origin` block without its required `source`, so the
+file's entry is not used even though it holds the rest. An entry that passes is
+merged key by key with the other sources and validated again with them, so a
+nested value in the file's entry that the check did not see can still make
+building the settings fail.
+
 Defaults below are model defaults before config-file or environment overlays.
 Paths containing `~` are expanded at their use sites. Never paste configured
 secret values into issue reports.

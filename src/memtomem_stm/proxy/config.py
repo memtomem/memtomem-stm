@@ -3147,21 +3147,28 @@ def _resolve_config_path_for_completion(
 def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, Any]) -> bool:
     """Whether the file's entry, with the environment's fields on top, stands up.
 
-    The gate that keeps the completion incapable of breaking a config that
-    worked. Emitting the file's entry can only help when the result VALIDATES;
-    when it does not — a file field that is invalid on its own, an entry a
-    higher-precedence source was already completing — contributing nothing
-    leaves exactly the outcome the operator had before this source existed,
-    including the identity of the error they were already getting.
+    Decided per server. When it rejects an entry — a file field that is invalid
+    on its own, an entry a higher-precedence source was already completing —
+    the source contributes no file fields for that server. An entry it accepts
+    can still fail the construction: the check does not see an invalid value
+    the file holds inside a nested block the environment also reaches into
+    (``selective: {json_depth: 0}`` beside ``…__GH__SELECTIVE__MAX_PENDING``),
+    and the real layering restores that value.
 
     Asking whether the *environment's* fragment validates alone would be the
     wrong question in both directions: it says "skip" for a per-field override
     of an optional field, where the file has everything else to give
-    (``…__GH__PREFIX`` over a file-declared server), and it says "complete" for
-    a fragment that a broken file entry then fails.
+    (``…__GH__COMMAND`` over a file-declared server: the fragment has no
+    ``prefix``), and it says "complete" for a fragment that validates only
+    because the rest defaults (``…__GH__PREFIX`` alone, with ``command``
+    defaulting to ``""``) and that a broken file entry then fails.
 
-    The merge is the shallow approximation of what ``deep_update`` does one
-    level down; it decides eligibility only, and the real layering is settings'.
+    The merge is shallow, unlike the layering, and decides eligibility only.
+    ``_deep_merge`` here is not a drop-in fix: this check sees only the file and
+    the environment, so it would refuse an entry whose invalid nested value
+    init kwargs or a dotenv file replace, and it would let some constructions
+    that fail today on an invalid nested file value build and run without the
+    file's entry.
     """
     try:
         UpstreamServerConfig.model_validate({**file_entry, **env_entry})

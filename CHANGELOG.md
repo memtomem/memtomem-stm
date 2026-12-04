@@ -362,6 +362,15 @@ changes inline only. See the deprecation policy in
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
   Toolgraph source checkout. Documentation only. (#1685, issue #1585)
+- The configuration guide now says that a
+  `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__<FIELD>` override is
+  completed from the file, while the settings are built, only when the file's
+  entry passes an eligibility check with the override applied. The
+  environment variable reference describes that check: the file's entry, with
+  the override's top-level fields applied, must validate as a server, and the
+  check is one level deep, so an override inside a nested block
+  (`…__ORIGIN__IMPORTED_AT`) is checked without the file's part of that
+  block. Documentation only. (issue #1603)
 
 ## [0.8.0] — 2026-12-01
 

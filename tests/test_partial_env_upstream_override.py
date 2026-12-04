@@ -415,10 +415,9 @@ class TestCompletionSourceIsInert:
         assert caught.value.errors()[0]["loc"] == ("proxy", "upstream_servers", "fake", "prefix")
 
     def test_an_invalid_file_entry_is_not_merged_in(self, tmp_path, monkeypatch):
-        """The gate that keeps the completion from breaking a working config:
-        the file's entry is emitted only when the COMPLETED server validates,
-        so a file field invalid by itself cannot fail a construction that
-        succeeded before. The file's `args` here is not a list."""
+        """The file's `args` is not a list — a top-level field the eligibility
+        check sees — so the entry is rejected and the env's values stand
+        alone."""
         path = write_config(tmp_path, {"fake": {"prefix": "fk", "args": 7}})
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__PREFIX", "ev")
@@ -448,10 +447,9 @@ class TestCompletionSourceIsInert:
         ]
 
     def test_a_valid_fragment_still_gets_the_file_fields_it_omitted(self, tmp_path, monkeypatch):
-        """Per-field layering does not begin at `prefix`. An override of an
-        OPTIONAL field leaves a fragment that validates on its own, and the file
-        still has the rest of the server to give — asking whether the env
-        fragment alone validates would drop it."""
+        """An override of `prefix` alone leaves a fragment that validates on its
+        own — `prefix` is its only required field and `command` defaults to "" —
+        yet the file still has the rest of the server to give."""
         path = write_config(tmp_path, {"fake": FILE_SERVER})
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__PREFIX", "ev")
@@ -532,6 +530,78 @@ class TestCompletionSourceIsInert:
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__CACHE__ENABLED", "false")
 
         assert STMConfig().proxy.upstream_servers == {}
+
+
+class TestEligibilityCheckIsOneLevelDeep:
+    """#1603: the completion's eligibility check validates the file's entry
+    with the environment's TOP-LEVEL fields on top, while settings layers
+    nested blocks key by key. These pin the documented consequences, and the
+    cases that keep the check shallow: a deep-merging check would see only the
+    file and the environment, so it would refuse entries that init kwargs or a
+    dotenv file repair."""
+
+    ENV = "MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__"
+    LOC = ("proxy", "upstream_servers", "fake")
+
+    def _use(self, tmp_path, monkeypatch, entry: dict[str, object], **env: str) -> None:
+        path = write_config(tmp_path, {"fake": entry})
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__CONFIG_PATH", str(path))
+        for field, value in env.items():
+            monkeypatch.setenv(self.ENV + field, value)
+
+    def _errors(self) -> list[tuple[tuple[object, ...], str]]:
+        with pytest.raises(ValidationError) as caught:
+            STMConfig()
+        return sorted((tuple(e["loc"]), e["type"]) for e in caught.value.errors())
+
+    def test_a_nested_override_alone_is_not_completed_from_the_file(self, tmp_path, monkeypatch):
+        """The check sees the env's `origin` block without the file's
+        `source`, so the file's entry is not used: `prefix` is missing too."""
+        entry = {**FILE_SERVER, "origin": {"source": {"kind": "k"}}}
+        self._use(tmp_path, monkeypatch, entry, ORIGIN__IMPORTED_AT="t")
+
+        assert self._errors() == [
+            ((*self.LOC, "origin", "source"), "missing"),
+            ((*self.LOC, "prefix"), "missing"),
+        ]
+
+    def test_a_nested_override_beside_a_prefix_still_lacks_the_files_block(
+        self, tmp_path, monkeypatch
+    ):
+        entry = {**FILE_SERVER, "origin": {"source": {"kind": "k"}}}
+        self._use(tmp_path, monkeypatch, entry, PREFIX="ev", ORIGIN__IMPORTED_AT="t")
+
+        assert self._errors() == [((*self.LOC, "origin", "source"), "missing")]
+
+    def test_an_accepted_entry_can_still_fail_on_a_nested_file_value(self, tmp_path, monkeypatch):
+        """The check sees the env's `selective` block in place of the file's,
+        accepts the entry, and the layering then restores `json_depth: 0`."""
+        entry = {**FILE_SERVER, "selective": {"json_depth": 0}}
+        self._use(tmp_path, monkeypatch, entry, PREFIX="ev", SELECTIVE__MAX_PENDING="5")
+
+        assert self._errors() == [((*self.LOC, "selective", "json_depth"), "greater_than")]
+
+    @pytest.mark.parametrize("repair", ["init", "dotenv"])
+    def test_a_source_the_check_does_not_see_can_repair_a_nested_value(
+        self, tmp_path, monkeypatch, repair
+    ):
+        """Why the check is not a deep merge: it would reject this entry for
+        its `json_depth: 0`, and the server would lose the file's `prefix`."""
+        entry = {**FILE_SERVER, "selective": {"json_depth": 0}}
+        self._use(tmp_path, monkeypatch, entry, SELECTIVE__MAX_PENDING="5")
+        if repair == "init":
+            kwargs: dict[str, object] = {
+                "proxy": {"upstream_servers": {"fake": {"selective": {"json_depth": 3}}}}
+            }
+        else:
+            dotenv = tmp_path / "repair.env"
+            dotenv.write_text(self.ENV + "SELECTIVE__JSON_DEPTH=3\n", encoding="utf-8")
+            kwargs = {"_env_file": str(dotenv)}
+
+        server = STMConfig(**kwargs).proxy.upstream_servers["fake"]
+
+        assert (server.prefix, server.command) == ("fk", "file-server")
+        assert (server.selective.json_depth, server.selective.max_pending) == (3, 5)
 
 
 class TestCliConfigPathInjection:
