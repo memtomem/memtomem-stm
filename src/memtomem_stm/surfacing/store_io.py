@@ -169,11 +169,16 @@ async def close_store_on_worker(
       is retired, as before: the writes still queued are dropped, and so is
       the slot if it has not started, which lets the close go ahead behind
       the write in flight.
-    - **Failure.** A close the wait sees finish raises its own exception
-      here, ``TimeoutError`` included, and leaves the executor installed, as
-      before; only a close that succeeded retires it. One that finishes after
-      the deadline, or after the caller was cancelled, is logged once by this
-      module as its summary, never with its text.
+    - **Failure.** A close the wait sees finish with an ``Exception`` raises
+      it here, ``TimeoutError`` included. One that finishes with any other
+      ``BaseException`` — a group mixing a cancellation with a failure, say —
+      is logged once by this module as its summary and the call returns: it
+      came from the close thread, not from this caller, and raising it would
+      pass the teardown callers' ``except Exception`` (#1713). Neither retires
+      the executor; only a close that succeeded does. When the deadline
+      expires or the wait is interrupted, cancellation included, the close's
+      failure, whether already recorded or still to come, is logged once by
+      this module as its summary, never with its text.
     - **Cancellation** ends the wait and nothing else: the slot stays queued,
       the close still runs in its turn, and its failure is logged.
     - **Overlapping teardowns.** A slot that another teardown's
@@ -237,7 +242,12 @@ async def close_store_on_worker(
     if failure is not None:
         # As before: a close that failed in time leaves the worker installed,
         # so writes queued behind it — possibly for another store — still run.
-        raise failure
+        # Classified by its real type, the way ``except Exception`` matches.
+        if issubclass(type(failure), Exception):
+            raise failure
+        # Not this caller's cancellation or interrupt: the close thread's.
+        _log_close_failure(failure)
+        return
     _retire(executor)
 
 

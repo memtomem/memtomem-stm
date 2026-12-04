@@ -893,9 +893,10 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[STMContext]:
                         # statement runs (#996).
                         await close_store_on_worker(feedback_tracker.close)
                     except Exception as exc:
-                        # The summary, not the traceback: the close's own
-                        # exception reaches here (#1695), and its message can
-                        # quote a path.
+                        # The summary, not the traceback: a close that failed
+                        # in time with an Exception reaches here (#1695), and
+                        # its message can quote a path. Any other BaseException
+                        # from the close is logged by store_io (#1713).
                         log_close_failure(
                             logger, logging.WARNING, "Failed to close feedback_tracker: %s", exc
                         )

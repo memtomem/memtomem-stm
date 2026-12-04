@@ -152,17 +152,28 @@ changes inline only. See the deprecation policy in
   holds a slot on the worker: once that slot is reached, the close comes after
   the writes queued before it on that worker and before those queued after it.
   When teardown gives up waiting, the queue is dropped as before and the close
-  goes ahead behind the write in flight. A failure is raised to the teardown
-  when the close finishes in time, and both teardown paths now log it as a
-  summary instead of a traceback; otherwise it is logged once as a summary. Not
-  covered: if the host stops its event loop for good before the teardown
-  resumes, a failure is logged only when the loop was already closed as the
-  close finished.
+  goes ahead behind the write in flight. A failure that is an `Exception` is
+  raised to the teardown when the close finishes in time, and both teardown
+  paths now log it as a summary instead of a traceback; otherwise it is logged
+  once as a summary. Not covered: if the host stops its event loop for good
+  before the teardown resumes, a failure is logged only when the loop was
+  already closed as the close finished.
   **Behavior change**: the close never runs on the event loop any more — a
   process that wrote nothing to the store now starts the feedback-I/O thread
   once at teardown to close it — and its failure log lines read `Feedback store
   close failed: <summary>`, `Failed to close feedback_tracker: <summary>` and
   `tracker close failed: <summary>`, without a traceback.
+- A feedback-store close at teardown that fails in time with a
+  `BaseException` that is not an `Exception` — a group that mixes a
+  cancellation with a real failure, for one — no longer cuts the teardown
+  short (issue #1713). It was raised to both teardown paths, which catch only
+  `Exception`: it escaped them unlogged as a summary, and the daemon skipped
+  stopping its LTM adapter and removing its handshake file. It came from the
+  close's own thread, not from a cancellation of the teardown, so it is now
+  logged once as `Feedback store close failed: <summary>` and the teardown
+  goes on. A close that fails in time with an `Exception` is still raised to
+  the teardown, and a cancellation of the teardown while it waits for the
+  close still propagates.
 - A host write the `claude` CLI makes is now refused when its file is the
   proxy config, as the writes STM makes itself have been since 0.8.0 (issue
   #1648). `prune` (also `add --from-clients --prune` and `init
