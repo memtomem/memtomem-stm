@@ -2722,8 +2722,10 @@ class TestJoinAttribution:
         from memtomem_stm.proxy import manager as manager_mod
 
         real_join_owner = manager_mod._join_owner
+        owner_tasks: list[asyncio.Task] = []
 
         async def watch_join_owner(task):
+            owner_tasks.append(task)
             joining.set()
             await real_join_owner(task)
 
@@ -2744,10 +2746,18 @@ class TestJoinAttribution:
                 caller.uncancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(caller, 5)
+                # The caller left the join; the owner keeps unwinding on its own.
+                (owner_task,) = owner_tasks
+                assert not owner_task.done()
             finally:
                 release.set()
                 with contextlib.suppress(BaseException):
                     await caller
+            # The unwind the caller left runs to its end once released.
+            await asyncio.wait_for(asyncio.wait({owner_task}), 5)
+            assert owner_task.cancelled()
+
+        assert transport.exited
 
         assert "srv" not in mgr._connections
 
@@ -2976,6 +2986,44 @@ class TestJoinAttribution:
         # the three callers that left share between them.
         assert len(calls) == 2
         assert all(future is resources.stack_close for future in calls)
+
+    def test_a_close_from_another_loop_leaves_the_unwind_callbacks_untouched(self):
+        """A close from another loop is refused before it touches the pending
+        unwind's callbacks. That loop may run in another thread, where moving
+        the callback a caller that left earlier attached could drop it, and
+        the unwind's later failure would then be reported raw."""
+
+        class RecordingFuture(asyncio.Future):
+            def __init__(self, *, loop):
+                super().__init__(loop=loop)
+                self.callback_calls: list[str] = []
+
+            def add_done_callback(self, fn, *, context=None):
+                self.callback_calls.append("add")
+                super().add_done_callback(fn, context=context)
+
+            def remove_done_callback(self, fn):
+                self.callback_calls.append("remove")
+                return super().remove_done_callback(fn)
+
+        first_loop = asyncio.new_event_loop()
+        try:
+            unwind = RecordingFuture(loop=first_loop)
+            resources = _injected_resources(_gated(asyncio.Event()))
+            resources.stack_close = unwind  # type: ignore[assignment]
+
+            async def close_elsewhere() -> None:
+                await ProxyManager._close_connection_resources(resources)
+
+            with pytest.raises(
+                RuntimeError, match="another event loop|attached to a different loop"
+            ):
+                asyncio.run(close_elsewhere())
+
+            assert unwind.callback_calls == []
+            assert not unwind.done()
+        finally:
+            first_loop.close()
 
     async def test_a_caller_that_left_does_not_keep_its_context_alive(self):
         import contextvars

@@ -1093,18 +1093,22 @@ async def _join_unwind(future: asyncio.Future[Any]) -> None:
 
     What these joins used ``shield`` for is kept. A future already done
     returns without yielding, so a cancellation pending on the caller lands at
-    its next await rather than here. The wait is made on *future*'s own loop,
-    so a future still pending on another loop is refused at once
-    (``RuntimeError``) rather than waited on forever. A caller that leaves
-    early, cancelled or closed, leaves one shared callback behind that marks
-    the outcome read, whatever the number of such callers, and it holds no
-    caller's context. Not kept: on Python 3.14, ``shield`` also records the
-    caller as awaiting *future* for ``asyncio.capture_call_graph()``; this
-    wait does not.
+    its next await rather than here. A future still pending on another loop is
+    refused at once (``RuntimeError``) rather than waited on forever, before
+    any of its callbacks is touched: that loop may run in another thread, and
+    the callbacks a caller that left earlier attached must stay in place. A
+    caller that leaves early, cancelled or closed, leaves one shared callback
+    behind that marks the outcome read, whatever the number of such callers,
+    and it holds no caller's context. Not kept: on Python 3.14, ``shield``
+    also records the caller as awaiting *future* for
+    ``asyncio.capture_call_graph()``; this wait does not.
     """
     if future.done():
         return
-    finished = future.get_loop().create_future()
+    loop = asyncio.get_running_loop()
+    if future.get_loop() is not loop:
+        raise RuntimeError("the awaited unwind is pending on another event loop")
+    finished = loop.create_future()
 
     def wake(done: asyncio.Future[Any]) -> None:
         _mark_outcome_retrieved(done)
