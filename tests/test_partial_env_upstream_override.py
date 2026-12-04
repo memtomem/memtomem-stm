@@ -581,7 +581,8 @@ class TestEligibilityIsOneLevelDeep:
     def test_an_accepted_entry_can_fail_on_a_nested_value_the_env_hid(self, tmp_path, monkeypatch):
         """The env's `selective` block hides the file's invalid `json_depth`
         from the check, so the entry is supplied and the real layering then
-        fails on it, although the environment alone would build."""
+        fails on it, although the same variables build over a file entry
+        without that invalid value."""
         path = write_config(tmp_path, {"gh": {"prefix": "gh", "selective": {"json_depth": 0}}})
         self._env(monkeypatch, path, PREFIX="gh", SELECTIVE__MAX_PENDING="5")
 

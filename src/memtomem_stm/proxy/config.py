@@ -3165,8 +3165,9 @@ def _completed_entry_validates(file_entry: dict[str, Any], env_entry: dict[str, 
     layering on an invalid nested value the environment's block hid from it,
     and an entry it rejects for a nested block the environment left incomplete
     could have been completed. A deep merge is not a drop-in fix: this check
-    does not see higher-precedence sources such as init kwargs or a dotenv
-    file, and would refuse an entry whose invalid nested value they replace.
+    does not see the sources ranked above this one, such as init kwargs or a
+    dotenv file, and would refuse an entry whose invalid nested value they
+    replace.
     """
     try:
         UpstreamServerConfig.model_validate({**file_entry, **env_entry})
