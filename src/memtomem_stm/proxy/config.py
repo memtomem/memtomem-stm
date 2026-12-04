@@ -610,14 +610,19 @@ def _unreachable_parent_step(expanded: Path) -> OSError | None:
     CLI would read and write while the server reads the path as missing (#1719).
 
     Every judgement is an OS call on a prefix of the spelling as written: each
-    ``..`` is stepped through by ``os.stat`` of the prefix ending in it, so
-    where the OS itself steps through such a ``..`` (Win32 normalizes it
-    lexically) nothing is reported. Off Windows, a dangling symlink (``os.stat``
-    through it finds no entry) has its target spliced in, the way ``resolve()``
-    follows it, and any other refusal of a link (``ELOOP``, ``EACCES``) is the
-    OS's answer, returned as is. Win32 drops a component a later ``..`` cancels
-    before it looks anything up, so links are not judged there. Never raises.
+    ``..`` is stepped through by ``os.stat`` of the prefix ending in it, and a
+    dangling symlink (``os.stat`` through it finds no entry) has its target
+    spliced in, the way ``resolve()`` follows it; any other refusal of a link
+    (``ELOOP``, ``EACCES``) is the OS's answer, returned as is.
+
+    Always ``None`` on Windows: Win32 normalizes ``..`` lexically before it
+    looks anything up, so ``resolve()`` already reads such a spelling as the OS
+    does, and a stat of ``missing\\sub\\..`` would refuse a file ``init``
+    can create. Extended-length (``\\\\?\\``) paths skip that normalization
+    and are not examined. Never raises.
     """
+    if sys.platform == "win32":
+        return None
     try:
         parts = list(expanded.parts)
         links = 0
@@ -629,7 +634,7 @@ def _unreachable_parent_step(expanded: Path) -> OSError | None:
                     os.stat(prefix)
                 except OSError as exc:
                     return exc
-            elif sys.platform != "win32" and os.path.islink(prefix):
+            elif os.path.islink(prefix):
                 try:
                     os.stat(prefix)
                 except (FileNotFoundError, NotADirectoryError):

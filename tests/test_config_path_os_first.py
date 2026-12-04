@@ -555,11 +555,15 @@ def _parent_step(path: Path) -> OSError | None:
 
 def test_parent_step_through_a_missing_dir(tmp_path):
     error = _parent_step(tmp_path / "missing" / ".." / "new.json")
+    nested = _parent_step(tmp_path / "missing" / "sub" / ".." / "new.json")
     if sys.platform == "win32":
-        # Win32 normalizes ``missing\..`` before the filesystem sees it.
-        assert error is None
+        # Win32 normalizes ``..`` lexically before the filesystem sees it, the
+        # way ``resolve()`` reads it, so ``missing\new.json`` is what init
+        # creates and what the server then reads through this spelling.
+        assert (error, nested) == (None, None)
     else:
         assert isinstance(error, FileNotFoundError)
+        assert isinstance(nested, FileNotFoundError)
 
 
 @posix_only

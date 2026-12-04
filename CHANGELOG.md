@@ -56,16 +56,17 @@ changes inline only. See the deprecation policy in
       `register` emit it in their setup document's `config_path`.
     - Before, the commands that write the config wrote that sibling, and
       `init` created it when it was absent.
-  - `status`, `list` and `health` report the same failure, instead of the
-    sibling's contents or a `config_not_found` that named the sibling.
+  - `status`, `list`, `health`, `gateway status` and `gateway explain` report
+    the same failure, instead of the sibling's contents or, for `status` and
+    `list`, a `config_not_found` that named the sibling.
   - `doctor` fails its `config_file` check, and `stats` reports the config as
     `invalid`.
   - `init --resume` with such a path no longer counts as resuming a named
     file, so a rejected `MEMTOMEM_STM_PROXY` block refuses it (#1596).
   - Unchanged: `mms config validate` still reports a `..` after a missing
-    component as a missing file, as the server reads it. Where the OS itself
-    steps through such a `..` lexically (ordinary Windows paths), nothing
-    changes; on Windows a symlink target is not examined.
+    component as a missing file, as the server reads it. Nothing changes on
+    Windows, where Win32 steps through `..` lexically, as `resolve()` does;
+    extended-length (`\\?\`) paths, which skip that step, are not examined.
 
 ### Fixed
 
