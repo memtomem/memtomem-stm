@@ -8,6 +8,10 @@ file as missing — and ``add`` went on to try to create it.
 
 The fixture is ``loop/proxy.json`` with ``loop`` a symlink to itself: ``stat``
 fails with ``ELOOP`` on every version, ``resolve()`` raises on 3.12 only.
+
+A ``..`` the OS cannot step through is the same failure (#1719): the server
+reads ``nope/../proxy.json`` as missing, while ``resolve()`` drops the ``..``
+and the commands read and wrote the sibling.
 """
 
 from __future__ import annotations
@@ -41,6 +45,31 @@ def looping(tmp_path: Path, home: Path) -> Path:
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
     return loop / "proxy.json"
+
+
+def _sibling(root: Path) -> Path:
+    sibling = root / "proxy.json"
+    sibling.write_text(
+        json.dumps({"enabled": True, "upstream_servers": {"keep": {"command": "x"}}})
+    )
+    return sibling
+
+
+# Spellings the commands cannot use: the OS cannot examine the first, and the
+# other two have a ``..`` after a component the OS cannot reach, which
+# ``resolve()`` drops lexically (#1719) — onto the looping path, and onto a
+# readable sibling the server never reads through this spelling.
+_UNUSABLE = ["loop", "dotdot-to-loop", "dotdot-to-sibling"]
+
+
+@pytest.fixture(params=_UNUSABLE)
+def unusable(request: pytest.FixtureRequest, tmp_path: Path, looping: Path) -> Path:
+    if request.param == "loop":
+        return looping
+    if request.param == "dotdot-to-loop":
+        return tmp_path / "absent" / ".." / "loop" / "proxy.json"
+    _sibling(tmp_path)
+    return tmp_path / "nope" / ".." / "proxy.json"
 
 
 def _tree(root: Path) -> set[str]:
@@ -83,20 +112,28 @@ _JSON_ACTIONS: dict[str, str] = {
 
 
 @pytest.mark.parametrize("name", sorted(_COMMANDS))
-def test_command_reports_a_read_failure(name: str, looping: Path, tmp_path: Path) -> None:
+def test_command_reports_a_read_failure(name: str, unusable: Path, tmp_path: Path) -> None:
     before = _tree(tmp_path)
-    result = CliRunner().invoke(cli, [*_COMMANDS[name], "--config", str(looping)], input="")
+    sibling = tmp_path / "proxy.json"
+    original = sibling.read_bytes() if sibling.exists() else None
+    result = CliRunner().invoke(cli, [*_COMMANDS[name], "--config", str(unusable)], input="")
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
     assert "Failed to read" in result.stderr
     assert "not found" not in result.output.lower()
+    if ".." in unusable.parts:
+        # The OS's refusal at ``absent/..``/``nope/..``, not 3.12's ``resolve()``
+        # raising on the loop it would have walked into.
+        assert ": FileNotFoundError" in result.stderr
     assert _tree(tmp_path) == before
+    if original is not None:
+        assert sibling.read_bytes() == original
 
 
 @pytest.mark.parametrize("name", sorted(_JSON_ACTIONS))
-def test_json_failure_document_is_config_unreadable(name: str, looping: Path) -> None:
-    args = [*_COMMANDS[name], "--json", "--config", str(looping)]
+def test_json_failure_document_is_config_unreadable(name: str, unusable: Path) -> None:
+    args = [*_COMMANDS[name], "--json", "--config", str(unusable)]
     result = CliRunner().invoke(cli, args, input="")
 
     assert result.exit_code == 1, result.output
@@ -104,6 +141,12 @@ def test_json_failure_document_is_config_unreadable(name: str, looping: Path) ->
     assert document["action"] == _JSON_ACTIONS[name]
     assert document["ok"] is False
     assert document["error"] == "config_unreadable"
+    # The spelling as given, never the file ``resolve()`` would have picked.
+    assert document["path"] == str(unusable)
+    if ".." in unusable.parts:
+        # The OS's refusal at ``absent/..``/``nope/..`` — not 3.12's
+        # ``resolve()`` raising on the loop it would have walked into.
+        assert document["message"].endswith(": FileNotFoundError")
     assert "Error:" in result.stderr
 
 
@@ -118,15 +161,29 @@ def _setup_document(result) -> dict:
 
 
 @pytest.mark.parametrize("name", ["init", "register"])
-@pytest.mark.parametrize("spelling", ["loop", "unknown-user"])
-def test_setup_json_document_is_config_unreadable(name: str, spelling: str, looping: Path) -> None:
-    config = str(looping) if spelling == "loop" else "~nosuchuser_1654/proxy.json"
+def test_setup_json_document_is_config_unreadable(name: str, unusable: Path) -> None:
+    config = str(unusable)
+    result = CliRunner().invoke(cli, [*_COMMANDS[name], "--json", "--config", config], input="")
+
+    document = _setup_document(result)
+    assert document["action"] == name
+    assert document["error"] == "config_unreadable"
+    assert document["message"].startswith(f"Failed to read {config}: ")
+    if ".." in unusable.parts:
+        assert document["message"].endswith(": FileNotFoundError")
+    assert document["config_path"] == config
+
+
+@pytest.mark.parametrize("name", ["init", "register"])
+def test_setup_json_document_for_an_unknown_user(name: str, home: Path) -> None:
+    config = "~nosuchuser_1654/proxy.json"
     result = CliRunner().invoke(cli, [*_COMMANDS[name], "--json", "--config", config], input="")
 
     document = _setup_document(result)
     assert document["action"] == name
     assert document["error"] == "config_unreadable"
     assert document["message"].startswith("Failed to read ")
+    assert document["config_path"] == config
 
 
 def test_setup_error_comes_from_the_command_not_a_second_look(
@@ -228,30 +285,28 @@ def test_init_with_an_unresolvable_default_path_still_names_its_own_config(
     assert config.exists()
 
 
-# Controls: an examinable path reads exactly as before.
+# A ``..`` the OS cannot step through (#1719). The server reads such a spelling
+# as missing; the commands used to read and write the sibling ``resolve()``
+# drops onto, which the server never reads through it. They now refuse it.
+
+_ADD = ["add", "foo", "--command", "echo", "--prefix", "foo"]
+_INIT_DEMO = ["init", "--demo", "--no-validate", "--client", "skip"]
 
 
-def test_lexical_sibling_is_still_the_file_add_updates(tmp_path: Path, home: Path) -> None:
-    """``nope/../proxy.json`` with ``nope`` absent: the CLI keeps reading the
-    sibling it always read (the server reads missing — a separate divergence)."""
-    sibling = tmp_path / "proxy.json"
-    sibling.write_text(
-        json.dumps({"enabled": True, "upstream_servers": {"keep": {"command": "x"}}})
-    )
+def test_add_refuses_a_lexical_sibling(tmp_path: Path, home: Path) -> None:
+    sibling = _sibling(tmp_path)
+    original = sibling.read_bytes()
     spelled = tmp_path / "nope" / ".." / "proxy.json"
 
-    result = CliRunner().invoke(
-        cli, ["add", "foo", "--command", "echo", "--prefix", "foo", "--config", str(spelled)]
-    )
+    result = CliRunner().invoke(cli, [*_ADD, "--json", "--config", str(spelled)])
 
-    assert result.exit_code == 0, result.output
-    servers = json.loads(sibling.read_text())["upstream_servers"]
-    assert set(servers) == {"keep", "foo"}
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"] == "config_unreadable"
+    assert sibling.read_bytes() == original
 
 
-def test_lexical_sibling_still_stops_init(tmp_path: Path, home: Path) -> None:
-    sibling = tmp_path / "proxy.json"
-    sibling.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
+def test_init_refuses_a_lexical_sibling(tmp_path: Path, home: Path) -> None:
+    sibling = _sibling(tmp_path)
     original = sibling.read_bytes()
     spelled = tmp_path / "nope" / ".." / "proxy.json"
 
@@ -260,8 +315,100 @@ def test_lexical_sibling_still_stops_init(tmp_path: Path, home: Path) -> None:
     )
 
     assert result.exit_code == 1, result.output
-    assert "config already exists" in result.output
+    assert f"Failed to read {spelled}" in result.stderr
+    assert "config already exists" not in result.output
     assert sibling.read_bytes() == original
+
+
+def test_init_does_not_create_a_file_the_spelling_cannot_reach(tmp_path: Path, home: Path) -> None:
+    spelled = tmp_path / "nope" / ".." / "fresh.json"
+
+    result = CliRunner().invoke(cli, [*_INIT_DEMO, "--config", str(spelled)], input="")
+
+    assert result.exit_code == 1, result.output
+    assert "Failed to read" in result.stderr
+    assert not (tmp_path / "fresh.json").exists()
+
+
+@pytest.mark.parametrize("via", ["link", "sub/../link"])
+def test_a_dangling_link_whose_target_steps_out_of_a_missing_dir(
+    via: str, tmp_path: Path, home: Path
+) -> None:
+    sibling = _sibling(tmp_path)
+    original = sibling.read_bytes()
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "link").symlink_to(Path("nope") / ".." / "proxy.json")
+    spelled = tmp_path / via
+
+    status = CliRunner().invoke(cli, ["status", "--json", "--config", str(spelled)])
+    add = CliRunner().invoke(cli, [*_ADD, "--json", "--config", str(spelled)])
+
+    assert status.exit_code == 1, status.output
+    assert json.loads(status.stdout)["error"] == "config_unreadable"
+    assert add.exit_code == 1, add.output
+    assert json.loads(add.stdout)["error"] == "config_unreadable"
+    assert sibling.read_bytes() == original
+
+
+def test_a_file_component_before_dotdot(tmp_path: Path, home: Path) -> None:
+    sibling = _sibling(tmp_path)
+    original = sibling.read_bytes()
+    (tmp_path / "f").write_text("not a directory")
+    spelled = tmp_path / "f" / ".." / "proxy.json"
+
+    result = CliRunner().invoke(cli, [*_ADD, "--json", "--config", str(spelled)])
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"] == "config_unreadable"
+    assert sibling.read_bytes() == original
+
+
+def test_doctor_fails_the_config_check_for_a_lexical_sibling(tmp_path: Path, home: Path) -> None:
+    _sibling(tmp_path)
+    spelled = tmp_path / "nope" / ".." / "proxy.json"
+
+    result = CliRunner().invoke(cli, ["doctor", "--json", "--config", str(spelled)])
+
+    report = json.loads(result.stdout)
+    (check,) = [c for c in report["checks"] if c["id"] == "config_file"]
+    assert check["status"] == "FAIL"
+    assert check["detail"].startswith("cannot be examined: ")
+
+
+# Controls: an examinable path reads exactly as before.
+
+
+def test_reachable_dotdot_is_still_the_file_add_updates(tmp_path: Path, home: Path) -> None:
+    sibling = _sibling(tmp_path)
+    (tmp_path / "sub").mkdir()
+    spelled = tmp_path / "sub" / ".." / "proxy.json"
+
+    result = CliRunner().invoke(cli, [*_ADD, "--config", str(spelled)])
+
+    assert result.exit_code == 0, result.output
+    assert set(json.loads(sibling.read_text())["upstream_servers"]) == {"keep", "foo"}
+
+
+def test_dangling_link_to_a_new_file_is_still_created(tmp_path: Path, home: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "link").symlink_to(Path("sub") / "new.json")
+
+    result = CliRunner().invoke(cli, [*_INIT_DEMO, "--config", str(tmp_path / "link")], input="")
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "sub" / "new.json").exists()
+
+
+def test_dotdot_after_a_symlinked_dir_is_its_physical_parent(tmp_path: Path, home: Path) -> None:
+    (tmp_path / "sub" / "inner").mkdir(parents=True)
+    (tmp_path / "dl").symlink_to(Path("sub") / "inner")
+    spelled = tmp_path / "dl" / ".." / "new.json"
+
+    result = CliRunner().invoke(cli, [*_INIT_DEMO, "--config", str(spelled)], input="")
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "sub" / "new.json").exists()
+    assert not (tmp_path / "new.json").exists()
 
 
 def test_readable_and_absent_paths_keep_their_resolved_spelling(tmp_path: Path, home: Path) -> None:

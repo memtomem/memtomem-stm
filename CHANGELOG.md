@@ -38,6 +38,34 @@ changes inline only. See the deprecation policy in
   cache key schema moves to v10, so rows cached by 0.8.0 (schema v9) are
   purged once on the first successful open after the upgrade. See
   [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
+- A config path with a `..` that the OS cannot step through is now
+  unreadable in the `mms` commands that examine the proxy config file
+  themselves (issue #1719). Such a `..` follows a missing component, a file or
+  a directory without search permission, or sits in the target of a symlink
+  the OS cannot follow, as in `nope/../proxy.json` with `nope` absent. The
+  server reads a `..` after a missing component as a missing file, while these
+  commands dropped the `..` the way `resolve()` does and used the file next to
+  it. **Behavior change**:
+  - `add`, `remove`, `prune`, `eject`, `tune`, `surfacing`, `gateway mode`,
+    `project route`, `init` and `register` now fail with `Failed to read
+    <path>` and exit 1, naming the path as given, made absolute but not
+    resolved.
+    - With `--json`, `add`, `remove`, `prune`, `eject`, `tune`, `status`,
+      `list`, `health`, `gateway status`, `gateway explain` and
+      `project route` emit `config_unreadable` with that `path`. `init` and
+      `register` emit it in their setup document's `config_path`.
+    - Before, the commands that write the config wrote that sibling, and
+      `init` created it when it was absent.
+  - `status`, `list` and `health` report the same failure, instead of the
+    sibling's contents or a `config_not_found` that named the sibling.
+  - `doctor` fails its `config_file` check, and `stats` reports the config as
+    `invalid`.
+  - `init --resume` with such a path no longer counts as resuming a named
+    file, so a rejected `MEMTOMEM_STM_PROXY` block refuses it (#1596).
+  - Unchanged: `mms config validate` still reports a `..` after a missing
+    component as a missing file, as the server reads it. Where the OS itself
+    steps through such a `..` lexically (ordinary Windows paths), nothing
+    changes; on Windows a symlink target is not examined.
 
 ### Fixed
 

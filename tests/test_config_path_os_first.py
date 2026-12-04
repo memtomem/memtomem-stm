@@ -540,3 +540,100 @@ async def test_lifespan_starts_and_reports_a_looped_config_path(tmp_path, monkey
         "WARNING: proxy config file could not be loaded at startup, "
         f"and no valid file has been loaded since: {app.proxy_config_error}"
     )
+
+
+# ``_unreachable_parent_step``: the CLI's check for a spelling the OS reads as
+# absent because of a ``..`` it cannot step through (#1719). Each case is the OS's
+# own answer for that ``..``; ``resolve()`` would name the sibling instead.
+
+
+def _parent_step(path: Path) -> OSError | None:
+    from memtomem_stm.proxy.config import _unreachable_parent_step
+
+    return _unreachable_parent_step(path)
+
+
+def test_parent_step_through_a_missing_dir(tmp_path):
+    error = _parent_step(tmp_path / "missing" / ".." / "new.json")
+    if sys.platform == "win32":
+        # Win32 normalizes ``missing\..`` before the filesystem sees it.
+        assert error is None
+    else:
+        assert isinstance(error, FileNotFoundError)
+
+
+@posix_only
+def test_parent_step_through_a_file(tmp_path):
+    (tmp_path / "f").write_text("file")
+    assert isinstance(_parent_step(tmp_path / "f" / ".." / "x.json"), NotADirectoryError)
+
+
+@posix_only
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root traverses 000")
+def test_parent_step_through_an_untraversable_dir(tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert os.stat(locked)  # the dir itself is visible; stepping through it is not
+        assert isinstance(_parent_step(locked / ".." / "x.json"), PermissionError)
+    finally:
+        locked.chmod(0o700)
+
+
+@posix_only
+def test_parent_step_inside_a_dangling_link_target(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "link").symlink_to(Path("nope") / ".." / "x.json")
+    assert isinstance(_parent_step(tmp_path / "link"), FileNotFoundError)
+    assert isinstance(_parent_step(tmp_path / "sub" / ".." / "link"), FileNotFoundError)
+
+
+@posix_only
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root traverses 000")
+def test_parent_step_inside_a_link_target_through_an_untraversable_dir(tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (tmp_path / "vialocked").symlink_to(Path("locked") / ".." / "x.json")
+    locked.chmod(0)
+    try:
+        assert isinstance(_parent_step(tmp_path / "vialocked"), PermissionError)
+    finally:
+        locked.chmod(0o700)
+
+
+@posix_only
+def test_parent_step_through_a_link_chain_past_the_os_limit(tmp_path):
+    # 50 links to an existing dir: past the OS's own limit (32 on macOS, 40 on
+    # Linux), so stepping through ``chain/..`` is ELOOP, while ``resolve()``
+    # follows every link and names the sibling.
+    (tmp_path / "sub").mkdir()
+    previous = tmp_path / "sub"
+    for n in range(50):
+        link = tmp_path / f"l{n}"
+        link.symlink_to(previous.name)
+        previous = link
+    with pytest.raises(OSError) as info:
+        os.stat(previous / "..")
+    assert info.value.errno == errno.ELOOP  # the premise, as this OS reports it
+    error = _parent_step(previous / ".." / "x.json")
+    assert error is not None and error.errno == errno.ELOOP
+
+
+# Controls: every ``..`` the OS can step through is not reported.
+
+
+def test_parent_step_control_reachable_paths(tmp_path):
+    (tmp_path / "sub").mkdir()
+    assert _parent_step(tmp_path / "sub" / ".." / "absent.json") is None
+    assert _parent_step(tmp_path / "a" / "b" / "absent.json") is None  # created by mkdir
+
+
+@posix_only
+def test_parent_step_control_links(tmp_path):
+    (tmp_path / "sub" / "inner").mkdir(parents=True)
+    (tmp_path / "dangling").symlink_to(Path("newdir") / "x.json")
+    (tmp_path / "dl").symlink_to(Path("sub") / "inner")
+    assert _parent_step(tmp_path / "dangling") is None
+    # ``..`` after a symlinked dir is its physical parent, which the OS reaches.
+    assert _parent_step(tmp_path / "dl" / ".." / "new.json") is None

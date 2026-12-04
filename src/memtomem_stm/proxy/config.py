@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import types
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -590,6 +592,65 @@ def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
     except (RuntimeError, ValueError) as exc:
         return False, exc
     return True, None
+
+
+# Symlinks the walk below follows before it reports a loop, like the OS's own
+# bound on symlink traversal (40 on Linux; macOS uses 32).
+_MAX_LINK_STEPS = 40
+
+
+def _unreachable_parent_step(expanded: Path) -> OSError | None:
+    """The OS's error for a ``..`` of *expanded* it cannot step through, else ``None``.
+
+    For a spelling ``_examine_config_path`` found absent. Non-strict
+    ``Path.resolve()`` drops a ``..`` lexically once a component before it
+    cannot be reached (missing, a file, a directory without search
+    permission), also inside the target of a dangling symlink it follows. The
+    spelling then resolves to a file the OS never reaches through it, which the
+    CLI would read and write while the server reads the path as missing (#1719).
+
+    Every judgement is an OS call on a prefix of the spelling as written: each
+    ``..`` is stepped through by ``os.stat`` of the prefix ending in it, so
+    where the OS itself steps through such a ``..`` (Win32 normalizes it
+    lexically) nothing is reported. Off Windows, a dangling symlink (``os.stat``
+    through it finds no entry) has its target spliced in, the way ``resolve()``
+    follows it, and any other refusal of a link (``ELOOP``, ``EACCES``) is the
+    OS's answer, returned as is. Win32 drops a component a later ``..`` cancels
+    before it looks anything up, so links are not judged there. Never raises.
+    """
+    try:
+        parts = list(expanded.parts)
+        links = 0
+        i = 0
+        while i < len(parts):
+            prefix = Path(*parts[: i + 1])
+            if parts[i] == "..":
+                try:
+                    os.stat(prefix)
+                except OSError as exc:
+                    return exc
+            elif sys.platform != "win32" and os.path.islink(prefix):
+                try:
+                    os.stat(prefix)
+                except (FileNotFoundError, NotADirectoryError):
+                    links += 1
+                    if links > _MAX_LINK_STEPS:
+                        return OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(expanded))
+                    target = prefix.parent / os.readlink(prefix)
+                    parts = [*target.parts, *parts[i + 1 :]]
+                    i = 0
+                    continue
+                except OSError as exc:
+                    # The OS refuses this link outright (ELOOP past its own
+                    # symlink limit, EACCES): splicing a target in would walk
+                    # a path the OS never takes.
+                    return exc
+            i += 1
+    except OSError as exc:  # ``readlink`` of a link removed mid-walk
+        return exc
+    except ValueError:  # an embedded NUL: ``_examine_config_path`` reports it
+        return None
+    return None
 
 
 def _examine_config_spelling(path: Path) -> tuple[Path, Path, bool, Exception | None]:

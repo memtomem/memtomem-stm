@@ -11,6 +11,7 @@ wrote a file the operator did not choose and exited 0. Every carrier of
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -333,17 +334,20 @@ def test_init_resume_on_a_named_existing_file_keeps_its_old_outcome(files, monke
     assert files["default"].read_bytes() == before
 
 
-def test_init_resume_exemption_normalizes_the_path_like_init(files, home, monkeypatch):
-    # ``missing/..`` does not exist as written; init resolves it first, and so
-    # does the exemption, so both agree the file exists.
+@pytest.mark.skipif(sys.platform == "win32", reason="Win32 steps through missing\\.. lexically")
+def test_init_resume_exemption_reads_the_path_like_init(files, home, monkeypatch):
+    # ``missing/..`` names no file the OS can reach, so init cannot resume it
+    # (#1719); the exemption reads it the same way and leaves the guard to refuse.
     spelled = home / "missing" / ".." / ".memtomem" / "stm_proxy.json"
+    before = files["default"].read_bytes()
     monkeypatch.setenv(BARE, "[]")
 
     result = CliRunner().invoke(
         cli, ["init", "--resume", "--client", "skip", "--config", str(spelled), "--json"]
     )
 
-    assert (result.exit_code, json.loads(result.stdout)["ok"]) == (0, True), result.output
+    _assert_refused_json(result, "init")
+    assert files["default"].read_bytes() == before
 
 
 def test_init_resume_on_an_absent_named_file_is_refused(home, monkeypatch):
