@@ -556,14 +556,32 @@ def _prune_config(home: Path, scope: str) -> Path:
     return _write_doc(home / "proj" / ".mcp.json", mcpServers=_SV)
 
 
-@pytest.mark.parametrize("scope", ["user", "local", "project"])
-def test_prune_from_a_claude_code_config_that_is_the_proxy_config_is_refused(
-    home, fake_claude, scope
-):
-    config = _prune_config(home, scope)
+CLAUDE_CONFIG_PATH = "a file Claude Code reads its config from"
+
+
+def test_prune_from_a_project_mcp_json_that_is_the_proxy_config_is_refused(home, fake_claude):
+    config = _prune_config(home, "project")
     before = config.read_bytes()
     _assert_prune_refused(config, home, before)
     assert "remove" not in fake_claude.verbs(), fake_claude.calls
+
+
+@pytest.mark.parametrize("scope", ["user", "local"])
+def test_prune_with_claude_codes_config_as_the_proxy_config_is_refused_before_any_write(
+    home, fake_claude, scope
+):
+    # The proxy config is Claude Code's own config, which STM refuses to
+    # write at all (#1716): refused before the host removal, not per row.
+    config = _prune_config(home, scope)
+    before = config.read_bytes()
+    result = CliRunner().invoke(cli, ["prune", "--all", "--yes", "--json", "--config", str(config)])
+    assert result.exit_code == 1, result.output
+    document = json.loads(result.stdout)
+    assert document["error"] == "config_path_is_claude_config", document
+    assert CLAUDE_CONFIG_PATH in document["message"]
+    assert fake_claude.calls == []
+    assert config.read_bytes() == before
+    assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
 
 
 def test_add_from_clients_with_prune_refuses_the_aliased_claude_code_row(home, fake_claude):
@@ -571,12 +589,16 @@ def test_add_from_clients_with_prune_refuses_the_aliased_claude_code_row(home, f
     config = _write_doc(
         home / ".claude.json", mcpServers={"dv": {"command": "echo", "args": ["dv"]}}
     )
+    before = config.read_bytes()
     result = CliRunner().invoke(
         cli, ["add", "--from-clients", "--all", "--prune", "--config", str(config)]
     )
-    assert ALIAS in result.output, result.output
-    assert "give the two separate files" in result.output
-    assert "remove" not in fake_claude.verbs(), fake_claude.calls
+    # Claude Code's config is never written as the proxy config (#1716), so
+    # the import is refused before it saves and the prune never starts.
+    assert result.exit_code == 1, result.output
+    assert CLAUDE_CONFIG_PATH in result.output
+    assert fake_claude.calls == []
+    assert config.read_bytes() == before
     assert not (home / ".memtomem" / "pruned_upstreams.json").exists()
 
 
@@ -719,10 +741,16 @@ def test_fresh_init_refuses_an_aliased_json_registration_before_saving(home, fla
 
 
 def test_fresh_init_refuses_an_aliased_claude_registration_before_saving(home, fake_claude):
+    # The config path is Claude Code's config itself: the more specific
+    # refusal (#1716) comes before the registration alias check (#1648).
     config = home / ".claude.json"
-    result = CliRunner().invoke(cli, [*_FRESH_INIT, "--client", "claude", "--config", str(config)])
+    result = CliRunner().invoke(
+        cli, [*_FRESH_INIT, "--client", "claude", "--json", "--config", str(config)]
+    )
     assert result.exit_code == 1, result.output
-    assert ALIAS in result.output
+    document = json.loads(result.stdout)
+    assert document["error"] == "config_path_is_claude_config", document
+    assert CLAUDE_CONFIG_PATH in document["message"]
     assert not config.exists()
     assert fake_claude.calls == []
 

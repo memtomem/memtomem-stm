@@ -19,6 +19,7 @@ import pytest
 from helpers import GIT_FILE_LAYOUTS, set_home, skip_if_inside_git
 from memtomem_stm.mms.claude_config import (
     ClaudeConfigUnknown,
+    claude_config_candidates,
     claude_global_config,
     claude_project_key,
     read_claude_global_config,
@@ -329,3 +330,53 @@ class TestGlobalConfigWindows:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "\\\\srv\\share\\cfg")
 
         assert claude_global_config() == Path("\\\\srv\\share\\cfg") / ".claude.json"
+
+
+class TestConfigCandidates:
+    """The files a proxy-config write is refused for (#1716)."""
+
+    def test_plain_home(self, home):
+        assert claude_config_candidates() == (
+            home / ".claude.json",
+            home / ".claude-custom-oauth.json",
+            home / ".claude" / ".config.json",
+        )
+
+    def test_absolute_config_dir(self, home, tmp_path, monkeypatch):
+        cfg = tmp_path / "cfg"
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+        assert claude_config_candidates() == (
+            cfg / ".claude.json",
+            cfg / ".claude-custom-oauth.json",
+            cfg / ".config.json",
+        )
+
+    def test_empty_config_dir_has_no_legacy_file(self, home, monkeypatch):
+        # Claude Code probes ./.config.json in its own working directory.
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+        assert claude_config_candidates() == (
+            home / ".claude.json",
+            home / ".claude-custom-oauth.json",
+        )
+
+    @pytest.mark.parametrize("value", ["relative/cfg", "{abs}/a/../cfg", "{abs}/./cfg"])
+    def test_a_config_dir_stm_cannot_place_names_nothing(self, home, tmp_path, monkeypatch, value):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", value.format(abs=tmp_path))
+        assert claude_config_candidates() == ()
+
+    def test_an_unusable_home_names_nothing(self, home, monkeypatch):
+        monkeypatch.setenv("HOME", "relative")
+        monkeypatch.setenv("USERPROFILE", "relative")
+        assert claude_config_candidates() == ()
+
+    def test_the_legacy_directory_is_nfc(self, home, tmp_path, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / NFD_NAME))
+        assert claude_config_candidates()[-1] == Path(str(tmp_path / NFC_NAME)) / ".config.json"
+
+    @pytest.mark.parametrize("config_dir", [None, "cfg"])
+    def test_the_resolved_config_is_a_candidate(self, home, tmp_path, monkeypatch, config_dir):
+        if config_dir is not None:
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / config_dir))
+        resolved = claude_global_config()
+        assert isinstance(resolved, Path)
+        assert resolved in claude_config_candidates()

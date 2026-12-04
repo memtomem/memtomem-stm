@@ -99,6 +99,10 @@ CLAUDE_CONFIG_UNKNOWN_REASONS: dict[str, str] = {
 
 _SEPARATORS = re.compile(r"[\\/]" if sys.platform == "win32" else "/")
 
+_MAIN_NAME = ".claude.json"
+_CUSTOM_OAUTH_NAME = ".claude-custom-oauth.json"
+_LEGACY_NAME = ".config.json"
+
 
 def _joinable_dir(value: str | None) -> bool:
     """Whether ``value`` joins to the same file in Node and in Python.
@@ -156,7 +160,7 @@ def claude_global_config() -> Path | ClaudeConfigUnknown:
     if config_dir is None and home is None:
         return ClaudeConfigUnknown("home")
     config_home = config_dir if config_dir is not None else os.path.join(str(home), ".claude")
-    legacy = Path(unicodedata.normalize("NFC", config_home)) / ".config.json"
+    legacy = Path(unicodedata.normalize("NFC", config_home)) / _LEGACY_NAME
     try:
         legacy.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -165,7 +169,35 @@ def claude_global_config() -> Path | ClaudeConfigUnknown:
         return ClaudeConfigUnknown("legacy_config")
     else:
         return ClaudeConfigUnknown("legacy_config")
-    return Path(config_dir or str(home)) / ".claude.json"
+    return Path(config_dir or str(home)) / _MAIN_NAME
+
+
+def claude_config_candidates() -> tuple[Path, ...]:
+    """Every file Claude Code may read its global config from, as far as STM can name it (#1716).
+
+    The rule :func:`claude_global_config` documents, without choosing between
+    the names: the main file under both names (plain and custom-OAuth, since
+    the environment ``mms`` runs under need not be Claude Code's) in
+    ``CLAUDE_CONFIG_DIR || homedir``, and the legacy ``.config.json`` in
+    ``NFC(CLAUDE_CONFIG_DIR ?? homedir/.claude)``. A directory is used only
+    when :func:`_joinable_dir` accepts it, as there: a relative value, or one
+    with a ``.`` or ``..`` component, names a file STM cannot place, and an
+    empty ``CLAUDE_CONFIG_DIR`` puts the legacy file in Claude Code's own
+    working directory. Such files are left out, not guessed at.
+    """
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    home = _home_dir()
+    candidates: list[Path] = []
+    main_dir = config_dir if config_dir else home
+    if main_dir is not None and _joinable_dir(main_dir):
+        candidates += [Path(main_dir) / _MAIN_NAME, Path(main_dir) / _CUSTOM_OAUTH_NAME]
+    if config_dir is None:
+        if home is not None:
+            legacy_home = os.path.join(home, ".claude")
+            candidates.append(Path(unicodedata.normalize("NFC", legacy_home)) / _LEGACY_NAME)
+    elif _joinable_dir(config_dir):
+        candidates.append(Path(unicodedata.normalize("NFC", config_dir)) / _LEGACY_NAME)
+    return tuple(candidates)
 
 
 @dataclass(frozen=True)

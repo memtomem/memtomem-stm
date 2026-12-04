@@ -28,7 +28,8 @@ F = TypeVar("F", bound=Callable[..., Any])
 class ConfigWriteError(click.ClickException):
     """An ``OSError`` from the proxy-config write path, after the command
     decided to write (#1176) — or a ``RecursionError`` from serializing the
-    config before that write (#1280).
+    config before that write (#1280) — or a config path that cannot be
+    resolved, found before the write would fail on it (#1716).
 
     Raised by ``_save`` (the serialize and the atomic replace) and ``_backup_config_snapshot``
     (the pre-apply backup) in ``cli.proxy``; rendered by
@@ -49,10 +50,33 @@ class ConfigWriteError(click.ClickException):
 
     code = "config_write_failed"
 
-    def __init__(self, step: str, path: Path, exc: OSError | RecursionError) -> None:
+    def __init__(
+        self, step: str, path: Path, exc: OSError | RecursionError | RuntimeError | ValueError
+    ) -> None:
         tail = f"({type(exc).__name__}); the file was not replaced by this write"
         self.raw_message = f"cannot {step} {path} {tail}"
         super().__init__(f"cannot {step} {_disp(str(path))} {tail}")
+        self.path = path
+
+
+class ConfigPathRefused(ConfigWriteError):
+    """A proxy-config write refused because the file is one Claude Code reads its config from (#1716).
+
+    Raised before anything is written, so the message says that this write
+    did not happen rather than giving the ``OSError`` tail of the base class.
+    ``reason`` is the raw sentence naming the Claude Code file (or why STM
+    cannot tell); paths in it are operator-supplied, so the terminal line is
+    display-escaped whole.
+    """
+
+    code = "config_path_is_claude_config"
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.raw_message = (
+            f"refusing to write the proxy config {path}: {reason}; nothing was written. "
+            "Use another --config path (if this file holds an STM proxy config, move it first)"
+        )
+        click.ClickException.__init__(self, _disp(self.raw_message))
         self.path = path
 
 

@@ -41,6 +41,24 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- A proxy-config write to a file Claude Code reads its config from is now
+  refused (issue #1716). `--config` could name Claude Code's
+  `.claude.json`, `.claude-custom-oauth.json` or legacy `.config.json`;
+  `mms init --client claude --config ~/.claude/.config.json` created the
+  file, which Claude Code then takes as its legacy config, and refused the
+  registration afterwards while saying "nothing was written", and `mms add`
+  wrote it with exit 0. Every command that writes the proxy config now
+  refuses such a path before that write and before any validation probe,
+  host change in `prune` or `eject`, prune backup-log entry, or `tune
+  --apply` / `project route --apply` backup slot (`--json` code
+  `config_path_is_claude_config`). The comparison is the one the host-write
+  refusals use, so symlinks and hard links count, and a case it cannot decide
+  is refused.
+  **Behavior change**: a command that accepted such a `--config` now refuses
+  to write it, including Claude Code's existing `~/.claude.json` used as the
+  proxy config; move the proxy config to another path. `init --client
+  claude --config ~/.claude.json` now reports `config_path_is_claude_config`
+  instead of the registration refusal.
 - `mms eject` no longer blocks forever reading a target host config that is
   a FIFO (issue #1703). The no-clobber pre-check and the verify after the
   host write, which read Claude Code's config, the Claude Desktop config or
