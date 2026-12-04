@@ -641,6 +641,8 @@ def test_claude_replacement_whose_fallback_is_the_proxy_config_removes_nothing(h
     )
     assert result.exit_code == 1, result.output
     assert ALIAS in result.output
+    assert "it is where a failed replacement falls back to" in result.output
+    assert "the existing Claude Code registration was not removed" in result.output
     # Refused once `get` showed a registration to replace, and only then.
     assert fake_claude.verbs() == ["get"], fake_claude.calls
     assert config.read_bytes() == before
@@ -686,6 +688,8 @@ def test_claude_replacement_with_an_unreadable_cwd_is_a_json_refusal(
     document = json.loads(result.stdout)
     assert document["ok"] is False
     assert "cannot read the current directory" in document["message"]
+    assert "it is where a failed replacement falls back to" in document["message"]
+    assert "the existing Claude Code registration was not removed" in document["message"]
     assert fake_claude.verbs() == ["get"], fake_claude.calls
 
 
@@ -996,6 +1000,28 @@ def test_project_prune_hint_without_a_readable_cwd_is_not_the_claude_command(con
     hint = proxy_module._source_removal_hint_for("sv", label, config)
     assert "claude mcp remove" not in hint
     assert "by hand" in hint
+
+
+def test_project_prune_hint_rests_on_one_cwd_lookup(home, monkeypatch):
+    # The proxy config is the project's .mcp.json. The cwd answers the first
+    # lookup only: a second lookup would fail, skip the alias check and print
+    # the `claude mcp remove` command the prune refusal exists to prevent.
+    config = _write_doc(home / "proj" / ".mcp.json")
+    cwd = home / "proj"
+    answers = iter([cwd])
+
+    def cwd_once() -> Path:
+        answer = next(answers, None)
+        if answer is None:
+            raise FileNotFoundError("cwd removed")
+        return answer
+
+    monkeypatch.setattr(proxy_module.Path, "cwd", staticmethod(cwd_once))
+    hint = proxy_module._source_removal_hint_for("sv", ".mcp.json (project)", config)
+    assert "is the proxy config" in hint
+    assert "give the two separate files, then prune." in hint
+    assert "STM cannot tell" not in hint
+    assert "claude mcp remove" not in hint
 
 
 def _claude_config_turns_into(

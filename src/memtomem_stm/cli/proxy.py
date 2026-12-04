@@ -2099,12 +2099,7 @@ def _run_mcp_integration(
             # The remove runs first, and a failed add falls back to
             # ./.mcp.json below. If that fallback is the proxy config it is
             # refused, after the old registration is already gone (#1648).
-            fallback = _cwd_mcp_json()
-            fallback_alias = (
-                _CWD_UNREADABLE
-                if fallback is None
-                else _proxy_config_alias_error(fallback, config_path)
-            )
+            fallback_alias = _registration_alias_error("json", config_path)
             if fallback_alias is not None:
                 _refuse_registration(
                     f"{fallback_alias} — it is where a failed replacement falls back to, so "
@@ -6132,14 +6127,16 @@ def _source_removal_hint_for(name: str, source: str, proxy_config: Path) -> str:
     read back out of an error text.
     """
     spec = _SOURCE_BY_LABEL.get(source)
-    if spec is not None and spec.kind == "mcp-json" and _prune_host_config(spec) is None:
+    # Resolved once: a second lookup could fail where the first succeeded and
+    # skip the alias check below (#1717).
+    host_config = _prune_host_config(spec) if spec is not None and spec.managed else None
+    if spec is not None and spec.kind == "mcp-json" and host_config is None:
         # The writer refused because the cwd cannot be read; `claude mcp
         # remove -s project` run from another directory edits another project.
         return (
             "# STM cannot read the current directory: remove "
             f"'{_disp(name)}' from that project's .mcp.json by hand."
         )
-    host_config = _prune_host_config(spec) if spec is not None and spec.managed else None
     if host_config is not None:
         hint = _proxy_config_alias_hint(
             host_config, proxy_config, "give the two separate files, then prune."

@@ -117,7 +117,11 @@ changes inline only. See the deprecation policy in
   plans, so its message names the proxy config instead of saying to pass
   `--force` or fix that file. An `eject --to` path that cannot be resolved (an
   unknown `~user`, a symlink loop on Python 3.12) is now a usage error instead
-  of a traceback, and an empty `--to` is no longer ignored.
+  of a traceback, and an empty `--to` is no longer ignored. A removal hint for
+  a `.mcp.json` row whose file is the proxy config, or that STM cannot tell
+  apart from it, says to give the two separate files and then prune instead
+  of printing `claude mcp remove <name> -s project`, and rests on a single
+  lookup of the working directory (issue #1717).
   **Behavior change**: Claude registration now refuses, before it runs `claude
   mcp get`, `remove` or `add`, when STM cannot tell which file Claude Code
   reads its config from (`CLAUDE_CODE_CUSTOM_OAUTH_URL` set, a legacy
