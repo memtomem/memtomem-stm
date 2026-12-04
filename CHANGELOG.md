@@ -410,16 +410,15 @@ changes inline only. See the deprecation policy in
   unwind recorded no failure (and that failure's report when it did); for a
   stack unwind, a failed close (`ConnectionError`); in setup, the setup
   failure. Before, it got `CancelledError`, as the 0.8.0 entry for #1646 says.
-  A caller whose
-  cancellation reaches it while its wait is still pending gets its
-  `CancelledError`, even when it is `uncancel()`ed before it resumes; before,
-  closing an owner returned while the owner was still unwinding. An unwind
-  failure that no caller is left to read is no longer reported to asyncio's
-  exception handler as never retrieved (or, as Python 3.14.7 did for the
-  `shield()` wait, as a shielded future's exception), as long as the loop runs
-  the unwind's completion callback. Still reported: an unwind that
-  `asyncio.run()` cancels at shutdown and that then fails, and one that fails
-  as a manually run loop stops, when the loop is closed before it runs that
+  A caller whose cancellation reaches it while its wait is still pending gets
+  its `CancelledError`, even when it is `uncancel()`ed before it resumes;
+  before, closing an owner returned while the owner was still unwinding. An
+  unwind failure that no caller is left to read is no longer reported to
+  asyncio's exception handler as never retrieved (or, as Python 3.14.7 did for
+  the `shield()` wait, as a shielded future's exception), as long as the loop
+  runs the unwind's completion callback. Still reported: an unwind that
+  `asyncio.run()` cancels at shutdown and that then fails, and one that fails as
+  a manually run loop stops, when the loop is closed before it runs that
   callback.
 
 ## [0.8.0] — 2026-12-01

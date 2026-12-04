@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -2805,16 +2806,26 @@ class TestJoinAttribution:
         reported: list[dict] = []
         previous = loop.get_exception_handler()
         loop.set_exception_handler(lambda _loop, context: reported.append(context))
-        import weakref
+
+        from memtomem_stm.proxy import manager as manager_mod
 
         owner_tasks: list[weakref.ref] = []
         raised_ids: list[int] = []
+        joining = asyncio.Event()
+        done_at_join: list[bool] = []
+        real_join_owner = manager_mod._join_owner
+
+        async def watch_join_owner(task):
+            done_at_join.append(task.done())
+            joining.set()
+            await real_join_owner(task)
 
         async def broken_owner(_name, _cfg, owner) -> None:
             owner_tasks.append(weakref.ref(asyncio.current_task()))
             owner.ready.cancel()
             if not owner_done:
-                await asyncio.sleep(0.01)
+                # Fail only once the caller is waiting in the owner join.
+                await joining.wait()
             error = RuntimeError("owner broke")
             raised_ids.append(id(error))
             raise error
@@ -2830,18 +2841,24 @@ class TestJoinAttribution:
             return "returned"
 
         try:
-            with patch.object(mgr, "_run_connection_owner", side_effect=broken_owner):
-                outcome = await establish()
+            with (
+                patch.object(mgr, "_run_connection_owner", side_effect=broken_owner),
+                patch("memtomem_stm.proxy.manager._join_owner", side_effect=watch_join_owner),
+            ):
+                outcome = await asyncio.wait_for(establish(), 5)
+            # Each variant took the path it names.
+            assert done_at_join == [owner_done]
             gc.collect()
             await asyncio.sleep(0)
+            assert reported == []
             # Collected while this handler is installed, so an unread failure
-            # would have been reported to it.
+            # would have been reported to it. (A report holds the task in its
+            # context, so this would also fail after one: hence checked last.)
             assert [ref() for ref in owner_tasks] == [None]
         finally:
             loop.set_exception_handler(previous)
 
         assert outcome == "the owner's own failure"
-        assert reported == []
 
     @pytest.mark.parametrize("path", ["owner", "stack"])
     async def test_a_pending_caller_cancellation_lands_after_closing_a_finished_unwind(
@@ -2912,13 +2929,17 @@ class TestJoinAttribution:
             await asyncio.wait({unwind})
             # Not read here: ``exception()`` would itself mark it retrieved.
             assert unwind.done() and not unwind.cancelled()
+            unwind_ref = weakref.ref(unwind)
             del unwind, resources, caller
             gc.collect()
             await asyncio.sleep(0)
+            assert reported == []
+            # Collected while this handler is installed, so an unread failure
+            # would have been reported to it. (A report holds the task in its
+            # context, so this would also fail after one: hence checked last.)
+            assert unwind_ref() is None
         finally:
             loop.set_exception_handler(previous)
-
-        assert reported == []
 
     async def test_callers_that_leave_share_one_callback_and_a_waiter_still_gets_the_outcome(
         self,
@@ -2958,7 +2979,6 @@ class TestJoinAttribution:
 
     async def test_a_caller_that_left_does_not_keep_its_context_alive(self):
         import contextvars
-        import weakref
 
         class Marker:
             pass
