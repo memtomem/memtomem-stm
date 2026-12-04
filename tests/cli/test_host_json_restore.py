@@ -306,3 +306,78 @@ def test_eject_verify_refuses_a_fifo_swapped_in_after_the_write(tmp_path, monkey
     assert report["removed_from_stm"] == []
     assert config.read_bytes() == before
     assert target.is_fifo()
+
+
+# The two direct-edit writers read their target themselves. A FIFO swapped in
+# after planning — here while the confirmation prompt waits — reaches them, and
+# must fail the write instead of blocking (#1722). Human-readable runs print
+# writer failures to stderr, so this child reports ``r.output``.
+_SWAP_AT_CONFIRM_IN_CHILD = """
+import json, os, sys
+from pathlib import Path
+import click
+from click.testing import CliRunner
+from types import SimpleNamespace
+from memtomem_stm.cli import proxy
+calls = []
+
+def run_claude(argv, *args, **kwargs):
+    # Only ``claude mcp`` calls write; the plugin listing prune runs is a read.
+    if argv[1] == "mcp":
+        calls.append(argv)
+    return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+proxy._run_claude_mcp = run_claude
+proxy._should_use_tui = lambda: True
+target = Path(sys.argv[1])
+
+def confirm(*args, **kwargs):
+    target.unlink()
+    os.mkfifo(target)
+    return True
+
+click.confirm = confirm
+r = CliRunner().invoke(proxy.cli, sys.argv[2:])
+print(json.dumps({"exit": r.exit_code, "calls": len(calls), "output": r.output}))
+"""
+
+_WRITER_FIFO_ERROR = "read error: [Errno 22] not a regular file"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+@pytest.mark.parametrize("kind", ["mcp-json", "claude-desktop"])
+def test_eject_writer_fails_on_a_fifo_swapped_in_at_the_prompt(tmp_path, monkeypatch, kind):
+    target, dest, config = _eject_fixture(monkeypatch, tmp_path, kind)
+    target.write_text("{}")
+    before = config.read_bytes()
+
+    args = ["eject", "demo", "--to", dest, "--config", str(config)]
+    outcome = json.loads(bounded_outcome(_SWAP_AT_CONFIRM_IN_CHILD, str(target), *args))
+
+    assert outcome["exit"] == 1, outcome
+    assert outcome["calls"] == 0
+    assert _WRITER_FIFO_ERROR in outcome["output"], outcome
+    assert config.read_bytes() == before
+    assert target.is_fifo()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_prune_desktop_writer_fails_on_a_fifo_swapped_in_at_the_prompt(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    target = import_hosts._desktop_config_path()
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps({"mcpServers": {"demo": {"command": "x"}}}))
+    config = tmp_path / "stm.json"
+    config.write_text(
+        json.dumps({"upstream_servers": {"demo": {"command": "x", "prefix": "demo"}}})
+    )
+    before = config.read_bytes()
+
+    args = ["prune", "demo", "--config", str(config)]
+    outcome = json.loads(bounded_outcome(_SWAP_AT_CONFIRM_IN_CHILD, str(target), *args))
+
+    assert outcome["exit"] == 1, outcome
+    assert outcome["calls"] == 0
+    assert _WRITER_FIFO_ERROR in outcome["output"], outcome
+    assert config.read_bytes() == before
+    assert target.is_fifo()

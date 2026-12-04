@@ -6355,7 +6355,8 @@ def _desktop_json_remove_entry(name: str) -> tuple[bool, str | None]:
     """
     path = _desktop_config_path()
     try:
-        raw = path.read_text(encoding="utf-8")
+        # Not a plain read: a FIFO swapped in after planning would block it (#1722).
+        raw = read_regular_text(path)
     except FileNotFoundError:
         return (False, f"{path} not found")
     except UnicodeDecodeError as exc:
@@ -9747,7 +9748,8 @@ def _json_config_set_entry(
     existing: dict[str, Any] = {}
     raw: str | None
     try:
-        raw = path.read_text(encoding="utf-8")
+        # Not a plain read: a FIFO swapped in after planning would block it (#1722).
+        raw = read_regular_text(path)
     except FileNotFoundError:
         raw = None
     except UnicodeDecodeError as exc:
