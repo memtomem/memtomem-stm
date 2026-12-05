@@ -7,6 +7,7 @@ import logging
 import os
 import time
 
+import pytest
 
 from memtomem_stm.proxy.config import (
     ProxyConfig,
@@ -229,6 +230,33 @@ class TestProxyConfigLoader:
             if r.getMessage() == "Proxy config parse failed; keeping previous config"
         ] == ["Proxy config parse failed; keeping previous config"]
 
+    def test_infinite_circuit_reset_reload_keeps_previous_good_config(self, tmp_path, caplog):
+        """An upstream's ``circuit_reset_seconds`` is finite-only (#1602), so a hot
+        reload to a file carrying ``Infinity`` there keeps the last good config."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        upstream = {"prefix": "gh", "command": "echo", "circuit_reset_seconds": 30.0}
+        cfg_file.write_text(json.dumps({"enabled": True, "upstream_servers": {"gh": upstream}}))
+        loader = ProxyConfigLoader(cfg_file)
+        good = loader.get()
+        assert good.upstream_servers["gh"].circuit_reset_seconds == 30.0
+
+        cfg_file.write_text(
+            '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
+            '"command": "echo", "circuit_reset_seconds": Infinity}}}'
+        )
+        later = cfg_file.stat().st_mtime + 10
+        os.utime(cfg_file, (later, later))
+
+        with caplog.at_level(logging.WARNING):
+            reloaded = loader.get()
+
+        assert reloaded is good
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage() == "Proxy config parse failed; keeping previous config"
+        ] == ["Proxy config parse failed; keeping previous config"]
+
     @staticmethod
     def _vanish_after_next_stat(loader, path, aside):
         """Rename *path* aside right after the loader's next stat of it.
@@ -361,6 +389,30 @@ class TestLoadFromFileWithStatus:
         assert result.config is None
         assert result.error == (
             "1 validation error(s): upstream_servers.gh.connect_timeout_seconds (finite_number)"
+        )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            '"circuit_reset_seconds": Infinity',
+            '"max_reconnect_delay_seconds": Infinity',
+            '"reconnect_delay_seconds": Infinity, "max_reconnect_delay_seconds": Infinity',
+        ],
+    )
+    def test_infinite_upstream_retry_or_circuit_field_fails_the_file(self, tmp_path, fields):
+        """Accepted before #1602; each named field now reports ``finite_number``."""
+        cfg_file = tmp_path / "stm_proxy.json"
+        cfg_file.write_text(
+            '{"enabled": true, "upstream_servers": {"gh": {"prefix": "gh", '
+            f'"command": "echo", {fields}}}}}}}'
+        )
+
+        result = ProxyConfig.load_from_file_with_status(cfg_file, log_errors=False)
+
+        names = [part.split(":")[0].strip().strip('"') for part in fields.split(",")]
+        assert result.config is None
+        assert result.error == f"{len(names)} validation error(s): " + "; ".join(
+            f"upstream_servers.gh.{name} (finite_number)" for name in names
         )
 
     def test_missing_file_is_not_an_error(self, tmp_path):

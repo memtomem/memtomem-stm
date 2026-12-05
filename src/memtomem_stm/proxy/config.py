@@ -1967,8 +1967,21 @@ class UpstreamServerConfig(BaseModel):
     never sees per-upstream config. For tool-grained or glob scope instead, see
     ``SurfacingConfig.exclude_tools`` (matches ``server__tool``)."""
     max_retries: int = Field(default=3, ge=0)
-    reconnect_delay_seconds: float = Field(default=1.0, ge=0.0)
-    max_reconnect_delay_seconds: float = Field(default=30.0, ge=0.0)
+    reconnect_delay_seconds: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    """Backoff before the first retry of a call; each later one is
+    ``min(max(previous * 2, 0.1), max_reconnect_delay_seconds)``.
+
+    Must be finite (#1602): ``inf`` only made a retry wait out
+    ``overall_deadline_seconds`` without making another attempt.
+    """
+    max_reconnect_delay_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
+    """Cap on the doubling retry backoff.
+
+    Must be finite (#1602). The call's remaining ``overall_deadline_seconds``
+    already bounds each backoff sleep, so a cap at or above that deadline (and
+    at or above ``reconnect_delay_seconds``) leaves the backoff uncapped in
+    effect.
+    """
     connect_timeout_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     """End-to-end budget for establishing a session with this upstream.
 
@@ -2023,8 +2036,12 @@ class UpstreamServerConfig(BaseModel):
     the breaker for this upstream. Connect-time snapshot like ``max_retries``:
     edits apply on the next restart, not via config hot-reload.
     """
-    circuit_reset_seconds: float = Field(default=60.0, gt=0.0)
-    """Seconds an open circuit breaker waits before allowing a probe call."""
+    circuit_reset_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    """Seconds an open circuit breaker waits before allowing a probe call.
+
+    Must be finite (#1602): ``inf`` kept a tripped breaker from ever probing on
+    its own and rendered as ``retry in ~infs``.
+    """
     max_description_chars: int = Field(default=DEFAULT_DESCRIPTION_CHARS, ge=MIN_DESCRIPTION_CHARS)
     """Cap on the CLIENT-VISIBLE description, ``[proxied] `` prefix included.
 

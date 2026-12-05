@@ -130,6 +130,9 @@ class SurfacingConfig(BaseModel):
     max_results: int = Field(default=3, gt=0)
     min_query_tokens: int = Field(default=3, gt=0)
     cooldown_seconds: float = Field(default=5.0, ge=0.0)
+    """Skip a query near-identical to one surfaced within this window. ``inf``
+    is valid (#1602): no age limit, bounded by the last 50 recorded
+    surfacings instead (see docs/surfacing.md)."""
     timeout_seconds: float = Field(default=3.0, gt=0.0, allow_inf_nan=False)
     """Budget for one LTM round trip. Must be finite, as
     ``hook.daemon_timeout_seconds`` is (#1522): ``+inf`` is not "no
@@ -190,8 +193,14 @@ class SurfacingConfig(BaseModel):
     demoted. Negative feedback is ``not_relevant`` or ``already_known``."""
     max_surfacings_per_minute: int = Field(default=15, gt=0)
     cache_ttl_seconds: float = Field(default=60.0, ge=0.0)
+    """Result-cache TTL; ``0`` disables the cache. ``inf`` is valid (#1602): no
+    time-based expiry, bounded by the cache's FIFO capacity instead (see
+    docs/surfacing.md)."""
     circuit_max_failures: int = Field(default=3, ge=0)
-    circuit_reset_seconds: float = Field(default=60.0, gt=0.0)
+    circuit_reset_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    """Seconds an open breaker waits before letting a probe through. Must be
+    finite (#1602): ``inf`` kept a tripped breaker from ever probing again on
+    its own."""
     auto_tune_enabled: bool = True
     auto_tune_min_samples: int = Field(default=20, gt=0)
     auto_tune_score_increment: float = Field(default=0.002, gt=0.0)
@@ -217,7 +226,10 @@ class SurfacingConfig(BaseModel):
     preview_max_chars: int = Field(default=300, gt=0)
     """Max chars rendered per result preview in the injected memory block."""
     dedup_ttl_seconds: float = Field(default=604800.0, ge=0.0)
-    """7 days default; 0 disables cross-session dedup."""
+    """7 days default; 0 disables cross-session dedup. ``inf`` is valid
+    (#1602): no age cutoff — with a feedback tracker, the engine seeds every
+    retained ``seen_memories`` row and its sweep deletes none by age (see
+    docs/surfacing.md)."""
     query_retention_days: int = Field(default=30, ge=0)
     """#352 part 2 — days to keep the raw extracted query string in
     ``surfacing_events.query`` before the opportunistic cleanup nulls it.
