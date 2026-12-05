@@ -1,4 +1,5 @@
-"""A FIFO at a host config does not block the commands that only discover it (#1680).
+"""A FIFO at a host config does not block the commands that only discover it (#1680),
+and one at the prune backup log does not block the append (#1728).
 
 Each case runs in a child with a timeout, so a regression fails instead of
 hanging the suite.
@@ -183,3 +184,59 @@ def test_init_notes_a_fifo_claude_config_and_goes_on(tmp_path, monkeypatch):
     assert "Claude Code user and project servers were not read" in outcome
     saved = json.loads(config.read_text(encoding="utf-8"))
     assert list(saved["upstream_servers"]) == ["desk"]
+
+
+def test_prune_backup_append_refuses_a_fifo_log(tmp_path, monkeypatch):
+    """The append returns its failure tuple instead of waiting for a writer (#1728)."""
+    set_home(monkeypatch, tmp_path)
+    log = tmp_path / ".memtomem" / "pruned_upstreams.json"
+    log.parent.mkdir()
+    os.mkfifo(log)
+
+    outcome = bounded_outcome(
+        "from memtomem_stm.cli.proxy import _append_pruned_backup\n"
+        "print(_append_pruned_backup('probe', {'kind': 'claude-desktop'}, {}, 't'))"
+    )
+
+    reason = "[Errno 22] not a regular file"
+    assert outcome == repr(
+        (False, f"backup log {log} is unreadable ({reason}) — move it aside and retry")
+    )
+    assert log.is_fifo()
+
+
+def test_prune_keeps_the_host_entry_when_the_backup_log_is_a_fifo(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.setenv("MMS_NO_TUI", "1")
+    monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+    monkeypatch.chdir(tmp_path)
+    desktop = import_hosts._desktop_config_path()
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text(json.dumps({"mcpServers": {"desk": {"command": "npx"}}}), encoding="utf-8")
+    before = desktop.read_bytes()
+    config = tmp_path / "stm_proxy.json"
+    upstream = {"prefix": "desk", "transport": "stdio", "command": "npx"}
+    config.write_text(json.dumps({"upstream_servers": {"desk": upstream}}), encoding="utf-8")
+    log = tmp_path / ".memtomem" / "pruned_upstreams.json"
+    log.parent.mkdir(exist_ok=True)
+    os.mkfifo(log)
+
+    outcome = bounded_outcome(
+        "import sys\n"
+        "from click.testing import CliRunner\n"
+        "from memtomem_stm.cli.proxy import cli\n"
+        "r = CliRunner().invoke(cli, sys.argv[1:])\n"
+        "print(r.output)\n"
+        "print('exit', r.exit_code)",
+        "prune",
+        "desk",
+        "--yes",
+        "--config",
+        str(config),
+    )
+
+    assert f"backup log {log} is unreadable ([Errno 22] not a regular file)" in outcome, outcome
+    assert outcome.endswith("exit 1"), outcome
+    assert desktop.read_bytes() == before
+    assert log.is_fifo()

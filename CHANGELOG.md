@@ -104,6 +104,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The prune backup log append no longer blocks forever when
+  `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
+  #1728).
+  `mms prune` and import-time `--prune` read the log before a host delete with
+  a plain read, which waited for a writer that never came. The read now refuses
+  anything but a regular file, so the row fails and its host entry is kept, as
+  for any other unreadable log.
+  **Behavior change**: a FIFO at the log, with or without a writer, now fails
+  the row with `backup log <path> is unreadable ([Errno 22] not a regular
+  file) — move it aside and retry`. A directory there is still refused, and now
+  reports that same text; on macOS the reason in the parentheses was
+  `[Errno 21] Is a directory: '<path>'`.
 - An interactive fresh `mms init` (no `--client` or `--mcp`) whose `--config`
   is already `./.mcp.json` — the same path, or one existing file — now asks
   which client to register before it saves the proxy config, and choosing

@@ -6632,14 +6632,16 @@ def _append_pruned_backup(
 
     A corrupt or wrong-shape existing log refuses the append rather than
     clobbering it — the log is a last-resort recovery source, so destroying
-    prior rows to record a new one would invert its purpose. Rows are never
-    deduped or rewritten: it is a chronological event record.
+    prior rows to record a new one would invert its purpose. A log that is not
+    a regular file is refused too: a plain read of a FIFO waits for a writer
+    (#1728). Rows are never deduped or rewritten: it is a chronological event
+    record.
     """
     path = _pruned_backup_path()
     data: dict[str, Any] = {"schema_version": _PRUNED_BACKUP_SCHEMA_VERSION, "entries": []}
     if path.exists():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(read_regular_text(path))
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             return (False, f"backup log {path} is unreadable ({exc}) — move it aside and retry")
         except RecursionError:
