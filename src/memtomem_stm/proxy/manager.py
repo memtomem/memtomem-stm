@@ -562,20 +562,14 @@ class _UpstreamConnectionOwner:
         """Ask the owner to unwind its contexts and surface cleanup failure."""
         self.close_requested.set()
         if self.task is not None:
-            # A caller cancellation must not strand the owner half-closed.
-            # The task keeps running its in-task unwind; the cancellation is
-            # still delivered to the caller by ``shield``.
-            current = asyncio.current_task()
-            try:
-                await asyncio.shield(self.task)
-            except asyncio.CancelledError:
-                # When nothing cancelled this caller, the owner itself ended
-                # cancelled: an SDK task group it entered cancels it when the
-                # connection fails (#1132), and a signalled shutdown cancels it
-                # directly (#1568). The connection is already unwound; report
-                # how the unwind went rather than cancelling the caller.
-                if current is not None and current.cancelling():
-                    raise
+            # A caller cancellation must not strand the owner half-closed: the
+            # task keeps running its in-task unwind, and the cancellation is
+            # raised here to the caller. An owner that ended cancelled is not
+            # the caller's cancellation: an SDK task group it entered cancels
+            # it when the connection fails (#1132), and a signalled shutdown
+            # cancels it directly (#1568). The connection is already unwound;
+            # report how the unwind went rather than cancelling the caller.
+            await _join_owner(self.task)
         failure = self.cleanup_error
         if failure is None:
             return
@@ -1069,6 +1063,78 @@ async def _await_shared[T](task: asyncio.Future[T]) -> T:
     if not task.done():
         await asyncio.wait((task,))
     return task.result()
+
+
+def _mark_outcome_retrieved(future: asyncio.Future[Any]) -> None:
+    """Mark *future*'s failure as read.
+
+    A close reports an unwind's failure through redaction (#1082). One that no
+    caller is left to read is then, once the loop runs this callback, not
+    reported to the loop's exception handler as never retrieved, nor (as a
+    ``shield`` join was on Python 3.14.7) as a shielded future's exception;
+    that handler logs the exception's text. Still reported: an unwind that
+    ``asyncio.run()`` itself cancels at shutdown and that then fails, and one
+    that fails as a manually run loop stops, if the loop is closed before it
+    runs this callback.
+    """
+    if not future.cancelled():
+        future.exception()
+
+
+async def _join_unwind(future: asyncio.Future[Any]) -> None:
+    """Wait until *future* is done, without cancelling it or reading its outcome.
+
+    A ``CancelledError`` raised here is always this caller's own (#1570). The
+    future awaited is private to this call, so only a ``cancel()`` of the
+    caller cancels it. ``asyncio.shield(future)`` cannot say as much: its outer
+    future is cancelled both when the caller is and when *future* itself ends
+    cancelled, and a caller's ``cancelling()`` count only says how many
+    requests are outstanding, not whether one was delivered here.
+
+    What these joins used ``shield`` for is kept. A future already done
+    returns without yielding, so a cancellation pending on the caller lands at
+    its next await rather than here. A future still pending on another loop is
+    refused at once (``RuntimeError``) rather than waited on forever, before
+    any of its callbacks is touched: that loop may run in another thread, and
+    the callbacks a caller that left earlier attached must stay in place. A
+    caller that leaves early, cancelled or closed, leaves one shared callback
+    behind that marks the outcome read, whatever the number of such callers,
+    and it holds no caller's context. Not kept: on Python 3.14, ``shield``
+    also records the caller as awaiting *future* for
+    ``asyncio.capture_call_graph()``; this wait does not.
+    """
+    if future.done():
+        return
+    loop = asyncio.get_running_loop()
+    if future.get_loop() is not loop:
+        raise RuntimeError("the awaited unwind is pending on another event loop")
+    finished = loop.create_future()
+
+    def wake(done: asyncio.Future[Any]) -> None:
+        _mark_outcome_retrieved(done)
+        if not finished.done():
+            finished.set_result(None)
+
+    future.add_done_callback(wake, context=contextvars.Context())
+    try:
+        await finished
+    finally:
+        if not future.done():
+            future.remove_done_callback(wake)
+            future.remove_done_callback(_mark_outcome_retrieved)
+            future.add_done_callback(_mark_outcome_retrieved, context=contextvars.Context())
+
+
+async def _join_owner(task: asyncio.Task[None]) -> None:
+    """Join a connection owner's *task* by ``_join_unwind``.
+
+    An owner that ended cancelled returns: that is the owner's cancellation,
+    never the caller's. Any other failure the task raised itself is raised, as
+    joining it with ``shield`` raised it.
+    """
+    await _join_unwind(task)
+    if not task.cancelled():
+        task.result()
 
 
 # ``ClientSession.call_tool`` validates the ``tools/call`` reply twice: against
@@ -2780,36 +2846,19 @@ class ProxyManager:
             name=f"proxy-upstream-{name}-owner",
         )
         try:
-            session, tools = await asyncio.shield(owner.ready)
+            # A ``CancelledError`` from this join is this caller's own (#1570);
+            # ``ready`` itself ending cancelled is read below.
+            await _join_unwind(owner.ready)
+            if not owner.ready.cancelled():
+                session, tools = owner.ready.result()
+                return session, owner, tools
         except asyncio.CancelledError:
             if owner.ready.cancelled():
-                # The owner cancelled ``ready`` because its own task was
-                # cancelled, and before ``ready`` resolves only the SDK task
-                # groups it entered do that: the streamable HTTP transport's
-                # group cancels the owner when a request fails, and the failure
-                # itself surfaces from the owner's unwind. Once the unwind finishes,
-                # raise that failure as the setup failure it is, so ``start()``
-                # records this server and keeps going (#1132) — except a
-                # ``KeyboardInterrupt`` / ``SystemExit``, bare or in a group,
-                # which is raised as is, as ``_UpstreamConnectionOwner.close()``
-                # does (#1617). The owner always ends cancelled here, so whether
-                # this caller was cancelled too, before or during the wait, is
-                # read from its own count.
-                current = asyncio.current_task()
-                try:
-                    await asyncio.shield(owner.task)
-                except asyncio.CancelledError:
-                    if current is not None and current.cancelling():
-                        raise
-                failure = owner.cleanup_error
-                owner.cleanup_error = None
-                if failure is not None and (
-                    isinstance(failure, Exception) or _carries_process_exit(failure)
-                ):
-                    raise failure
-                raise ConnectionError(
-                    f"upstream '{name}' transport cancelled the connection setup"
-                ) from failure
+                # The owner gave up before this caller resumed and is already
+                # unwinding on its own (see below): let that unwind finish
+                # rather than cancel it, then raise the caller's cancellation.
+                await _join_owner(owner.task)
+                raise
             # The replacement was not published, so cancellation must tear it
             # down.  The task itself performs the context unwind in-task.
             owner.task.cancel()
@@ -2836,7 +2885,26 @@ class ProxyManager:
                     _safe_error_text(owner.cleanup_error),
                 )
             raise
-        return session, owner, tools
+        # The owner cancelled ``ready`` because its own task was cancelled, and
+        # before ``ready`` resolves only the SDK task groups it entered do
+        # that: the streamable HTTP transport's group cancels the owner when a
+        # request fails, and the failure itself surfaces from the owner's
+        # unwind. Once the unwind finishes, raise that failure as the setup
+        # failure it is, so ``start()`` records this server and keeps going
+        # (#1132) — except a ``KeyboardInterrupt`` / ``SystemExit``, bare or in
+        # a group, which is raised as is, as ``_UpstreamConnectionOwner.close()``
+        # does (#1617). A caller cancelled during this join gets its
+        # cancellation; the owner always ends cancelled here, which is not one.
+        await _join_owner(owner.task)
+        failure = owner.cleanup_error
+        owner.cleanup_error = None
+        if failure is not None and (
+            isinstance(failure, Exception) or _carries_process_exit(failure)
+        ):
+            raise failure
+        raise ConnectionError(
+            f"upstream '{name}' transport cancelled the connection setup"
+        ) from failure
 
     @staticmethod
     async def _close_connection_resources(
@@ -2846,13 +2914,16 @@ class ProxyManager:
 
         Both paths track the unwind through a task rather than through the
         caller's return, so a cancelled caller cannot report a close that
-        never finished. ``_UpstreamConnectionOwner.close`` already awaits its
-        shielded owner task; the legacy/injected stack gets the same treatment
-        here, because ``AsyncExitStack.aclose()`` pops a callback before
+        never finished. ``_UpstreamConnectionOwner.close`` already joins its
+        owner task without cancelling it; the legacy/injected stack gets the
+        same treatment here, because ``AsyncExitStack.aclose()`` pops a callback before
         awaiting it and a retry would otherwise unwind an emptied stack (#963).
-        Both paths report a failed unwind by the same rule: an unwind's own
-        cancellation as ``ConnectionError``, anything else through
-        ``_unwind_failure_wrapper``.
+        Both paths report a failed unwind through ``_unwind_failure_wrapper``,
+        an unwind's own cancellation as ``ConnectionError``. Two differences:
+        an owner task that ended cancelled closes cleanly when its unwind
+        recorded no failure (the cancellation is the owner's, not an unwind
+        failure), and a ``GeneratorExit`` the stack unwind raises is passed
+        through unclassified, where the owner's is wrapped.
         """
         if resources.owner is not None:
             await resources.owner.close()
@@ -2866,31 +2937,24 @@ class ProxyManager:
             # cancellation and finish the unwind.
             task = asyncio.create_task(resources.stack.aclose())
             resources.stack_close = task
-        current = asyncio.current_task()
-        # A failure stays failed: awaiting a done task re-raises its exception,
-        # so every retry sees the same outcome instead of a fresh empty unwind.
+        # A caller being cancelled or closed while it waits gets its own
+        # ``CancelledError`` or ``GeneratorExit`` from this join (#1570); only
+        # once the unwind is done is its outcome read, below.
+        await _join_unwind(task)
+        # A failure stays failed: a done task re-raises its exception on every
+        # read, so every retry sees the same outcome instead of a fresh empty
+        # unwind.
         try:
-            await asyncio.shield(task)
+            task.result()
         except asyncio.CancelledError as cancelled:
-            # Read as ``_UpstreamConnectionOwner.close`` reads its owner task: a
-            # caller being cancelled gets its cancellation; otherwise an unwind
-            # that itself ended cancelled (a signalled shutdown can cancel the
-            # task running it) is a failed close (#1618).
-            if not task.cancelled() or (current is not None and current.cancelling()):
-                raise
+            # An unwind that itself ended cancelled (a signalled shutdown can
+            # cancel the task running it) is a failed close (#1618), as the
+            # owner's unwind is when its cleanup error is that cancellation.
             raise ConnectionError("upstream connection unwind was cancelled") from cancelled
-        except BaseException as caught:
-            # Classify only the very failure the finished unwind stored, never
-            # an exception thrown into this caller while it waited, even after
-            # the unwind has failed: ``shield`` does not say which it raised.
-            # A ``GeneratorExit`` is never classified: the one
-            # ``coroutine.close()`` throws in and one from the unwind cannot be
-            # told apart, and ``shield`` delivers the latter as the stored
-            # object or as a fresh one depending on how the close is awaited.
-            # It passes through as before.
-            failure = task.exception() if task.done() and not task.cancelled() else None
-            if failure is None or failure is not caught or isinstance(caught, GeneratorExit):
-                raise
+        except GeneratorExit:
+            # Passed through unclassified, as before #1570.
+            raise
+        except BaseException as failure:
             wrapper = _unwind_failure_wrapper(failure)
             if wrapper is None:
                 raise
