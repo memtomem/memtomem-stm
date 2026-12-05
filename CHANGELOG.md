@@ -65,6 +65,42 @@ changes inline only. See the deprecation policy in
   `surfacing.cooldown_seconds`, `cache_ttl_seconds` and `dedup_ttl_seconds`
   keep accepting `inf`, now documented as "no age limit" in
   [Surfacing configuration](docs/surfacing.md).
+- A config path with a `..` that the OS cannot step through is now
+  unreadable in the `mms` commands that examine the proxy config file
+  themselves (issue #1719). Such a `..` follows a missing component or a
+  file, or sits in the target of a dangling symlink, as in
+  `nope/../proxy.json` with `nope` absent. (A `..` after a directory without
+  search permission was already refused, since #1654.) The
+  server reads a `..` after a missing component as a missing file, while these
+  commands dropped the `..` the way `resolve()` does and used the file next to
+  it. **Behavior change**:
+  - `add`, `remove`, `prune`, `eject`, `tune`, `surfacing`, `gateway mode`,
+    `project route`, `init` and `register` now fail with `Failed to read
+    <path>` and exit 1, naming the path as given, made absolute but not
+    resolved.
+    - With `--json`, `add`, `remove`, `prune`, `eject`, `tune`, `status`,
+      `list`, `health`, `gateway status`, `gateway explain` and
+      `project route` emit `config_unreadable` with that `path`. `init` and
+      `register` emit it in their setup document's `config_path`.
+    - Before, the commands that write the config wrote that sibling, and
+      `init` created it when it was absent.
+  - `status`, `list`, `health`, `gateway status` and `gateway explain` report
+    the same failure, instead of the sibling's contents or, for `status` and
+    `list`, a `config_not_found` that named the sibling.
+  - `doctor` fails its `config_file` check where it passed on the sibling,
+    and `stats` reports the config as `invalid` where it reported `missing`
+    because no sibling existed (with one, it already said `invalid`).
+  - `init --resume` with such a path no longer counts as resuming a named
+    file, so a rejected `MEMTOMEM_STM_PROXY` block refuses it (#1596).
+  - `project route` now examines the path before it resolves it, on every
+    platform, so an unknown `~user` in `--config` is reported as
+    `config_unreadable` where the command ended in a traceback (an empty
+    stdout under `--json`).
+  - Unchanged: `mms config validate` still reports a `..` after a missing
+    component as a missing file, as the server reads it. Apart from
+    `project route` above, nothing changes on Windows, where Win32 steps
+    through `..` lexically, as `resolve()` does; extended-length (`\\?\`)
+    paths, which skip that step, are not examined.
 
 ### Fixed
 
