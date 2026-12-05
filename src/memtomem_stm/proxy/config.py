@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import types
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -590,6 +592,76 @@ def _examine_config_path(expanded: Path) -> tuple[bool, Exception | None]:
     except (RuntimeError, ValueError) as exc:
         return False, exc
     return True, None
+
+
+# Symlinks the walk below follows before it reports a loop, like the OS's own
+# bound on symlink traversal (40 on Linux; macOS uses 32).
+_MAX_LINK_STEPS = 40
+
+
+def _unreachable_parent_step(expanded: Path) -> OSError | None:
+    """The OS's error for a ``..`` of *expanded* it cannot step through, else ``None``.
+
+    For a spelling ``_examine_config_path`` found absent. Non-strict
+    ``Path.resolve()`` drops a ``..`` lexically once a component before it
+    cannot be reached (missing, a file, a directory without search
+    permission), also inside the target of a dangling symlink it follows. The
+    spelling then resolves to a file the OS never reaches through it, which the
+    CLI would read and write while the server reads the path as missing (#1719).
+
+    Every judgement is an OS call on a prefix of the spelling as written: each
+    ``..`` is stepped through by ``os.stat`` of the prefix ending in it, and a
+    dangling symlink (``os.stat`` through it finds no entry) has its target
+    spliced in, the way ``resolve()`` follows it; any other refusal of a link
+    (``ELOOP``, ``EACCES``) is the OS's answer, returned as is.
+
+    From ``_cli_config_reading`` only ``FileNotFoundError`` and
+    ``NotADirectoryError`` come back: the OS walks a path left to right, so
+    when it answers ENOENT or ENOTDIR for the whole spelling no prefix can
+    answer EACCES or ELOOP (those already fail ``_examine_config_path``). The
+    other branches guard a direct call and a path that changes mid-walk.
+
+    Always ``None`` on Windows: Win32 normalizes ``..`` lexically before it
+    looks anything up, so ``resolve()`` already reads such a spelling as the OS
+    does, and a stat of ``missing\\sub\\..`` would refuse a file ``init``
+    can create. Extended-length (``\\\\?\\``) paths skip that normalization
+    and are not examined. Never raises.
+    """
+    if sys.platform == "win32":
+        return None
+    try:
+        parts = list(expanded.parts)
+        links = 0
+        i = 0
+        while i < len(parts):
+            prefix = Path(*parts[: i + 1])
+            if parts[i] == "..":
+                try:
+                    os.stat(prefix)
+                except OSError as exc:
+                    return exc
+            elif os.path.islink(prefix):
+                try:
+                    os.stat(prefix)
+                except (FileNotFoundError, NotADirectoryError):
+                    links += 1
+                    if links > _MAX_LINK_STEPS:
+                        return OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(expanded))
+                    target = prefix.parent / os.readlink(prefix)
+                    parts = [*target.parts, *parts[i + 1 :]]
+                    i = 0
+                    continue
+                except OSError as exc:
+                    # The OS refuses this link outright (ELOOP past its own
+                    # symlink limit, EACCES): splicing a target in would walk
+                    # a path the OS never takes.
+                    return exc
+            i += 1
+    except OSError as exc:  # ``readlink`` of a link removed mid-walk
+        return exc
+    except ValueError:  # an embedded NUL: ``_examine_config_path`` reports it
+        return None
+    return None
 
 
 def _examine_config_spelling(path: Path) -> tuple[Path, Path, bool, Exception | None]:
@@ -1895,8 +1967,21 @@ class UpstreamServerConfig(BaseModel):
     never sees per-upstream config. For tool-grained or glob scope instead, see
     ``SurfacingConfig.exclude_tools`` (matches ``server__tool``)."""
     max_retries: int = Field(default=3, ge=0)
-    reconnect_delay_seconds: float = Field(default=1.0, ge=0.0)
-    max_reconnect_delay_seconds: float = Field(default=30.0, ge=0.0)
+    reconnect_delay_seconds: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    """Backoff before the first retry of a call; each later one is
+    ``min(max(previous * 2, 0.1), max_reconnect_delay_seconds)``.
+
+    Must be finite (#1602): ``inf`` only made a retry wait out
+    ``overall_deadline_seconds`` without making another attempt.
+    """
+    max_reconnect_delay_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
+    """Cap on the doubling retry backoff.
+
+    Must be finite (#1602). The call's remaining ``overall_deadline_seconds``
+    already bounds each backoff sleep, so a cap at or above that deadline (and
+    at or above ``reconnect_delay_seconds``) leaves the backoff uncapped in
+    effect.
+    """
     connect_timeout_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     """End-to-end budget for establishing a session with this upstream.
 
@@ -1951,8 +2036,12 @@ class UpstreamServerConfig(BaseModel):
     the breaker for this upstream. Connect-time snapshot like ``max_retries``:
     edits apply on the next restart, not via config hot-reload.
     """
-    circuit_reset_seconds: float = Field(default=60.0, gt=0.0)
-    """Seconds an open circuit breaker waits before allowing a probe call."""
+    circuit_reset_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    """Seconds an open circuit breaker waits before allowing a probe call.
+
+    Must be finite (#1602): ``inf`` kept a tripped breaker from ever probing on
+    its own and rendered as ``retry in ~infs``.
+    """
     max_description_chars: int = Field(default=DEFAULT_DESCRIPTION_CHARS, ge=MIN_DESCRIPTION_CHARS)
     """Cap on the CLIENT-VISIBLE description, ``[proxied] `` prefix included.
 

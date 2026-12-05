@@ -550,16 +550,22 @@ def _cli_config_reading(path: Path) -> tuple[Path, bool, Exception | None]:
     Never raises. The OS is asked about the spelling as written first, the
     reading the server and ``mms config validate`` share (#1638), so a path it
     cannot examine is an ``error`` here too, never "not found" or a traceback
-    (#1654). For any other path ``resolved`` and ``present`` are what the
-    commands have always used (``expanduser().resolve()`` and ``exists()``),
-    so no command reads or writes a different file than before. A failure of
-    either is an ``error`` as well: the writer resolves the same spelling
-    again, so a command cannot go on without it. On an ``error``, ``resolved``
-    is only a spelling to name in messages.
+    (#1654). So is a spelling the OS reads as absent because of a ``..`` it
+    cannot step through (``nope/../proxy.json`` with ``nope`` missing, or a
+    dangling symlink whose target has one): ``resolve()`` would drop that
+    ``..`` and pick a file the server never reads through this spelling, and
+    a command would write there (#1719). For any other path ``resolved`` and
+    ``present`` are what the commands have always used
+    (``expanduser().resolve()`` and ``exists()``). A failure of either is an
+    ``error`` as well: the writer resolves the same spelling again, so a
+    command cannot go on without it. On an ``error``, ``resolved`` is only a
+    spelling to name in messages.
     """
-    from memtomem_stm.proxy.config import _examine_config_spelling
+    from memtomem_stm.proxy.config import _examine_config_spelling, _unreachable_parent_step
 
-    expanded, shown, _, error = _examine_config_spelling(path)
+    expanded, shown, present, error = _examine_config_spelling(path)
+    if error is None and not present:
+        error = _unreachable_parent_step(expanded)
     if error is not None:
         return shown, False, error
     try:
@@ -6674,14 +6680,16 @@ def _append_pruned_backup(
 
     A corrupt or wrong-shape existing log refuses the append rather than
     clobbering it — the log is a last-resort recovery source, so destroying
-    prior rows to record a new one would invert its purpose. Rows are never
-    deduped or rewritten: it is a chronological event record.
+    prior rows to record a new one would invert its purpose. A log that is not
+    a regular file is refused too: a plain read of a FIFO waits for a writer
+    (#1728). Rows are never deduped or rewritten: it is a chronological event
+    record.
     """
     path = _pruned_backup_path()
     data: dict[str, Any] = {"schema_version": _PRUNED_BACKUP_SCHEMA_VERSION, "entries": []}
     if path.exists():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(read_regular_text(path))
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             return (False, f"backup log {path} is unreadable ({exc}) — move it aside and retry")
         except RecursionError:
@@ -8001,13 +8009,11 @@ def _init_resumes_named_config(kwargs: dict[str, Any]) -> bool:
     config_path = kwargs.get("config_path")
     if not kwargs.get("resume") or config_path is None:
         return False
-    try:
-        # The same normalization init applies before its own exists() check.
-        return Path(config_path).expanduser().resolve().exists()
-    except (OSError, RuntimeError, ValueError):
-        # ``~unknown_user`` raises RuntimeError, an embedded NUL ValueError:
-        # not a file to resume, so the guard decides.
-        return False
+    # The reading init applies before its own presence check. A path it cannot
+    # use (an unknown ``~user``, a ``..`` the OS cannot step through) is not a
+    # file to resume, so the guard decides (#1719).
+    _, present, error = _cli_config_reading(Path(config_path))
+    return error is None and present
 
 
 @cli.command()

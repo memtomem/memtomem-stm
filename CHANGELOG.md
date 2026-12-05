@@ -52,9 +52,84 @@ changes inline only. See the deprecation policy in
   cache key schema moves to v10, so rows cached by 0.8.0 (schema v9) are
   purged once on the first successful open after the upgrade. See
   [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
+- An upstream's `reconnect_delay_seconds`, `max_reconnect_delay_seconds` and
+  `circuit_reset_seconds`, and `surfacing.circuit_reset_seconds`, must now be
+  finite, as the deadline fields are since #1601 (#1736, issue #1602).
+  `reconnect_delay_seconds: inf` made a retrying call wait out its
+  `overall_deadline_seconds` without another attempt, a cap of `inf` retried
+  as any cap at or above that deadline does, and a `circuit_reset_seconds` of
+  `inf` kept a tripped breaker from ever probing again on a timer.
+  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is refused for
+  these four fields and the config is handled like any other invalid one;
+  `nan` and `-inf` were already refused and now report `finite_number`.
+  `mms config validate` checks the file as written and fails on it. When the
+  config with `MEMTOMEM_STM_PROXY__*` overrides applied still carries it, the
+  file is not loaded: an upstream it alone defines is not started, while one
+  that env overrides also name can still start, completed from its own file
+  entry when that entry is valid; a hot reload keeps the previous config, and
+  `mms tune` fails. A finite env override of the field makes the file load
+  again. An `inf` env value stops the MCP server from starting,
+  and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the daemon,
+  while the hook passes tool output through unchanged. Replacements: for a cap
+  of `inf`, keep `reconnect_delay_seconds` and set the cap to at least
+  `max(reconnect_delay_seconds, overall_deadline_seconds)`; for both delays
+  `inf`, set both to `overall_deadline_seconds`; `max_retries: 0` instead
+  fails a call at its first retryable error. The "never probe again" breaker
+  is gone, and a large finite reset such as `1e9` approximates it.
+  `surfacing.cooldown_seconds`, `cache_ttl_seconds` and `dedup_ttl_seconds`
+  keep accepting `inf`, now documented as "no age limit" in
+  [Surfacing configuration](docs/surfacing.md).
+- A config path with a `..` that the OS cannot step through is now
+  unreadable in the `mms` commands that examine the proxy config file
+  themselves (issue #1719). Such a `..` follows a missing component or a
+  file, or sits in the target of a dangling symlink, as in
+  `nope/../proxy.json` with `nope` absent. (A `..` after a directory without
+  search permission was already refused, since #1654.) The
+  server reads a `..` after a missing component as a missing file, while these
+  commands dropped the `..` the way `resolve()` does and used the file next to
+  it. **Behavior change**:
+  - `add`, `remove`, `prune`, `eject`, `tune`, `surfacing`, `gateway mode`,
+    `project route`, `init` and `register` now fail with `Failed to read
+    <path>` and exit 1, naming the path as given, made absolute but not
+    resolved.
+    - With `--json`, `add`, `remove`, `prune`, `eject`, `tune`, `status`,
+      `list`, `health`, `gateway status`, `gateway explain` and
+      `project route` emit `config_unreadable` with that `path`. `init` and
+      `register` emit it in their setup document's `config_path`.
+    - Before, the commands that write the config wrote that sibling, and
+      `init` created it when it was absent.
+  - `status`, `list`, `health`, `gateway status` and `gateway explain` report
+    the same failure, instead of the sibling's contents or, for `status` and
+    `list`, a `config_not_found` that named the sibling.
+  - `doctor` fails its `config_file` check where it passed on the sibling,
+    and `stats` reports the config as `invalid` where it reported `missing`
+    because no sibling existed (with one, it already said `invalid`).
+  - `init --resume` with such a path no longer counts as resuming a named
+    file, so a rejected `MEMTOMEM_STM_PROXY` block refuses it (#1596).
+  - `project route` now examines the path before it resolves it, on every
+    platform, so an unknown `~user` in `--config` is reported as
+    `config_unreadable` where the command ended in a traceback (an empty
+    stdout under `--json`).
+  - Unchanged: `mms config validate` still reports a `..` after a missing
+    component as a missing file, as the server reads it. Apart from
+    `project route` above, nothing changes on Windows, where Win32 steps
+    through `..` lexically, as `resolve()` does; extended-length (`\\?\`)
+    paths, which skip that step, are not examined.
 
 ### Fixed
 
+- The prune backup log append no longer blocks forever when
+  `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
+  #1728).
+  `mms prune` and import-time `--prune` read the log before a host delete with
+  a plain read, which waited for a writer that never came. The read now refuses
+  anything but a regular file, so the row fails and its host entry is kept, as
+  for any other unreadable log.
+  **Behavior change**: a FIFO at the log, with or without a writer, now fails
+  the row with `backup log <path> is unreadable ([Errno 22] not a regular
+  file) — move it aside and retry`. A directory there is still refused, and now
+  reports that same text; on macOS the reason in the parentheses was
+  `[Errno 21] Is a directory: '<path>'`.
 - An interactive fresh `mms init` (no `--client` or `--mcp`) whose `--config`
   is already `./.mcp.json` — the same path, or one existing file — now asks
   which client to register before it saves the proxy config, and choosing
@@ -166,17 +241,28 @@ changes inline only. See the deprecation policy in
   holds a slot on the worker: once that slot is reached, the close comes after
   the writes queued before it on that worker and before those queued after it.
   When teardown gives up waiting, the queue is dropped as before and the close
-  goes ahead behind the write in flight. A failure is raised to the teardown
-  when the close finishes in time, and both teardown paths now log it as a
-  summary instead of a traceback; otherwise it is logged once as a summary. Not
-  covered: if the host stops its event loop for good before the teardown
-  resumes, a failure is logged only when the loop was already closed as the
-  close finished.
+  goes ahead behind the write in flight. A failure that is an `Exception` is
+  raised to the teardown when the close finishes in time, and both teardown
+  paths now log it as a summary instead of a traceback; otherwise it is logged
+  once as a summary. Not covered: if the host stops its event loop for good
+  before the teardown resumes, a failure is logged only when the loop was
+  already closed as the close finished.
   **Behavior change**: the close never runs on the event loop any more — a
   process that wrote nothing to the store now starts the feedback-I/O thread
   once at teardown to close it — and its failure log lines read `Feedback store
   close failed: <summary>`, `Failed to close feedback_tracker: <summary>` and
   `tracker close failed: <summary>`, without a traceback.
+- A feedback-store close at teardown that fails in time with a
+  `BaseException` that is not an `Exception` — a group that mixes a
+  cancellation with a real failure, for one — no longer cuts the teardown
+  short (issue #1713). It was raised to both teardown paths, which catch only
+  `Exception`: it escaped them unlogged as a summary, and the daemon skipped
+  stopping its LTM adapter and removing its handshake file. It came from the
+  close's own thread, not from a cancellation of the teardown, so it is now
+  logged once as `Feedback store close failed: <summary>` and the teardown
+  goes on. A close that fails in time with an `Exception` is still raised to
+  the teardown, and a cancellation of the teardown while it waits for the
+  close still propagates.
 - A host write the `claude` CLI makes is now refused when its file is the
   proxy config, as the writes STM makes itself have been since 0.8.0 (issue
   #1648). `prune` (also `add --from-clients --prune` and `init
@@ -412,6 +498,28 @@ changes inline only. See the deprecation policy in
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
   Toolgraph source checkout. Documentation only. (#1685, issue #1585)
+- Closing an upstream connection, and the setup path whose transport cancels
+  the connection's owner, now tell the caller's own cancellation from the
+  owner's or unwind's by where it arrives, not by the caller's `cancelling()`
+  count (issue #1570). The wait no longer uses `asyncio.shield()`, whose
+  `CancelledError` is the same in both cases. A count says how many
+  cancellation requests are outstanding, and it misread two callers.
+  **Behavior change**: a caller whose count is still set from a cancellation it
+  caught earlier without `uncancel()` now gets the outcome of an owner or
+  unwind that itself ended cancelled: for an owner, a clean close when its
+  unwind recorded no failure (and that failure's report when it did); for a
+  stack unwind, a failed close (`ConnectionError`); in setup, the setup
+  failure. Before, it got `CancelledError`, as the 0.8.0 entry for #1646 says.
+  A caller whose cancellation reaches it while its wait is still pending gets
+  its `CancelledError`, even when it is `uncancel()`ed before it resumes;
+  before, closing an owner returned while the owner was still unwinding. An
+  unwind failure that no caller is left to read is no longer reported to
+  asyncio's exception handler as never retrieved (or, as Python 3.14.7 did for
+  the `shield()` wait, as a shielded future's exception), as long as the loop
+  runs the unwind's completion callback. Still reported: an unwind that
+  `asyncio.run()` cancels at shutdown and that then fails, and one that fails as
+  a manually run loop stops, when the loop is closed before it runs that
+  callback.
 
 ## [0.8.0] — 2026-12-01
 

@@ -723,6 +723,25 @@ def test_route_json_apply_guards_its_backup_read(runner, sandbox, monkeypatch):
     assert config.read_text(encoding="utf-8") == "{}"  # nothing written
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Win32 steps through missing\\.. lexically")
+def test_route_apply_refuses_a_dotdot_past_a_missing_dir(runner, sandbox):
+    """``nope/../proxy.json`` names no file the OS can reach; route used to
+    resolve it first and write the sibling, which the server never reads (#1719)."""
+    _seed_routable_project(runner)
+    sibling = sandbox["home"] / "proxy.json"
+    sibling.write_text("{}", encoding="utf-8")
+    spelled = sandbox["home"] / "nope" / ".." / "proxy.json"
+
+    res = runner.invoke(project_group, ["route", "--config", str(spelled), "--apply", "--json"])
+
+    assert res.exit_code == 1, res.output
+    payload = json.loads(res.stdout)
+    assert (payload["action"], payload["error"]) == ("route", "config_unreadable")
+    assert payload["path"] == str(spelled)
+    assert sibling.read_text(encoding="utf-8") == "{}"
+    assert not list(sandbox["home"].glob("proxy.json.bak-*"))
+
+
 def test_route_apply_writes_valid_additive_config_and_is_idempotent(runner, sandbox):
     from memtomem_stm.proxy.config import ProxyConfig
 

@@ -588,6 +588,7 @@ def route_cmd(
     # ``cli._defaults`` module so runtime resolution and help text stay aligned.
     from memtomem_stm.cli.proxy import (
         _backup_config_snapshot,
+        _examine_cli_config,
         _load,
         _read_config_text,
         _save,
@@ -601,7 +602,10 @@ def route_cmd(
     assert project.config is not None and project.marker_path is not None
     enabled = list(project.config.mcp.enabled)
     path = Path(resolve_cli_config_path(config_path).path)
-    path = path.expanduser().resolve()
+    # The spelling is examined before it is resolved: ``resolve()`` alone drops
+    # a ``..`` the OS cannot step through and would route into a sibling the
+    # server never reads through this spelling (#1719).
+    path, _ = _examine_cli_config(path, json_action="route" if as_json else None)
     data = _load(path, json_action="route" if as_json else None)
     if "upstream_servers" not in data:
         data["upstream_servers"] = {}

@@ -25,10 +25,12 @@ import asyncio
 import gc
 import io
 import logging
+import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -738,6 +740,56 @@ async def test_a_close_that_fails_in_time_leaves_queued_writes_alone(
     assert worker_started()
 
 
+def _mixed_group() -> BaseException:
+    # asyncio's CancelledError, spelled out: this module imports the
+    # concurrent.futures one, an Exception, with which the constructor would
+    # build an ExceptionGroup instead.
+    return BaseExceptionGroup("close", [asyncio.CancelledError(), RuntimeError(CANARY)])
+
+
+class _PosesAsException(BaseException):
+    """Not an Exception, though ``isinstance`` says it is: it reports another
+    class through ``__class__``. ``except Exception`` goes by the real type."""
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        return RuntimeError
+
+
+@pytest.mark.parametrize(
+    "make_exc",
+    [
+        _mixed_group,
+        lambda: asyncio.CancelledError(CANARY),
+        lambda: _PosesAsException(CANARY),
+    ],
+    ids=["group-with-cancellation", "cancellation", "poses-as-exception"],
+)
+async def test_a_close_that_fails_in_time_with_a_base_exception_is_logged_not_raised(
+    make_exc: Callable[[], BaseException],
+    caplog: pytest.LogCaptureFixture,
+    close_threads: list[threading.Thread],
+) -> None:
+    # #1713: the close ran on its own thread, so neither a group holding a
+    # cancellation nor a bare one is this caller's. Raising it would pass the
+    # teardown callers' ``except Exception``; it is logged here instead.
+    exc = make_exc()
+    assert not issubclass(type(exc), Exception)
+    _start_worker()
+    close = _Close(raise_first=exc)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        await close_store_on_worker(close, timeout=WATCHDOG)
+    _join(close_threads)
+
+    assert close.runs == 1
+    # In time: only a close that succeeded, or the deadline, retires the worker.
+    assert worker_started()
+    assert [r.getMessage() for r in _warnings(caplog)] == [
+        f"Feedback store close failed: {store_io._summary(exc)}"
+    ]
+    assert not _leaks(caplog)
+
+
 async def test_a_zero_budget_write_still_pending_times_out() -> None:
     # The basic case wait_for also had: a budget of zero against a held worker.
     _start_worker()
@@ -751,11 +803,12 @@ async def test_a_zero_budget_write_still_pending_times_out() -> None:
 
 # ── the teardown callers ─────────────────────────────────────────────────
 #
-# A close that raises in time — TimeoutError included, which used to be
-# handed off and run again — reaches the two teardown paths. They log it the
-# way store_io logs its own: the summary, never the exception's text, not even
-# through the error a failing sink prints; and logging never stops the rest of
-# the teardown.
+# A close that raises an Exception in time — TimeoutError included, which
+# used to be handed off and run again — reaches the two teardown paths. They
+# log it the way store_io logs its own: the summary, never the exception's
+# text, not even through the error a failing sink prints; and logging never
+# stops the rest of the teardown. Any other BaseException from the close is
+# logged by store_io and never reaches them (#1713).
 
 
 class _FailingStream(io.StringIO):
@@ -767,30 +820,75 @@ def _broken_summary(exc: BaseException) -> str:
     raise RuntimeError(CANARY)
 
 
-async def _daemon_teardown(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Run the daemon's teardown with a close that raises; return the stopped adapter."""
+class _Teardown:
+    """What a teardown helper ran against, for the test to check afterwards."""
+
+    def __init__(self, tracker: Any, stopped: Any) -> None:
+        self.tracker = tracker
+        self.stopped = stopped
+        """The step after the tracker close that shows the teardown went on."""
+        self.handshake_removals: list[tuple[Any, dict[str, Any]]] = []
+
+
+async def _daemon_teardown(
+    monkeypatch: pytest.MonkeyPatch, *, tracker_close_raises: BaseException | None = None
+) -> _Teardown:
+    """Run the daemon's teardown with a close that raises.
+
+    By default ``close_store_on_worker`` itself is replaced by one raising
+    ``TimeoutError``. With *tracker_close_raises*, the real one runs and the
+    tracker's ``close`` raises that instead; the daemon is marked as having
+    written a handshake, and ``discovery``'s path and removal are replaced by
+    recorders, so the test can check the removal's path, pid and token.
+    """
     from unittest.mock import AsyncMock, MagicMock
 
     from memtomem_stm.daemon import server as daemon_server
 
-    async def failing_close(_close: Any, **_kwargs: Any) -> None:
-        raise TimeoutError(CANARY)
-
-    monkeypatch.setattr(daemon_server, "close_store_on_worker", failing_close)
+    tracker = MagicMock()
     daemon = daemon_server.DaemonServer.__new__(daemon_server.DaemonServer)
     daemon._engine = None
-    daemon._tracker = MagicMock()
+    daemon._tracker = tracker
     daemon._adapter = MagicMock()
     daemon._handshake_written = False
     stop_adapter = AsyncMock()
     monkeypatch.setattr(daemon, "_stop_adapter", stop_adapter)
+    run = _Teardown(tracker, stop_adapter)
+    if tracker_close_raises is None:
+
+        async def failing_close(_close: Any, **_kwargs: Any) -> None:
+            raise TimeoutError(CANARY)
+
+        monkeypatch.setattr(daemon_server, "close_store_on_worker", failing_close)
+    else:
+        tracker.close.side_effect = tracker_close_raises
+        daemon._handshake_written = True
+        daemon._config = MagicMock()
+        daemon._config.data_dir = Path("/nonexistent/data")
+        daemon._fingerprint = "fp-1713"
+        daemon._token = "token-1713"
+        monkeypatch.setattr(
+            daemon_server.discovery,
+            "handshake_path",
+            lambda data_dir, fingerprint: (data_dir, fingerprint),
+        )
+        monkeypatch.setattr(
+            daemon_server.discovery,
+            "remove_handshake_if_owner",
+            lambda path, **kwargs: run.handshake_removals.append((path, kwargs)),
+        )
     await daemon._teardown()
-    return stop_adapter
+    return run
 
 
-async def _server_teardown() -> None:
-    """Run ``app_lifespan`` through its teardown with a close that raises."""
-    from pathlib import Path
+async def _server_teardown(*, tracker_close_raises: BaseException | None = None) -> _Teardown:
+    """Run ``app_lifespan`` through its teardown with a close that raises.
+
+    By default ``close_store_on_worker`` itself is replaced by one raising
+    ``TimeoutError``; with *tracker_close_raises*, the real one runs and the
+    tracker's ``close`` raises that instead.
+    """
+    import contextlib
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from memtomem_stm import server as stm_server
@@ -804,17 +902,23 @@ async def _server_teardown() -> None:
     adapter.stop = AsyncMock()
     engine = MagicMock()
     engine.stop = AsyncMock()
+    tracker = MagicMock()
+    if tracker_close_raises is None:
+        close_patch: Any = patch(
+            "memtomem_stm.server.close_store_on_worker",
+            AsyncMock(side_effect=TimeoutError(CANARY)),
+        )
+    else:
+        tracker.close.side_effect = tracker_close_raises
+        close_patch = contextlib.nullcontext()
 
     with (
         patch("memtomem_stm.server.STMConfig") as config_cls,
         patch("memtomem_stm.server.ProxyManager", return_value=manager),
         patch("memtomem_stm.surfacing.mcp_client.McpClientSearchAdapter", return_value=adapter),
-        patch("memtomem_stm.server.FeedbackTracker", return_value=MagicMock()),
+        patch("memtomem_stm.server.FeedbackTracker", return_value=tracker),
         patch("memtomem_stm.server.SurfacingEngine", return_value=engine),
-        patch(
-            "memtomem_stm.server.close_store_on_worker",
-            AsyncMock(side_effect=TimeoutError(CANARY)),
-        ),
+        close_patch,
     ):
         cfg = config_cls.return_value
         cfg.proxy = MagicMock()
@@ -840,8 +944,9 @@ async def _server_teardown() -> None:
 
         async with stm_server.app_lifespan(stm_server.mcp) as ctx:
             assert ctx.feedback_tracker is not None
-    # The manager is stopped after the tracker is closed: teardown went on.
-    manager.stop.assert_awaited()
+    # The MCP adapter is stopped after the tracker is closed: teardown went on.
+    adapter.stop.assert_awaited_once()
+    return _Teardown(tracker, adapter.stop)
 
 
 DAEMON_LOGGER = "memtomem_stm.daemon.server"
@@ -858,12 +963,12 @@ async def test_the_daemon_teardown_logs_a_close_failure_as_its_summary(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with caplog.at_level(logging.DEBUG, logger=DAEMON_LOGGER):
-        stop_adapter = await _daemon_teardown(monkeypatch)
+        run = await _daemon_teardown(monkeypatch)
 
     assert _caller_lines(caplog, DAEMON_LOGGER, "tracker close") == [
         "tracker close failed: TimeoutError"
     ]
-    stop_adapter.assert_awaited_once()
+    run.stopped.assert_awaited_once()
 
 
 async def test_the_server_teardown_logs_a_close_failure_as_its_summary(
@@ -882,12 +987,12 @@ async def test_a_summary_that_fails_does_not_stop_the_daemon_teardown(
 ) -> None:
     monkeypatch.setattr(store_io, "exception_summary", _broken_summary)
     with caplog.at_level(logging.DEBUG, logger=DAEMON_LOGGER):
-        stop_adapter = await _daemon_teardown(monkeypatch)
+        run = await _daemon_teardown(monkeypatch)
 
     assert _caller_lines(caplog, DAEMON_LOGGER, "tracker close") == [
         f"tracker close failed: {store_io._UNSUMMARIZED}"
     ]
-    stop_adapter.assert_awaited_once()
+    run.stopped.assert_awaited_once()
 
 
 async def test_a_summary_that_fails_does_not_stop_the_server_teardown(
@@ -928,3 +1033,50 @@ async def test_a_failing_sink_prints_no_text_of_a_teardown_close_failure(
     err = capsys.readouterr().err
     assert "OSError: disk full" in err  # the sink did fail, and said so
     assert CANARY not in err
+
+
+# ── a close failure that is not an Exception, through each caller (#1713) ──
+
+
+@pytest.mark.parametrize("which", ["daemon", "server"])
+async def test_a_teardown_close_that_raises_a_mixed_group_in_time_lets_teardown_finish(
+    which: str,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    close_threads: list[threading.Thread],
+) -> None:
+    # The real close_store_on_worker, with the tracker's close raising a group
+    # that mixes a cancellation with a failure: not an Exception, so before
+    # #1713 it passed both callers' ``except Exception`` and cut the teardown.
+    exc = _mixed_group()
+    assert not isinstance(exc, Exception)
+    with caplog.at_level(logging.DEBUG):
+        if which == "daemon":
+            run = await _daemon_teardown(monkeypatch, tracker_close_raises=exc)
+        else:
+            run = await _server_teardown(tracker_close_raises=exc)
+    _join(close_threads)
+
+    run.tracker.close.assert_called_once_with()
+    close_lines = [
+        (r.name, r.levelno, r.getMessage())
+        for r in caplog.records
+        if "close failed" in r.getMessage() or "close feedback_tracker" in r.getMessage()
+    ]
+    # Once, by store_io; neither caller logs it again.
+    assert close_lines == [(LOGGER, logging.WARNING, "Feedback store close failed: CancelledError")]
+    # In time, not by the deadline: that path would retire the worker and also
+    # let the teardown go on.
+    assert worker_started()
+    run.stopped.assert_awaited_once()
+    if which == "daemon":
+        assert run.handshake_removals == [
+            (
+                (Path("/nonexistent/data"), "fp-1713"),
+                {"pid": os.getpid(), "token": "token-1713"},
+            )
+        ]
+    assert not any(CANARY in r.getMessage() or r.exc_info is not None for r in caplog.records)
+    captured = capsys.readouterr()
+    assert CANARY not in captured.out + captured.err
