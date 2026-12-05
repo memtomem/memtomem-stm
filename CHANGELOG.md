@@ -69,7 +69,8 @@ changes inline only. See the deprecation policy in
 ### Fixed
 
 - The prune backup log append no longer blocks forever when
-  `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (issue #1728).
+  `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
+  #1728).
   `mms prune` and import-time `--prune` read the log before a host delete with
   a plain read, which waited for a writer that never came. The read now refuses
   anything but a regular file, so the row fails and its host entry is kept, as
