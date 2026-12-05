@@ -1716,6 +1716,204 @@ def test_gateway_commands_fail_when_the_env_merge_fails(tmp_path, monkeypatch, a
     assert document["path"] == str(config.resolve())
 
 
+# ---------------------------------------------------------------------------
+# gateway status reports the provenance advisory (#707)
+# ---------------------------------------------------------------------------
+
+_PROVENANCE_LINE = "provenance (this path, now):"
+
+
+def _stub_findings(monkeypatch, findings: list[str]) -> list[Path]:
+    """Replace the scan with a fixed answer; return the paths it was asked about."""
+    seen: list[Path] = []
+
+    def fake(path: Path) -> list[str]:
+        seen.append(path)
+        return list(findings)
+
+    monkeypatch.setattr(toolgraph_bundle_mod, "bundle_provenance_warnings", fake)
+    return seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission semantics")
+def test_gateway_status_reports_a_replaceable_bundle_directory(tmp_path):
+    config, bundle = _gateway_file(tmp_path)
+    original_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+    tmp_path.chmod(0o777)
+    try:
+        code, document = _gateway_json(["status"], config)
+        human = _gateway_human(["status"], config)
+    finally:
+        tmp_path.chmod(original_mode)
+
+    assert code == 0, document
+    # Advisory: the finding does not make the bundle invalid.
+    assert document["valid"] is True
+    findings = document["provenance_warnings"]
+    # The directory this test opened, not some other finding that happens to
+    # mention it (the bundle file sits inside it, so its own finding would).
+    expected = f"{os.path.realpath(tmp_path)} lets group/other rename its entries"
+    assert any(f.startswith(expected) for f in findings), findings
+    assert human.exit_code == 0, human.output
+    line = [ln for ln in human.output.splitlines() if _PROVENANCE_LINE in ln]
+    assert len(line) == 1, human.output
+    assert f"{len(findings)} advisory finding(s): " in line[0]
+    assert _disp(expected) in line[0]
+
+
+def test_gateway_status_reports_no_findings_without_claiming_safety(tmp_path, monkeypatch):
+    config, bundle = _gateway_file(tmp_path)
+    seen = _stub_findings(monkeypatch, [])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: True)
+
+    code, document = _gateway_json(["status"], config)
+    human = _gateway_human(["status"], config)
+
+    assert code == 0, document
+    assert "provenance_warnings" in document
+    assert document["provenance_warnings"] == []
+    assert seen and all(p == bundle for p in seen)
+    assert (
+        f"  {_PROVENANCE_LINE} no advisory findings "
+        "(POSIX owner and mode bits only; ACLs not checked)"
+    ) in human.output.splitlines()
+
+
+def test_gateway_status_escapes_a_finding_onto_one_line(tmp_path, monkeypatch):
+    config, _ = _gateway_file(tmp_path)
+    _stub_findings(monkeypatch, ["/a\nb is writable", "/c\x1b[31m is owned"])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: True)
+
+    human = _gateway_human(["status"], config)
+
+    assert human.exit_code == 0, human.output
+    line = [ln for ln in human.output.splitlines() if _PROVENANCE_LINE in ln]
+    assert line == [
+        f"  {_PROVENANCE_LINE} 2 advisory finding(s): "
+        + "; ".join(_disp(f) for f in ["/a\nb is writable", "/c\x1b[31m is owned"])
+    ], human.output
+    assert "\x1b" not in human.output
+
+
+def test_gateway_status_says_when_provenance_was_not_checked(tmp_path, monkeypatch):
+    config, _ = _gateway_file(tmp_path)
+    seen = _stub_findings(monkeypatch, ["must not be reported"])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: False)
+
+    code, document = _gateway_json(["status"], config)
+    human = _gateway_human(["status"], config)
+
+    assert code == 0, document
+    assert "provenance_warnings" in document
+    assert document["provenance_warnings"] is None
+    assert seen == []
+    assert f"  {_PROVENANCE_LINE} not checked on Windows" in human.output.splitlines()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the unpatched Windows decision")
+def test_gateway_status_does_not_check_provenance_on_windows(tmp_path):
+    config, _ = _gateway_file(tmp_path)
+
+    code, document = _gateway_json(["status"], config)
+
+    assert code == 0, document
+    assert "provenance_warnings" in document
+    assert document["provenance_warnings"] is None
+
+
+@pytest.mark.parametrize("breakage", ["profile_mismatch", "unparseable"])
+def test_gateway_status_checks_provenance_of_an_invalid_regular_bundle(
+    tmp_path, monkeypatch, breakage
+):
+    config, bundle = _gateway_file(tmp_path)
+    if breakage == "profile_mismatch":
+        data = json.loads(config.read_text())
+        data["toolgraph"]["query_profile"] = "review"
+        config.write_text(json.dumps(data))
+        expected_error = "toolgraph.query_profile must match exposure.profile in bundle mode"
+    else:
+        bundle.write_text("{not json")
+        expected_error = "bundle is not valid UTF-8 JSON: "
+    _stub_findings(monkeypatch, ["/x is writable by group/other (mode 0777)"])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: True)
+
+    code, document = _gateway_json(["status"], config)
+
+    assert code == 0, document
+    assert document["valid"] is False
+    assert document["error"].startswith(expected_error), document["error"]
+    assert "provenance_warnings" in document
+    assert document["provenance_warnings"] == ["/x is writable by group/other (mode 0777)"]
+
+
+@pytest.mark.parametrize("target", ["missing", "directory", "disabled", "stdio"])
+def test_gateway_status_omits_provenance_without_a_regular_bundle_file(
+    tmp_path, monkeypatch, target
+):
+    config, bundle = _gateway_file(tmp_path)
+    data = json.loads(config.read_text())
+    if target == "missing":
+        bundle.unlink()
+    elif target == "directory":
+        bundle.unlink()
+        bundle.mkdir()
+    elif target == "disabled":
+        data["toolgraph"]["enabled"] = False
+    else:
+        # A regular file is still configured, but the policy is not read from it.
+        data["toolgraph"]["source"] = "stdio"
+    config.write_text(json.dumps(data))
+    seen = _stub_findings(monkeypatch, ["/x is writable by group/other (mode 0777)"])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: True)
+
+    code, document = _gateway_json(["status"], config)
+    human = _gateway_human(["status"], config)
+
+    assert code == 0, document
+    assert "provenance_warnings" not in document
+    assert seen == []
+    assert _PROVENANCE_LINE not in human.output
+    if target in ("disabled", "stdio"):
+        assert "valid" not in document
+    else:
+        # The existing verdict is untouched by the omission.
+        assert document["valid"] is False
+        assert document["error"].startswith(f"cannot read policy bundle {bundle}: "), document
+    # Positive control: with a regular bundle file in enabled bundle mode the
+    # same config does report it, so the omission above is the gate's doing.
+    if bundle.is_dir():
+        bundle.rmdir()
+    if not bundle.exists():
+        bundle.write_text("{}")
+    data["toolgraph"]["enabled"] = True
+    data["toolgraph"]["source"] = "bundle"
+    config.write_text(json.dumps(data))
+    assert "provenance_warnings" in _gateway_json(["status"], config)[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges there")
+def test_gateway_status_checks_provenance_through_a_symlink_to_a_regular_bundle(
+    tmp_path, monkeypatch
+):
+    config, bundle = _gateway_file(tmp_path)
+    link = tmp_path / "current-bundle.json"
+    link.symlink_to(bundle)
+    data = json.loads(config.read_text())
+    data["toolgraph"]["bundle_path"] = str(link)
+    config.write_text(json.dumps(data))
+    seen = _stub_findings(monkeypatch, [])
+    monkeypatch.setattr(proxy_cli, "_provenance_checked", lambda: True)
+
+    code, document = _gateway_json(["status"], config)
+
+    assert code == 0, document
+    assert document["valid"] is True
+    assert document["provenance_warnings"] == []
+    # The configured path is what gets inspected: the advisory itself walks the
+    # link, so it can report a link someone else could re-point.
+    assert seen == [link]
+
+
 def test_gateway_explain_says_a_disabled_toolgraph_does_not_apply(tmp_path, monkeypatch):
     config, _ = _gateway_file(tmp_path)
     monkeypatch.setenv(_GATEWAY_ENV + "TOOLGRAPH__ENABLED", "false")

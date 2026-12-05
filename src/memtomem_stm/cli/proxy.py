@@ -2538,6 +2538,32 @@ def _gateway_bundle_path(
     return _GatewayBundlePath(expanded.shown, expanded.path, None, result)
 
 
+def _provenance_checked() -> bool:
+    """Whether this platform runs the bundle provenance advisory at all.
+
+    ``bundle_provenance_warnings`` returns ``[]`` on Windows without looking,
+    so its answer there cannot tell "not checked" from "checked, nothing
+    found"; this is the CLI's way to say which one it is.
+    """
+    return sys.platform != "win32"
+
+
+_PROVENANCE_LABEL = "provenance (this path, now):"
+
+
+def _gateway_provenance_line(findings: list[str] | None) -> str:
+    """One line for ``gateway status``; never claims the bundle is safe (#707)."""
+    if findings is None:
+        return f"{_PROVENANCE_LABEL} not checked on Windows"
+    if not findings:
+        return (
+            f"{_PROVENANCE_LABEL} no advisory findings "
+            "(POSIX owner and mode bits only; ACLs not checked)"
+        )
+    shown = "; ".join(_disp(finding) for finding in findings)
+    return f"{_PROVENANCE_LABEL} {len(findings)} advisory finding(s): {shown}"
+
+
 @gateway_group.command(name="status")
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON for scripting.")
@@ -2550,9 +2576,21 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
     The config is read the way the server starts: ``MEMTOMEM_STM_*`` values in
     this command's environment apply over the file, and the output names the
     gateway fields they set.
+
+    When the bundle path names a regular file, the ``provenance`` line reports
+    signs that another user could substitute it, as this command sees the path
+    now; some are conservative. A finding changes neither ``valid`` nor whether
+    the server adopts the bundle. The check reads POSIX owner and mode bits; on
+    Windows the line says it was not checked. It is a separate look at the
+    path, not at the bytes behind the digest, and a running server may have
+    adopted a different file.
     """
     config_path = resolve_cli_config_path(config_path).path
-    from memtomem_stm.proxy.toolgraph_bundle import PolicyBundleError, load_policy_bundle
+    from memtomem_stm.proxy.toolgraph_bundle import (
+        PolicyBundleError,
+        bundle_provenance_warnings,
+        load_policy_bundle,
+    )
 
     path = Path(config_path)
     config, env_fields = _gateway_runtime_config(
@@ -2600,6 +2638,14 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
                         "rejected": sum(d.decision == "rejected" for d in decisions),
                     }
                 )
+        # Advisory, and independent of ``valid``: a bundle that fails to load
+        # can still sit where others could replace it. Only a regular file is
+        # inspected — a directory or FIFO at the path is not a bundle the
+        # loader would adopt, so its modes describe nothing in force.
+        if bundle.path is not None and bundle.st is not None and stat.S_ISREG(bundle.st.st_mode):
+            result["provenance_warnings"] = (
+                bundle_provenance_warnings(bundle.path) if _provenance_checked() else None
+            )
     if as_json:
         click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
         return
@@ -2625,6 +2671,8 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
         else:
             # The loader's message quotes the bundle file it just rejected.
             click.echo(f"  {_bad('INVALID')}: {_disp(str(result.get('error') or ''))}")
+        if "provenance_warnings" in result:
+            click.echo(f"  {_gateway_provenance_line(result['provenance_warnings'])}")
 
 
 @gateway_group.command(name="explain")

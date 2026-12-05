@@ -329,6 +329,8 @@ def test_gateway_status_json_fifo_bundle_is_invalid(tmp_path):
     assert document["valid"] is False
     assert document["error"].startswith("cannot read policy bundle ")
     assert document["error"].endswith(": [Errno 22] not a regular file")
+    # A FIFO is not a bundle the loader would adopt, so no provenance (#707).
+    assert "provenance_warnings" not in document
 
 
 def test_gateway_explain_json_unknown_tool_key(tmp_path):
