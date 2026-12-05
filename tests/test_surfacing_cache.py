@@ -34,6 +34,24 @@ class TestSurfacingCacheTTL:
         time.sleep(0.02)
         assert cache.get("query") is None
 
+    def test_infinite_ttl_never_expires_but_default_capacity_still_evicts(self, monkeypatch):
+        """``cache_ttl_seconds=inf`` (valid, #1602) — the engine builds this cache
+        with ``ttl`` only, so the default 200-entry FIFO is what bounds it. An
+        empty result is retained the same way."""
+        import memtomem_stm.surfacing.cache as cache_mod
+
+        cache = SurfacingCache(ttl=float("inf"))
+        cache.set("first", [])
+        start = cache_mod.time.monotonic()
+        monkeypatch.setattr(cache_mod.time, "monotonic", lambda: start + 1e9)
+        assert cache.get("first") == []
+
+        for i in range(199):
+            cache.set(f"other_{i}", [i])
+        assert cache.get("first") == []
+        cache.set("other_199", [199])
+        assert cache.get("first") is None
+
 
 class TestSurfacingCacheEviction:
     def test_max_entries_eviction(self):

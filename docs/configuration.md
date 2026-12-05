@@ -550,9 +550,15 @@ The per-upstream timeout fields form a three-part contract:
 All three must be finite positive numbers, as must `lock_timeout_seconds`,
 `llm_timeout_seconds` ([LLM Compression](compression.md#llm-compression)),
 `toolgraph.timeout_seconds` and `relevance_scorer.embedding_timeout` (the
-embedding HTTP timeout). The proxy file loader rejects `Infinity` (which
-`json.loads` reads) in one of them after applying `MEMTOMEM_STM_PROXY__*`
-overrides; `mms config validate` checks the file as written (#1560).
+embedding HTTP timeout). The retry backoff fields `reconnect_delay_seconds`
+and `max_reconnect_delay_seconds` (zero allowed) and `circuit_reset_seconds`
+(below) must be finite too (#1602): the call's remaining
+`overall_deadline_seconds` already bounds each backoff sleep, so a cap at or
+above both it and `reconnect_delay_seconds` leaves the backoff uncapped in
+effect, and `max_retries: 0` turns retries off. The proxy file loader
+rejects `Infinity` (which `json.loads` reads) in one of them after applying
+`MEMTOMEM_STM_PROXY__*` overrides; `mms config validate` checks the file as
+written (#1560).
 
 `circuit_max_failures` / `circuit_reset_seconds` configure the per-upstream
 circuit breaker (#608). The breaker counts **one failure per call** that
@@ -565,7 +571,10 @@ calls to that upstream fast-fail with a `circuit_open` error instead of
 paying the full retry/deadline cost, while cached responses keep serving and
 other upstreams are unaffected. After `circuit_reset_seconds` the next call
 goes through as a probe — success closes the breaker, failure re-opens it.
-Set `circuit_max_failures: 0` to disable the breaker for that upstream.
+Set `circuit_max_failures: 0` to disable the breaker for that upstream. For a
+breaker that, once open, practically never probes on a timer, use a large
+finite `circuit_reset_seconds` such as `1e9` (about 31 years); `Infinity` is
+refused (#1602).
 Per-upstream breaker state is visible in `stm_admin(action="proxy_health")`. Unlike
 `max_retries` and the timeout knobs (read per call from the hot-reloaded
 config), the `circuit_*` thresholds are baked into the breaker at connect

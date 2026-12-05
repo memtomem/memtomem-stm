@@ -151,6 +151,30 @@ class TestRelevanceGateCooldown:
             gate.should_surface("s", "t2", "completely different query about topic B"), RateClaim
         )
 
+    def test_infinite_cooldown_has_no_age_limit_but_the_recent_window_bounds_it(
+        self, monkeypatch
+    ):
+        """``cooldown_seconds=inf`` (valid, #1602): a near-duplicate stays skipped
+        however much time passes, for as long as its query is among the last 50
+        recorded surfacings."""
+        import memtomem_stm.surfacing.relevance as relevance
+
+        recorded = " ".join(f"token{i}" for i in range(20))
+        # One extra token: Jaccard 20/21 ≈ 0.952, just above the 0.95 threshold,
+        # so the match is by similarity, not string equality.
+        query = recorded + " extra"
+        gate = _gate(cooldown_seconds=float("inf"), max_surfacings_per_minute=1000)
+        gate.record_surfacing(recorded)
+        start = relevance.time.monotonic()
+        monkeypatch.setattr(relevance.time, "monotonic", lambda: start + 1e9)
+
+        assert gate.should_surface("s", "t", query).reason == "gate_cooldown"
+        for i in range(49):
+            gate.record_surfacing(f"unrelated surfacing number {i}")
+        assert gate.should_surface("s", "t", query).reason == "gate_cooldown"
+        gate.record_surfacing("unrelated surfacing number 49")
+        assert isinstance(gate.should_surface("s", "t", query), RateClaim)
+
 
 class TestRelevanceGateObservability:
     """The gate is responsible for recording its own 5 reject reasons.

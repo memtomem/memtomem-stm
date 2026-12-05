@@ -171,6 +171,27 @@ class TestFeedbackStoreSeenMemories:
         assert seen == {"mem-2"}
         store.close()
 
+    def test_infinite_ttl_has_no_age_cutoff(self, tmp_path):
+        """``dedup_ttl_seconds=inf`` (valid, #1602): the cutoff is ``-inf``, so an
+        aged row is still read and the sweep deletes nothing; a finite TTL is
+        the control that the row is old enough to go."""
+        store = FeedbackStore(tmp_path / "test.db")
+        store.initialize()
+        store.mark_surfaced(["mem-aged"])
+        store._db.execute(
+            "UPDATE seen_memories SET last_seen_at = ? WHERE memory_id = ?",
+            (time.time() - 1e9, "mem-aged"),
+        )
+        store._db.commit()
+
+        assert store.get_seen_ids(ttl_seconds=float("inf")) == {"mem-aged"}
+        assert store.cleanup_expired(ttl_seconds=float("inf")) == 0
+        assert store.get_seen_ids(ttl_seconds=float("inf")) == {"mem-aged"}
+
+        assert store.cleanup_expired(ttl_seconds=3600) == 1
+        assert store.get_seen_ids(ttl_seconds=float("inf")) == set()
+        store.close()
+
     def test_mark_surfaced_empty_list(self, tmp_path):
         store = FeedbackStore(tmp_path / "test.db")
         store.initialize()
@@ -270,6 +291,30 @@ class TestCrossSessionDedup:
 
         # Expired → not loaded
         assert "mem-expired" not in engine._surfaced_ids
+        tracker.close()
+
+    async def test_infinite_ttl_loads_aged_ids(self, tmp_path):
+        """``dedup_ttl_seconds=inf`` (#1602): the engine forwards it to the store
+        and seeds every retained row, however old."""
+        store = FeedbackStore(tmp_path / "feedback.db")
+        store.initialize()
+        store.mark_surfaced(["mem-aged"])
+        store._db.execute(
+            "UPDATE seen_memories SET last_seen_at = ? WHERE memory_id = ?",
+            (time.time() - 1e9, "mem-aged"),
+        )
+        store._db.commit()
+        store.close()
+
+        config = _make_config(dedup_ttl_seconds=float("inf"))
+        tracker = FeedbackTracker(config=config, db_path=tmp_path / "feedback.db")
+        engine = SurfacingEngine(
+            config=config,
+            mcp_adapter=_make_mcp_adapter([]),
+            feedback_tracker=tracker,
+        )
+
+        assert list(engine._surfaced_ids) == ["mem-aged"]
         tracker.close()
 
     async def test_dedup_disabled_when_ttl_zero(self, tmp_path):
