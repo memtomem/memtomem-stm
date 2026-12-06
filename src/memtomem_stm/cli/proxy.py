@@ -8500,14 +8500,13 @@ def _recheck_fresh_init_target(path: Path, resolved: Path) -> None:
         _refuse_registration(
             f"the proxy config was not saved: the config path {path} resolved to "
             f"{resolved} when init started and resolves to {now} now; check the path, "
-            "then rerun `mms init`"
+            "then run the same init command again"
         )
     if present:
-        add = _shell_join(["mms", "add", "--config", str(resolved)])
         _refuse_registration(
             f"the proxy config was not saved: a file appeared at {resolved} while init "
-            "was running and was left as it is; check what is there, then move it aside "
-            f"and rerun `mms init`, or, if it is an STM proxy config, use `{add}`"
+            "was running and was left as it is; check what is there before running "
+            "the same init command again"
         )
 
 

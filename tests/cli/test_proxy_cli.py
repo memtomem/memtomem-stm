@@ -14796,7 +14796,12 @@ class TestInitPruneOriginals:
         link = tmp_path / "link.json"
         link.symlink_to(saved)
 
+        retargeted: list[bool] = []
+
         def retarget(*_a, **_kw) -> None:
+            # After the first save, before the prune's: nothing marked yet.
+            origin = json.loads(saved.read_text())["upstream_servers"]["docs-langchain"]["origin"]
+            retargeted.append(origin["source"].get("pruned", False))
             link.unlink()
             link.symlink_to(other)
 
@@ -14817,6 +14822,7 @@ class TestInitPruneOriginals:
             input="all\n\n",
         )
         assert result.exit_code == 0, result.output
+        assert retargeted == [False]
         assert other.read_bytes() == before
         origin = json.loads(saved.read_text())["upstream_servers"]["docs-langchain"]["origin"]
         assert origin["source"]["pruned"] is True

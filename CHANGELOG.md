@@ -131,9 +131,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**: when `--config` now resolves elsewhere (a retargeted
   or removed symlink, or a resolved path that differs only in letter case)
   or a file has appeared there, `init` saves and registers nothing, leaves
-  that file as it is, and exits 1 (`setup_failed` under `--json`). A file
-  created at the path after this check and before the write can still be
-  replaced, and a symlink put there in that time is followed.
+  that file as it is, and exits 1 (under `--json`: `setup_failed`, or
+  `config_unreadable` when the path can no longer be examined). The path can
+  still change between this check and the write.
 - The prune backup log append no longer blocks forever when
   `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
   #1728).
