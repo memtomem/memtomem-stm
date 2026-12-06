@@ -7157,6 +7157,33 @@ class TestAddFromClients:
         assert "Cursor" in result.output
         assert ".cursor/mcp.json" in result.output
 
+    def test_help_shows_add_examples(self, runner):
+        result = runner.invoke(cli, ["add", "--help"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert "Examples:" in [line.strip() for line in lines]
+        example_lines = [line for line in lines if line.startswith(("    mms add", "    mms list"))]
+        assert example_lines == [
+            "    mms add fetch --command uvx --args mcp-server-fetch --prefix fetch",
+            "    mms add time --command uvx --args mcp-server-time --prefix time --validate",
+            "    mms add api --transport streamable_http --url https://host/mcp --prefix api",
+            "    mms add --import",
+            "    mms add --import --all --json",
+            "    mms list",
+        ]
+        assert all(len(line) <= 80 for line in lines)
+        text = " ".join(result.output.split())
+        assert (
+            "Writes the proxy config: --config, else the environment (such as "
+            "MEMTOMEM_STM_PROXY__CONFIG_PATH), else ~/.memtomem/stm_proxy.json. "
+            "mms import --apply writes ~/.mms/registry.toml instead."
+        ) in text
+        for line in example_lines:
+            cmd = shlex.split(line)[1]
+            with cli.commands[cmd].make_context(cmd, shlex.split(line)[2:]):
+                pass
+
     def test_cursor_project_import_persists_checkout_cwd(
         self, runner, config, monkeypatch, tmp_path
     ):
