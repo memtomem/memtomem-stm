@@ -132,7 +132,8 @@ changes inline only. See the deprecation policy in
   or removed symlink, or a resolved path that differs only in letter case)
   or a file has appeared there, `init` saves and registers nothing, leaves
   that file as it is, and exits 1 (`setup_failed` under `--json`). A file
-  created after this check and before the write can still be replaced.
+  created at the path after this check and before the write can still be
+  replaced, and a symlink put there in that time is followed.
 - The prune backup log append no longer blocks forever when
   `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
   #1728).

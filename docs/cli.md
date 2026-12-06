@@ -143,8 +143,9 @@ writes the config, after the prompts and the validation probe that come before
 the save. If the path now resolves to a different file (a symlink retargeted,
 removed, or changed only in letter case) or a file has appeared there, `init`
 saves nothing, registers nothing and exits 1, and leaves that file as it is.
-This is a second check, not a guarantee: a file created after it and before the
-write can still be replaced. When `--prune-originals` runs after registration,
+This is a second check, not a guarantee: a file created at that path after it
+and before the write can still be replaced, and a symlink put there in that time
+is followed. When `--prune-originals` runs after registration,
 the write that records the prune in the proxy config goes to the path `init`
 resolved for the save, so a `--config` symlink retargeted after the save no
 longer redirects it; a change to the saved file itself, such as replacing it

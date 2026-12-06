@@ -187,7 +187,10 @@ def test_held_saving_anyway_line_is_not_printed_when_the_save_fails(home, monkey
     _failing_probes(monkeypatch, lambda: None)
     monkeypatch.setattr(proxy_module, "_prompt_mcp_choice", lambda: 3)
 
+    calls: list[Path] = []
+
     def failing_save(path, _data):  # noqa: ANN001, ANN202
+        calls.append(path)
         raise ConfigWriteError("write", path, OSError(28, "No space left on device"))
 
     monkeypatch.setattr(proxy_module, "_save", failing_save)
@@ -195,6 +198,8 @@ def test_held_saving_anyway_line_is_not_printed_when_the_save_fails(home, monkey
         cli, ["init", "--demo", "--lang", "en", "--config", str(config)], input="y\n"
     )
     assert result.exit_code != 0, result.output
+    assert len(calls) == 1
+    assert "the file was not replaced by this write" in result.output
     assert "probe failed" in result.output
     assert "Saving config anyway" not in result.output
     assert not config.exists()
