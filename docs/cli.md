@@ -135,7 +135,21 @@ Use `--client auto|claude|codex|json|skip` to pre-answer the prompt from scripts
 Without `--resume`, aborts if the config file already exists. `--resume`
 preserves the config and re-enters client registration; use [`register`](#register)
 to run registration directly, [`add`](#add) to add servers, or [`list`](#list)
-to inspect the current state. No path silently clobbers existing configuration.
+to inspect the current state. No path overwrites a configuration that exists
+when `init` checks for one; the window that remains is described below.
+
+A fresh `init` checks `--config` once when it starts and again right before it
+writes the config, after the prompts and the validation probe that come before
+the save. If the path now resolves to a different file (a symlink retargeted,
+removed, or changed only in letter case) or a file has appeared there, `init`
+saves nothing, registers nothing and exits 1, and leaves that file as it is
+(under `--json`: `setup_failed`, or `config_unreadable` when the path can no
+longer be examined). This is a second check, not a guarantee: the path can
+still change between it and the write. When `--prune-originals` runs after
+registration, the write that records the prune in the proxy config goes to the
+path `init` resolved for the save, so a `--config` symlink retargeted after the
+save no longer redirects it; a change to the saved file itself, such as
+replacing it with a symlink, is not detected.
 
 `--freshness` picks the response cache's global TTL (`cache.default_ttl_seconds`) for the new config:
 
