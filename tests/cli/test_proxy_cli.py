@@ -14781,6 +14781,46 @@ class TestInitPruneOriginals:
         assert argvs == [["claude", "mcp", "remove", "docs-langchain", "-s", "user"]]
         assert "Removed from source client(s)" in result.output
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege")
+    def test_prune_marks_go_to_the_file_saved_not_a_retargeted_symlink(
+        self, runner, tmp_path, monkeypatch, fake_claude
+    ):
+        """The prune's second save writes the file init saved and verified,
+        not wherever a ``--config`` symlink points by then (#1733)."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        saved = tmp_path / "a.json"
+        other = tmp_path / "b.json"
+        other.write_text('{"enabled": true, "upstream_servers": {}}', encoding="utf-8")
+        before = other.read_bytes()
+        link = tmp_path / "link.json"
+        link.symlink_to(saved)
+
+        def retarget(*_a, **_kw) -> None:
+            link.unlink()
+            link.symlink_to(other)
+
+        monkeypatch.setattr(proxy_mod, "_run_mcp_integration", retarget)
+        self._stub_candidates(
+            monkeypatch,
+            [
+                _cand(
+                    "docs-langchain",
+                    "Claude Code (user)",
+                    entry={"transport": "stdio", "command": "npx"},
+                ),
+            ],
+        )
+        result = runner.invoke(
+            cli,
+            ["init", "--no-validate", "--prune-originals", *_cfg_args(link)],
+            input="all\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert other.read_bytes() == before
+        origin = json.loads(saved.read_text())["upstream_servers"]["docs-langchain"]["origin"]
+        assert origin["source"]["pruned"] is True
+
     def test_flag_reports_a_cursor_row_as_manual(self, runner, config, monkeypatch, fake_claude):
         """``--prune-originals`` on a Cursor-only import writes nothing and
         says so as a manual row, not as a failed removal (#955 review)."""

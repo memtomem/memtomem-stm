@@ -415,7 +415,9 @@ def _setup_json_result(action: str):  # noqa: ANN201
             config_data: dict[str, Any] | None = None
             if present:
                 try:
-                    data = json.loads(config_path.read_text(encoding="utf-8"))
+                    # Not a plain read: a FIFO put at the path after the
+                    # command looked would block the document (#1733).
+                    data = json.loads(read_regular_text(config_path))
                     if isinstance(data, dict):
                         config_data = data
                     servers = data.get("upstream_servers", {}) if isinstance(data, dict) else {}
@@ -8412,8 +8414,6 @@ def init(
             message = _proxy_config_alias_error(dest, resolved)
             if message is not None:
                 _refuse_registration(message)
-        for line in saving_anyway:
-            click.echo(line, err=True)
 
     cache_block = _new_config_cache_block()
     if freshness != "balanced":
@@ -8425,7 +8425,13 @@ def init(
         **proxy_fields,
         "upstream_servers": imported,
     }
-    _save(path, data)
+    # Nothing prints, prompts or probes between this check and the save
+    # (#1733); the save and the prune below write the target it verified.
+    _recheck_fresh_init_target(path, resolved)
+    _save(resolved, data)
+    # Printed only once the save went ahead (#1714).
+    for line in saving_anyway:
+        click.echo(line, err=True)
 
     click.echo("")
     click.echo(f"{_ok('Saved to:')} {resolved}")
@@ -8471,7 +8477,36 @@ def init(
     # Matches ``mms add --import --prune`` semantics via ``_handle_source_prune``.
     if imported_candidates:
         _handle_source_prune(
-            imported_candidates, prune=prune_originals, config_path=path, data=data
+            imported_candidates, prune=prune_originals, config_path=resolved, data=data
+        )
+
+
+def _recheck_fresh_init_target(path: Path, resolved: Path) -> None:
+    """Refuse a fresh ``init`` save whose ``--config`` changed while init ran (#1733).
+
+    ``init`` examines ``path`` once, at the start, and then waits on the user
+    and on upstreams. Right before the save it looks again: when the spelling
+    now resolves elsewhere (a retargeted symlink, including one that differs
+    only in letter case) or a file is there, nothing is saved or registered.
+    The resolved spellings are compared as strings, as
+    ``_proven_proxy_config_alias`` does: ``Path`` equality folds case on
+    Windows, where a directory can be case-sensitive.
+
+    This narrows the window, it does not close it: a file can still appear
+    between this check and the ``os.replace`` inside ``atomic_write_text``.
+    """
+    now, present = _examine_cli_config(path)
+    if str(now) != str(resolved):
+        _refuse_registration(
+            f"the proxy config was not saved: the config path {path} resolved to "
+            f"{resolved} when init started and resolves to {now} now; check the path, "
+            "then rerun `mms init`"
+        )
+    if present:
+        _refuse_registration(
+            f"the proxy config was not saved: a file appeared at {resolved} while init "
+            "was running and was left as it is; check what is there, then move it aside "
+            "and rerun `mms init`, or, if it is an STM proxy config, use `mms add`"
         )
 
 
