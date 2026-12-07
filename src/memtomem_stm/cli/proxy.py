@@ -4937,6 +4937,16 @@ def _prompt_prefix(default: str | None = None, taken: set[str] | None = None) ->
 # zero candidates and fall back to the manual prompt flow.
 
 
+def _has_unreadable_type(raw: dict[str, Any]) -> bool:
+    """Whether a host entry's ``type`` is truthy but not a string.
+
+    Such an entry names no transport this module can read. A falsy ``type``
+    (``0``, ``false``, ``[]``) is not one: it has always read as absent.
+    """
+    raw_type = raw.get("type")
+    return bool(raw_type) and not isinstance(raw_type, str)
+
+
 def _normalize_client_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Map a client-config MCP entry to an STM upstream-server entry.
 
@@ -4946,7 +4956,14 @@ def _normalize_client_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     can prompt for it.
     """
     # Client configs use `type: "http"|"sse"` (Claude Code) or omit it
-    # entirely (stdio). Desktop config is stdio-only in practice.
+    # entirely (stdio). Desktop config is stdio-only in practice. A truthy
+    # ``type`` that is not a string is unimportable: it used to raise out of
+    # the whole discovery scan (#1267). A falsy one (``0``, ``false``, ``[]``)
+    # still reads as absent, as it always has — eject's drift check normalizes
+    # ``origin.original`` saved from such an import, and ``None`` there would
+    # drop the warning that STM-side edits are about to be lost.
+    if _has_unreadable_type(raw):
+        return None
     type_hint = (raw.get("type") or "").lower()
     command = raw.get("command")
     url = raw.get("url")
@@ -5715,6 +5732,15 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
                 click.echo(
                     f"{_warn('Note:')} skipping {name!r} from {spec.label} — "
                     "the name is not valid UTF-8.",
+                    err=True,
+                )
+                continue
+            if _has_unreadable_type(raw):
+                # Unimportable (#1267), but say so: a silent skip would make
+                # ``--select`` report that no client advertises the name.
+                click.echo(
+                    f"{_warn('Note:')} skipping {name!r} from {spec.label} — "
+                    "its 'type' is not a string.",
                     err=True,
                 )
                 continue
@@ -10335,6 +10361,18 @@ def _resolve_eject_plan(
 
     # Step 2 — payload: verbatim original first; reconstructed otherwise.
     original = origin.get("original") if origin else None
+    if isinstance(original, dict) and _has_unreadable_type(original):
+        # STM's discovery never captures one (#1267). Refuse before anything
+        # is written or removed, ``--force`` included: unnormalized, the
+        # original gets no drift check, and no-clobber falls back to raw
+        # equality, where ``True == 1`` calls two different entries the same.
+        return _EjectPlan(
+            name=name,
+            error=(
+                "origin.original has a 'type' that is not a string — "
+                "fix origin.original.type in the proxy config by hand"
+            ),
+        )
     if isinstance(original, dict):
         payload: dict[str, Any] = copy.deepcopy(original)
         verbatim = True
@@ -10372,6 +10410,17 @@ def _resolve_eject_plan(
         existing = _host_existing_entry(kind, path, name, strict=True)
     except _HostConfigReadError as exc:
         return _EjectPlan(name=name, error=str(exc))
+    if existing is not None and _has_unreadable_type(existing):
+        # Refused like the original above, ``--force`` included (#1267): an
+        # overwrite is verified by re-reading the entry, and a leftover
+        # unreadable ``type`` there would pass as schema loss.
+        return _EjectPlan(
+            name=name,
+            error=(
+                f"the target's '{name}' has a 'type' that is not a string — "
+                "fix that host entry by hand"
+            ),
+        )
     if existing is not None:
         existing_norm = _normalize_client_entry(existing)
         payload_norm = _normalize_client_entry(payload)

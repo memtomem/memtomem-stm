@@ -118,6 +118,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Discovery of servers already registered in MCP clients (`mms init`,
+  `mms add --from-clients`, `mms prune`) no longer crashes with an
+  `AttributeError` traceback when a scanned entry has a truthy `type` that is
+  not a string, such as `"type": 1` or `"type": true` (issue #1267). That
+  entry is now skipped with a `Note:` on stderr naming it, and the other
+  entries are scanned as usual. A `type` that is omitted, `null`, `0`,
+  `false`, `""`, `[]` or `{}` still reads as no type, as before. `mms eject`
+  crashed the same way when the server's saved `origin.original` or the
+  target's same-name entry carried such a `type`; it now refuses that server,
+  even with `--force`, and keeps it in the proxy config.
+
 - A fresh `mms init` now checks `--config` again right before it saves, after
   the prompts and the validation probe that come before the save (issue
   #1733). It used to check the path only at the start, so a `--config`
