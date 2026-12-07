@@ -3790,6 +3790,34 @@ class TestInitDiscoveryHelpers:
         assert entry is not None
         assert entry["transport"] == "sse"
 
+    @pytest.mark.parametrize("absent", ["omitted", None, "", 0, False, [], {}])
+    def test_normalize_absent_or_falsy_type_infers_the_transport(self, absent):
+        """Omitted, ``null`` and every falsy ``type`` read as no hint, as they
+        always have. Falsy non-strings imported before #1267, so a saved
+        ``origin.original`` can hold one; eject normalizes it for its drift
+        warning, which a ``None`` here would silently drop."""
+        from memtomem_stm.cli.proxy import _normalize_client_entry
+
+        def raw(**fields):
+            return fields if absent == "omitted" else {"type": absent, **fields}
+
+        stdio = _normalize_client_entry(raw(command="y"))
+        assert stdio is not None
+        assert (stdio["transport"], stdio["command"]) == ("stdio", "y")
+        http = _normalize_client_entry(raw(url="https://e.example"))
+        assert http is not None
+        assert (http["transport"], http["url"]) == ("streamable_http", "https://e.example")
+
+    @pytest.mark.parametrize("type_hint", [1, True, ["http"], {"k": "v"}])
+    def test_normalize_truthy_non_string_type_is_unimportable(self, type_hint):
+        """A truthy ``type`` that is not a string used to raise
+        ``AttributeError`` (#1267). It names no transport we can read, so the
+        entry is unimportable rather than guessed from ``command``/``url``."""
+        from memtomem_stm.cli.proxy import _normalize_client_entry
+
+        assert _normalize_client_entry({"type": type_hint, "command": "y"}) is None
+        assert _normalize_client_entry({"type": type_hint, "url": "https://e.example"}) is None
+
     def test_normalize_strips_dangerous_env(self):
         """Same policy as `mms add --env`: never import env keys that could
         hijack a spawned process."""
@@ -4219,6 +4247,38 @@ class TestInitDiscoverySources:
         # The diagnostic names the entry without echoing the raw code unit —
         # doing that is the crash it exists to avoid.
         assert "\\udcff" in err
+
+    def test_skips_a_non_string_type_but_keeps_its_siblings(self, tmp_path, monkeypatch, capsys):
+        """A truthy ``type`` that is not a string used to raise ``AttributeError``
+        out of the whole scan, so one hand-edited entry hid every other
+        server in every host config (#1267). It is unimportable, not fatal.
+        """
+        from memtomem_stm.cli.proxy import _discover_candidates
+
+        home, cwd, _ = self._setup_home(tmp_path, monkeypatch)
+        (cwd / ".mcp.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "bad": {"type": 1, "command": "x"},
+                        "ok": {"command": "y"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        # A later source, so a scan that stopped at the bad file would miss it.
+        (home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"later": {"command": "z"}}}), encoding="utf-8"
+        )
+
+        cands = _discover_candidates(cwd)
+
+        assert {c.name: c.entry["command"] for c in cands} == {"ok": "y", "later": "z"}
+        # Not silent: ``--select bad`` would otherwise say no client has it.
+        err = capsys.readouterr().err
+        assert "skipping 'bad' from .mcp.json (project)" in err
+        assert "'type' is not a string" in err
 
     def test_discovers_claude_code_user_scope(self, tmp_path, monkeypatch):
         from memtomem_stm.cli.proxy import _discover_candidates
@@ -14121,6 +14181,87 @@ class TestEjectCommand:
         assert "modified after import" in result.output
         assert self._claude_user_servers(_hermetic_home)["demo"] == original
 
+    @pytest.mark.parametrize("falsy_type", [0, False])
+    def test_drift_guard_still_warns_for_an_original_with_a_falsy_type(
+        self, runner, config, fake_claude_host, _hermetic_home, falsy_type
+    ):
+        """Discovery imported a falsy non-string ``type`` as stdio before
+        #1267, so ``origin.original`` can carry one. Rejecting it in the
+        normalizer would skip this comparison and restore the original with no
+        word that the STM-side edit is being discarded."""
+        original = {"type": falsy_type, "command": "npx", "args": ["-y", "@demo"]}
+        entry = _eject_entry(original=original)
+        entry["args"] = ["-y", "@demo", "--edited-after-import"]
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert "modified after import" in result.output
+        restored = self._claude_user_servers(_hermetic_home)["demo"]
+        assert restored == original
+        # ``0 == False`` in Python; the JSON value must keep its own type.
+        assert type(restored["type"]) is type(falsy_type)
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize(
+        ("bad_type", "live_type"), [(1, None), (True, None), (True, 1), (1, True)]
+    )
+    def test_original_with_a_truthy_non_string_type_is_refused(
+        self, runner, config, fake_claude_host, _hermetic_home, bad_type, live_type, force
+    ):
+        """STM's discovery never captures such an original (#1267), and
+        ``--force`` does not waive the refusal. Restoring it verbatim would remove a working
+        STM registration for a host entry STM's own discovery skips. With no
+        live entry nothing stops the write; with a live one that differs only
+        by ``1`` vs ``true``, dict equality calls them the same server
+        (``True == 1``) and the write is skipped as already done. Refuse in
+        both cases and keep the entry."""
+        original = {"type": bad_type, "command": "npx", "args": ["-y", "@demo"]}
+        self._seed_config(config, {"demo": _eject_entry(original=original)})
+        # The recorded origin is Claude Code (user), so that is the target.
+        target = _hermetic_home / ".claude.json"
+        live = {} if live_type is None else {"demo": {**original, "type": live_type}}
+        target.write_text(json.dumps({"mcpServers": live}), encoding="utf-8")
+        before = target.read_bytes()
+
+        flags = ["--force"] if force else []
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *flags, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "origin.original has a 'type' that is not a string" in result.output
+        assert "demo" in self._stm_servers(config)
+        assert target.read_bytes() == before
+        assert fake_claude_host["calls"] == []
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_live_target_with_a_truthy_non_string_type_is_refused(
+        self, runner, config, fake_claude_host, _hermetic_home, force
+    ):
+        """A valid original against a live same-name entry whose ``type`` is
+        ``true`` used to crash on normalizing the live entry (#1267). It is
+        refused, ``--force`` included: an overwrite is verified by re-reading
+        the entry, and if the host write changed nothing, the leftover
+        ``type`` would count as schema loss, which ``--accept-schema-loss``
+        accepts, releasing the STM entry."""
+        original = {"command": "npx", "args": ["-y", "@demo"]}
+        target = _hermetic_home / ".claude.json"
+        target.write_text(
+            json.dumps({"mcpServers": {"demo": {"type": True, **original}}}),
+            encoding="utf-8",
+        )
+        before = target.read_bytes()
+        self._seed_config(config, {"demo": _eject_entry(original=original)})
+        flags = ["--force", "--accept-schema-loss"] if force else []
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *flags, *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "the target's 'demo' has a 'type' that is not a string" in result.output
+        assert target.read_bytes() == before
+        assert fake_claude_host["calls"] == []
+        assert "demo" in self._stm_servers(config)
+
     def test_cursor_project_synthetic_cwd_does_not_trigger_drift_warning(
         self, runner, config, fake_claude_host, _hermetic_home, tmp_path
     ):
@@ -14807,6 +14948,52 @@ class TestInitPruneOriginals:
         argvs = [c for c in fake_claude["calls"] if c[:3] == ["claude", "mcp", "remove"]]
         assert argvs == [["claude", "mcp", "remove", "docs-langchain", "-s", "user"]]
         assert "Removed from source client(s)" in result.output
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs a privilege")
+    def test_prune_marks_go_to_the_file_saved_not_a_retargeted_symlink(
+        self, runner, tmp_path, monkeypatch, fake_claude
+    ):
+        """The prune's second save writes the file init saved and verified,
+        not wherever a ``--config`` symlink points by then (#1733)."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        saved = tmp_path / "a.json"
+        other = tmp_path / "b.json"
+        other.write_text('{"enabled": true, "upstream_servers": {}}', encoding="utf-8")
+        before = other.read_bytes()
+        link = tmp_path / "link.json"
+        link.symlink_to(saved)
+
+        retargeted: list[bool] = []
+
+        def retarget(*_a, **_kw) -> None:
+            # After the first save, before the prune's: nothing marked yet.
+            origin = json.loads(saved.read_text())["upstream_servers"]["docs-langchain"]["origin"]
+            retargeted.append(origin["source"].get("pruned", False))
+            link.unlink()
+            link.symlink_to(other)
+
+        monkeypatch.setattr(proxy_mod, "_run_mcp_integration", retarget)
+        self._stub_candidates(
+            monkeypatch,
+            [
+                _cand(
+                    "docs-langchain",
+                    "Claude Code (user)",
+                    entry={"transport": "stdio", "command": "npx"},
+                ),
+            ],
+        )
+        result = runner.invoke(
+            cli,
+            ["init", "--no-validate", "--prune-originals", *_cfg_args(link)],
+            input="all\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        assert retargeted == [False]
+        assert other.read_bytes() == before
+        origin = json.loads(saved.read_text())["upstream_servers"]["docs-langchain"]["origin"]
+        assert origin["source"]["pruned"] is True
 
     def test_flag_reports_a_cursor_row_as_manual(self, runner, config, monkeypatch, fake_claude):
         """``--prune-originals`` on a Cursor-only import writes nothing and

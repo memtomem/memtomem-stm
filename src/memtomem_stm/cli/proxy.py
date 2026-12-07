@@ -415,7 +415,9 @@ def _setup_json_result(action: str):  # noqa: ANN201
             config_data: dict[str, Any] | None = None
             if present:
                 try:
-                    data = json.loads(config_path.read_text(encoding="utf-8"))
+                    # Not a plain read: a FIFO put at the path after the
+                    # command looked would block the document (#1733).
+                    data = json.loads(read_regular_text(config_path))
                     if isinstance(data, dict):
                         config_data = data
                     servers = data.get("upstream_servers", {}) if isinstance(data, dict) else {}
@@ -4951,6 +4953,16 @@ def _prompt_prefix(default: str | None = None, taken: set[str] | None = None) ->
 # zero candidates and fall back to the manual prompt flow.
 
 
+def _has_unreadable_type(raw: dict[str, Any]) -> bool:
+    """Whether a host entry's ``type`` is truthy but not a string.
+
+    Such an entry names no transport this module can read. A falsy ``type``
+    (``0``, ``false``, ``[]``) is not one: it has always read as absent.
+    """
+    raw_type = raw.get("type")
+    return bool(raw_type) and not isinstance(raw_type, str)
+
+
 def _normalize_client_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Map a client-config MCP entry to an STM upstream-server entry.
 
@@ -4960,7 +4972,14 @@ def _normalize_client_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     can prompt for it.
     """
     # Client configs use `type: "http"|"sse"` (Claude Code) or omit it
-    # entirely (stdio). Desktop config is stdio-only in practice.
+    # entirely (stdio). Desktop config is stdio-only in practice. A truthy
+    # ``type`` that is not a string is unimportable: it used to raise out of
+    # the whole discovery scan (#1267). A falsy one (``0``, ``false``, ``[]``)
+    # still reads as absent, as it always has — eject's drift check normalizes
+    # ``origin.original`` saved from such an import, and ``None`` there would
+    # drop the warning that STM-side edits are about to be lost.
+    if _has_unreadable_type(raw):
+        return None
     type_hint = (raw.get("type") or "").lower()
     command = raw.get("command")
     url = raw.get("url")
@@ -5729,6 +5748,15 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
                 click.echo(
                     f"{_warn('Note:')} skipping {name!r} from {spec.label} — "
                     "the name is not valid UTF-8.",
+                    err=True,
+                )
+                continue
+            if _has_unreadable_type(raw):
+                # Unimportable (#1267), but say so: a silent skip would make
+                # ``--select`` report that no client advertises the name.
+                click.echo(
+                    f"{_warn('Note:')} skipping {name!r} from {spec.label} — "
+                    "its 'type' is not a string.",
                     err=True,
                 )
                 continue
@@ -8428,8 +8456,6 @@ def init(
             message = _proxy_config_alias_error(dest, resolved)
             if message is not None:
                 _refuse_registration(message)
-        for line in saving_anyway:
-            click.echo(line, err=True)
 
     cache_block = _new_config_cache_block()
     if freshness != "balanced":
@@ -8441,7 +8467,13 @@ def init(
         **proxy_fields,
         "upstream_servers": imported,
     }
-    _save(path, data)
+    # Nothing prints, prompts or probes between this check and the save
+    # (#1733); the save and the prune below write the target it verified.
+    _recheck_fresh_init_target(path, resolved)
+    _save(resolved, data)
+    # Printed only once the save went ahead (#1714).
+    for line in saving_anyway:
+        click.echo(line, err=True)
 
     click.echo("")
     click.echo(f"{_ok('Saved to:')} {resolved}")
@@ -8487,7 +8519,36 @@ def init(
     # Matches ``mms add --import --prune`` semantics via ``_handle_source_prune``.
     if imported_candidates:
         _handle_source_prune(
-            imported_candidates, prune=prune_originals, config_path=path, data=data
+            imported_candidates, prune=prune_originals, config_path=resolved, data=data
+        )
+
+
+def _recheck_fresh_init_target(path: Path, resolved: Path) -> None:
+    """Refuse a fresh ``init`` save whose ``--config`` changed while init ran (#1733).
+
+    ``init`` examines ``path`` once, at the start, and then waits on the user
+    and on upstreams. Right before the save it looks again: when the spelling
+    now resolves elsewhere (a retargeted symlink, including one that differs
+    only in letter case) or a file is there, nothing is saved or registered.
+    The resolved spellings are compared as strings, as
+    ``_proven_proxy_config_alias`` does: ``Path`` equality folds case on
+    Windows, where a directory can be case-sensitive.
+
+    This narrows the window, it does not close it: a file can still appear
+    between this check and the ``os.replace`` inside ``atomic_write_text``.
+    """
+    now, present = _examine_cli_config(path)
+    if str(now) != str(resolved):
+        _refuse_registration(
+            f"the proxy config was not saved: the config path {path} resolved to "
+            f"{resolved} when init started and resolves to {now} now; check the path, "
+            "then run the same init command again"
+        )
+    if present:
+        _refuse_registration(
+            f"the proxy config was not saved: a file appeared at {resolved} while init "
+            "was running and was left as it is; check what is there before running "
+            "the same init command again"
         )
 
 
@@ -10316,6 +10377,18 @@ def _resolve_eject_plan(
 
     # Step 2 — payload: verbatim original first; reconstructed otherwise.
     original = origin.get("original") if origin else None
+    if isinstance(original, dict) and _has_unreadable_type(original):
+        # STM's discovery never captures one (#1267). Refuse before anything
+        # is written or removed, ``--force`` included: unnormalized, the
+        # original gets no drift check, and no-clobber falls back to raw
+        # equality, where ``True == 1`` calls two different entries the same.
+        return _EjectPlan(
+            name=name,
+            error=(
+                "origin.original has a 'type' that is not a string — "
+                "fix origin.original.type in the proxy config by hand"
+            ),
+        )
     if isinstance(original, dict):
         payload: dict[str, Any] = copy.deepcopy(original)
         verbatim = True
@@ -10353,6 +10426,17 @@ def _resolve_eject_plan(
         existing = _host_existing_entry(kind, path, name, strict=True)
     except _HostConfigReadError as exc:
         return _EjectPlan(name=name, error=str(exc))
+    if existing is not None and _has_unreadable_type(existing):
+        # Refused like the original above, ``--force`` included (#1267): an
+        # overwrite is verified by re-reading the entry, and a leftover
+        # unreadable ``type`` there would pass as schema loss.
+        return _EjectPlan(
+            name=name,
+            error=(
+                f"the target's '{name}' has a 'type' that is not a string — "
+                "fix that host entry by hand"
+            ),
+        )
     if existing is not None:
         existing_norm = _normalize_client_entry(existing)
         payload_norm = _normalize_client_entry(payload)

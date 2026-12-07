@@ -124,6 +124,33 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Discovery of servers already registered in MCP clients (`mms init`,
+  `mms add --from-clients`, `mms prune`) no longer crashes with an
+  `AttributeError` traceback when a scanned entry has a truthy `type` that is
+  not a string, such as `"type": 1` or `"type": true` (issue #1267). That
+  entry is now skipped with a `Note:` on stderr naming it, and the other
+  entries are scanned as usual. A `type` that is omitted, `null`, `0`,
+  `false`, `""`, `[]` or `{}` still reads as no type, as before. `mms eject`
+  crashed the same way when the server's saved `origin.original` or the
+  target's same-name entry carried such a `type`; it now refuses that server,
+  even with `--force`, and keeps it in the proxy config.
+
+- A fresh `mms init` now checks `--config` again right before it saves, after
+  the prompts and the validation probe that come before the save (issue
+  #1733). It used to check the path only at the start, so a `--config`
+  symlink retargeted while such a prompt was open had the save follow it, and
+  a file created at the path in that time, an upstream probe's own included,
+  was replaced with exit 0. With `--prune-originals`, the write that records
+  the prune in the proxy config now goes to the path `init` resolved for the
+  save, so a `--config` symlink retargeted after the save no longer redirects
+  it; a change to the saved file itself is not detected. Under `--json`, the result document no longer reads a FIFO at the
+  path with a plain read, which blocked.
+  **Behavior change**: when `--config` now resolves elsewhere (a retargeted
+  or removed symlink, or a resolved path that differs only in letter case)
+  or a file has appeared there, `init` saves and registers nothing, leaves
+  that file as it is, and exits 1 (under `--json`: `setup_failed`, or
+  `config_unreadable` when the path can no longer be examined). The path can
+  still change between this check and the write.
 - The prune backup log append no longer blocks forever when
   `~/.memtomem/pruned_upstreams.json` is a FIFO with no writer (#1740, issue
   #1728).
