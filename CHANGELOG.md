@@ -30,7 +30,7 @@ changes inline only. See the deprecation policy in
 - `mms add --help` now ends with an `Examples:` block covering stdio,
   validated stdio, `streamable_http`, `--import`, `--import --all --json`, and
   `mms list`, plus a note on which config file `mms add` writes versus
-  `mms import --apply` (PR #TBD, issue #1747).
+  `mms import --apply` (#1750, issue #1747).
   **Behavior change**: `mms add --help` output is longer; the command's
   options and behavior are unchanged.
 - A response with two or more text blocks that all carry the same
