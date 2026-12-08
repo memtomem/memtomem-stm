@@ -4387,7 +4387,23 @@ def stats(
     _render_surfacing_block(surfacing)
 
 
-@cli.command()
+ADD_EPILOG = """Examples:
+
+Writes the proxy config: --config, else the environment (such as
+MEMTOMEM_STM_PROXY__CONFIG_PATH), else ~/.memtomem/stm_proxy.json.
+mms import --apply writes ~/.mms/registry.toml instead.
+
+\b
+  mms add fetch --command uvx --args mcp-server-fetch --prefix fetch
+  mms add time --command uvx --args mcp-server-time --prefix time --validate
+  mms add api --transport streamable_http --url https://host/mcp --prefix api
+  mms add --import
+  mms add --import --all --json
+  mms list
+"""
+
+
+@cli.command(epilog=ADD_EPILOG)
 @click.argument("name", required=False)
 @click.option("--config", "config_path", default=None, show_default=str(_DEFAULT_CONFIG))
 @click.option("--command", "command", default="", help="Executable command (stdio).")
