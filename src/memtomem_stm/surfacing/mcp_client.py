@@ -1351,9 +1351,10 @@ class McpClientSearchAdapter:
             self._fail_queued_requests()
 
     def _fail_queued_requests(self) -> None:
-        """Fail everything still queued so no caller hangs on an abandoned
-        future (they surface as ``no_session`` through ``_heal_if_needed``'s
-        exception path). A future already done is left alone."""
+        """Fail everything still queued with ``_OwnerStoppedUnserved`` so no
+        caller hangs on an abandoned future. An explicit ``start()`` raises it;
+        a search still preparing its session gets ``no_session`` through
+        ``_heal_if_needed``. A future already done is left alone."""
         while not self._requests.empty():
             leftover = self._requests.get_nowait()
             if not leftover.fut.done():

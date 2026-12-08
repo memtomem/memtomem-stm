@@ -120,7 +120,7 @@ changes inline only. See the deprecation policy in
 
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
-  signalled shutdown that cancels every task at once (issue #1720). The
+  signalled shutdown that cancels the server's tasks (issue #1720). The
   requests queued for that owner now fail with `LTM adapter owner task
   stopped`, whether or not `stop()` or another request follows; a replacement
   owner no longer runs them. A lazy start failed this way does not use up the

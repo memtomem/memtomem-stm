@@ -3429,6 +3429,24 @@ class TestOwnerCancelledBeforeFirstStep:
             await adapter.stop()
 
     @pytest.mark.asyncio
+    async def test_stop_before_the_cancelled_owner_finishes(self, monkeypatch):
+        """``stop()`` finds the cancelled owner not yet finished and queues its
+        close behind the stranded start: both settle and the queue empties."""
+        adapter, record, queued, owner, caller = await self._stranded_start(monkeypatch)
+        try:
+            assert not owner.done(), "the cancel has not been delivered yet"
+            await asyncio.wait_for(adapter.stop(), timeout=5.0)
+            assert owner.cancelled()
+            assert [req.op for req in queued] == ["start", "close"]
+            assert all(req.fut.done() for req in queued)
+            with pytest.raises(RuntimeError, match=self._STOPPED):
+                await asyncio.wait_for(caller, timeout=1.0)
+            assert adapter._requests.empty()
+            assert "enters" not in record
+        finally:
+            await self._collect(caller)
+
+    @pytest.mark.asyncio
     async def test_a_replacement_owner_does_not_inherit_the_stranded_request(self, monkeypatch):
         """A submit that replaces the dead owner before its done callback has
         run: the old request fails, and only the new one is served."""
