@@ -77,6 +77,11 @@ class _LtmConnectionClosed(ConnectionError):
     adapter's transport classification recognizes. See ``_rpc``."""
 
 
+class _OwnerStoppedUnserved(RuntimeError):
+    """A queued lifecycle request failed because its owner ended before
+    serving it: no connection was attempted for it (#1720)."""
+
+
 class LtmTransportError(RuntimeError):
     """A compose RPC still failed after the adapter's reconnect attempt."""
 
@@ -1134,13 +1139,13 @@ class McpClientSearchAdapter:
             req.fut.add_done_callback(_discard_future_result)
         # Reconnect flights are not awaited. Each one either fails
         # ``_submit``'s stopped check or waits on a request this owner holds or
-        # has queued, which the owner's drain resolves as it ends, never
-        # before; its done callback consumes the outcome. Awaiting them could
+        # has queued. The op settles a held request, once it has finished or
+        # unwound; the owner's drain settles a queued one as the owner ends.
+        # The flight's done callback consumes the outcome. Awaiting them could
         # only add to the bound, and gathering them would pass a cancellation
-        # of this caller on to every search waiting on a flight. (An owner
-        # cancelled before its first step never reaches that drain, so a
-        # request queued for it stays pending — as it did when the flights
-        # were gathered, which then held ``stop()`` as well.)
+        # of this caller on to every search waiting on a flight. An owner
+        # cancelled before its first step never reaches that drain; its done
+        # callback fails what was queued for it instead (#1720).
         self._reconnect_flights.clear()
         if caller_cancelled:
             raise asyncio.CancelledError
@@ -1196,7 +1201,12 @@ class McpClientSearchAdapter:
                     logger.warning("abandoning MCP client contexts entered by the dead owner task")
                     self._stack = None
                     self._session = None
+            if owner is not None:
+                # Requests queued for the dead owner are failed, never served
+                # by its replacement — as an owner's own exit does (#1720).
+                self._on_owner_done(owner)
             owner = asyncio.create_task(self._owner_loop(), name="ltm-adapter-owner")
+            owner.add_done_callback(self._on_owner_done)
             self._owner_task = owner
         return owner
 
@@ -1337,14 +1347,30 @@ class McpClientSearchAdapter:
                     raise
         finally:
             self._owner_retiring = False
-            # Fail-fast everything still queued so no caller ever hangs on
-            # an abandoned future (they surface as ``no_session`` through
-            # ``_heal_if_needed``'s exception path).
             self._current_req = None
-            while not self._requests.empty():
-                leftover = self._requests.get_nowait()
-                if not leftover.fut.done():
-                    leftover.fut.set_exception(RuntimeError("LTM adapter owner task stopped"))
+            self._fail_queued_requests()
+
+    def _fail_queued_requests(self) -> None:
+        """Fail everything still queued with ``_OwnerStoppedUnserved`` so no
+        caller hangs on an abandoned future. An explicit ``start()`` raises it;
+        a search still preparing its session gets ``no_session`` through
+        ``_heal_if_needed``. A future already done is left alone."""
+        while not self._requests.empty():
+            leftover = self._requests.get_nowait()
+            if not leftover.fut.done():
+                leftover.fut.set_exception(_OwnerStoppedUnserved("LTM adapter owner task stopped"))
+
+    def _on_owner_done(self, owner: asyncio.Task[None]) -> None:
+        """Fail the requests queued for ``owner`` once it has ended (#1720).
+
+        An owner cancelled before its first step never runs its ``finally``,
+        so its queue is drained here instead. Only while ``owner`` is still the
+        current one: once a replacement exists, the queue holds its requests,
+        and ``_ensure_owner`` already drained the dead owner's before creating
+        it.
+        """
+        if self._owner_task is owner:
+            self._fail_queued_requests()
 
     async def _close_in_task_after_cancel(self) -> bool:
         """Exit the contexts a cancelled owner still holds. Owner-task only.
@@ -1559,9 +1585,10 @@ class McpClientSearchAdapter:
         Three transitions:
 
         * No session yet → lazy-start the LTM client. First concurrent
-          caller wins; failure is sticky for this adapter's lifetime to
-          avoid respawning the LTM subprocess on every cycle (matches
-          the prior single-shot ``app_lifespan`` behavior).
+          caller wins; a failed connection attempt is sticky for this
+          adapter's lifetime to avoid respawning the LTM subprocess on every
+          cycle (matches the prior single-shot ``app_lifespan`` behavior).
+          A start its owner never served leaves the gate armed (#1720).
         * Session marked for reconnect (#290) → tear down and rebuild
           before the RPC.
         * Healthy session → fast path, no I/O.
@@ -1623,6 +1650,14 @@ class McpClientSearchAdapter:
                     # cancellation contract (#290).
                     self._start_attempted = False
                     raise
+                except _OwnerStoppedUnserved:
+                    # The owner ended before it served this start, so the
+                    # single lazy start was never spent: re-arm it, as the
+                    # cancelled caller above does (#1720). A stopped adapter
+                    # refuses the next submit anyway.
+                    self._start_attempted = False
+                    logger.info("Lazy MCP adapter start not served: owner task stopped")
+                    return False
                 except Exception as exc:
                     logger.warning(
                         "Lazy MCP adapter start failed — surfacing disabled: %s",

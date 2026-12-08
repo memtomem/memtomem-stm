@@ -3341,3 +3341,190 @@ class TestRrfCeilingStamp:
         assert bundle.score_ceiling == pytest.approx(2 / 11)
         assert bundle.retrieved[0].score_ceiling == pytest.approx(2 / 11)
         assert bundle.pinned[0].score_ceiling is None
+
+
+class TestOwnerCancelledBeforeFirstStep:
+    """#1720: an owner cancelled before its first step never runs its
+    ``finally``, so its drain never runs. A request queued for it must still be
+    failed — with or without a later ``stop()`` or submit — and a replacement
+    owner must not inherit it."""
+
+    _STOPPED = r"^LTM adapter owner task stopped$"
+
+    def _adapter(self, monkeypatch, record: dict) -> McpClientSearchAdapter:
+        from memtomem_stm.surfacing import mcp_client as mod
+
+        monkeypatch.setattr(mod, "stdio_client", lambda _params: _TrackingTransport(record))
+        monkeypatch.setattr(mod, "ClientSession", lambda *_a, **_k: _OkSession(record))
+        return McpClientSearchAdapter(SurfacingConfig(result_format="compact"))
+
+    @staticmethod
+    def _cancel_owner_on_first_enqueue(adapter: McpClientSearchAdapter) -> list:
+        """Cancel the owner right after the first request is queued for it.
+
+        ``_submit`` creates the owner and queues in one synchronous step, so the
+        owner has not run yet: the cancel lands before its first step."""
+        queued: list = []
+        put = adapter._requests.put_nowait
+
+        def spy(req):
+            queued.append(req)
+            put(req)
+            if len(queued) == 1:
+                owner = adapter._owner_task
+                assert owner is not None and not owner.done()
+                owner.cancel()
+
+        adapter._requests.put_nowait = spy  # type: ignore[method-assign]
+        return queued
+
+    @staticmethod
+    async def _collect(*tasks: asyncio.Task) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=2.0)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+
+    async def _stranded_start(self, monkeypatch):
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        queued = self._cancel_owner_on_first_enqueue(adapter)
+        caller = asyncio.create_task(adapter.start())
+        await asyncio.sleep(0)  # caller runs: owner created, start queued, owner cancelled
+        owner = adapter._owner_task
+        assert owner is not None
+        assert [req.op for req in queued] == ["start"]
+        return adapter, record, queued, owner, caller
+
+    @pytest.mark.asyncio
+    async def test_the_waiting_caller_fails_after_stop(self, monkeypatch):
+        adapter, record, _, owner, caller = await self._stranded_start(monkeypatch)
+        try:
+            await asyncio.wait({owner}, timeout=1.0)
+            assert owner.cancelled()
+            await asyncio.wait_for(adapter.stop(), timeout=5.0)
+            with pytest.raises(RuntimeError, match=self._STOPPED):
+                await asyncio.wait_for(caller, timeout=1.0)
+            assert adapter._requests.empty()
+            assert "enters" not in record, "the stranded start never ran"
+        finally:
+            await self._collect(caller)
+
+    @pytest.mark.asyncio
+    async def test_the_waiting_caller_fails_without_stop_or_another_submit(self, monkeypatch):
+        """Only the owner's done callback can resolve this one."""
+        adapter, record, _, owner, caller = await self._stranded_start(monkeypatch)
+        try:
+            with pytest.raises(RuntimeError, match=self._STOPPED):
+                await asyncio.wait_for(caller, timeout=1.0)
+            assert owner.cancelled()
+            assert adapter._requests.empty()
+            assert "enters" not in record
+        finally:
+            await self._collect(caller)
+            await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_stop_before_the_cancelled_owner_finishes(self, monkeypatch):
+        """``stop()`` finds the cancelled owner not yet finished and queues its
+        close behind the stranded start: both settle and the queue empties."""
+        adapter, record, queued, owner, caller = await self._stranded_start(monkeypatch)
+        try:
+            assert not owner.done(), "the cancel has not been delivered yet"
+            await asyncio.wait_for(adapter.stop(), timeout=5.0)
+            assert owner.cancelled()
+            assert [req.op for req in queued] == ["start", "close"]
+            assert all(req.fut.done() for req in queued)
+            with pytest.raises(RuntimeError, match=self._STOPPED):
+                await asyncio.wait_for(caller, timeout=1.0)
+            assert adapter._requests.empty()
+            assert "enters" not in record
+        finally:
+            await self._collect(caller)
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_owner_does_not_inherit_the_stranded_request(self, monkeypatch):
+        """A submit that replaces the dead owner before its done callback has
+        run: the old request fails, and only the new one is served."""
+        adapter, record, queued, owner, caller = await self._stranded_start(monkeypatch)
+        try:
+            await asyncio.sleep(0)  # the owner's cancelled step; its callback is now scheduled
+            [stranded] = queued
+            assert owner.done(), "the cancelled owner has finished"
+            assert not stranded.fut.done(), "its done callback has not run yet"
+
+            async with asyncio.timeout(2.0):
+                await adapter._submit("start")  # inline: replaces the owner first
+            assert adapter._owner_task is not owner
+            assert [req.op for req in queued] == ["start", "start"]
+            assert record.get("enters") == 1, "only the new start ran"
+            with pytest.raises(RuntimeError, match=self._STOPPED):
+                await asyncio.wait_for(caller, timeout=1.0)
+        finally:
+            await self._collect(caller)
+            await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_search_on_a_stranded_reconnect_flight_degrades_after_stop(self, monkeypatch):
+        """``stop()`` runs while the dead owner's reconnect request is still
+        pending; the search on that flight is answered within the bound."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        queued = self._cancel_owner_on_first_enqueue(adapter)
+        adapter._dirty_generation = adapter._generation
+        search = asyncio.create_task(adapter.search("q"))
+        flights: list[asyncio.Task] = []
+        try:
+            for _ in range(100):
+                if queued:
+                    break
+                await asyncio.sleep(0)
+            [stranded] = queued
+            assert stranded.op == "reconnect"
+            flights = list(adapter._reconnect_flights.values())
+            owner = adapter._owner_task
+            assert owner is not None
+            await asyncio.sleep(0)  # the owner's cancelled step; its callback is now scheduled
+            assert owner.done() and not stranded.fut.done()
+            await asyncio.wait_for(adapter.stop(), timeout=5.0)
+            _, _, outcome = await asyncio.wait_for(search, timeout=2.0)
+            assert outcome == "no_session"
+            assert "enters" not in record
+        finally:
+            await self._collect(search, *flights)
+            await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_an_unserved_lazy_start_is_not_spent(self, monkeypatch):
+        """The first search's lazy start is failed unserved; the next search
+        still gets a start of its own and connects."""
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        queued = self._cancel_owner_on_first_enqueue(adapter)
+        try:
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=2.0)
+            assert outcome == "no_session"
+            assert [req.op for req in queued] == ["start"]
+            assert "enters" not in record
+
+            _, _, outcome = await asyncio.wait_for(adapter.search("q"), timeout=2.0)
+            assert outcome == "ok"
+            assert record.get("enters") == 1
+        finally:
+            await adapter.stop()
+
+    @pytest.mark.asyncio
+    async def test_control_a_served_close_leaves_nothing_queued(self, monkeypatch):
+        record: dict = {}
+        adapter = self._adapter(monkeypatch, record)
+        await asyncio.wait_for(adapter.start(), timeout=2.0)
+        owner = adapter._owner_task
+        assert owner is not None
+        await asyncio.wait_for(adapter.stop(), timeout=5.0)
+        assert owner.done() and not owner.cancelled()
+        assert adapter._requests.empty()
+        assert record["exited_ids"] == [1]
