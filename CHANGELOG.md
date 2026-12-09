@@ -176,6 +176,22 @@ changes inline only. See the deprecation policy in
   file) — move it aside and retry`. A directory there is still refused, and now
   reports that same text; on macOS the reason in the parentheses was
   `[Errno 21] Is a directory: '<path>'`.
+- A FIFO with no writer at the proxy config path no longer blocks the CLI's
+  config read (the shared read of commands such as `mms list`, `status` and
+  `prune`, `mms tune`'s own read and `mms project route --apply`'s backup
+  read) or `mms doctor`'s config JSON
+  check, and a FIFO at `.mcp.json` no longer blocks the "Kept existing
+  registration" refresh hint (issue #1753). These three reads used a plain
+  read, which waited for a writer that never came; they now refuse anything
+  but a regular file, as the server's own config load does.
+  **Behavior change**: a FIFO, device or directory that reaches the config
+  read fails the command with `Failed to read <path>: OSError` (under
+  `--json`: `config_unreadable`); a command that rejects the path earlier
+  through its own checks is unchanged. One that reaches `mms doctor`'s check
+  fails `config JSON` with `cannot read file: OSError`, and doctor exits 1.
+  For a directory only the type in these messages changes (on macOS it was
+  `IsADirectoryError`); the exit and the `config_unreadable` code are as
+  before. A non-regular `.mcp.json` gives no refresh hint.
 - An interactive fresh `mms init` (no `--client` or `--mcp`) whose `--config`
   is already `./.mcp.json` — the same path, or one existing file — now asks
   which client to register before it saves the proxy config, and choosing

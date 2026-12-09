@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.proxy import cli
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -115,21 +116,21 @@ def test_tune_json_typed_validation_failure_emits_config_invalid(tmp_path):
 def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypatch):
     """The typed load is ``tune``'s third read; an I/O failure there is not a schema failure.
 
-    ``tune`` reads the file twice itself (``Path.read_text``); the typed load
+    ``tune`` reads the file twice itself (``read_regular_text``); the typed load
     is the shared loader's read, through ``read_regular_file_with_stat`` (#1638).
     """
     from memtomem_stm.proxy import config as proxy_config_mod
 
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     real_read_regular = proxy_config_mod.read_regular_file_with_stat
     reads = {"cli": 0, "loader": 0}
 
-    def count_cli_read(self, *args, **kwargs):
-        if self == path.resolve():
+    def count_cli_read(target, *args, **kwargs):
+        if target == path.resolve():
             reads["cli"] += 1
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
     def fail_loader_read(target):
         if target.resolve() == path.resolve():
@@ -137,7 +138,7 @@ def test_tune_json_typed_read_failure_emits_config_unreadable(tmp_path, monkeypa
             raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
         return real_read_regular(target)
 
-    monkeypatch.setattr(Path, "read_text", count_cli_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", count_cli_read)
     monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", fail_loader_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
@@ -152,18 +153,18 @@ def test_tune_json_config_vanishing_before_the_typed_read_is_not_found(tmp_path,
     """A file deleted between the existence check and the typed load keeps its own code."""
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     reads: list[Path] = []
 
-    def unlink_after_second_read(self, *args, **kwargs):
-        text = real_read_text(self, *args, **kwargs)
-        if self == path.resolve():
-            reads.append(self)
+    def unlink_after_second_read(target, *args, **kwargs):
+        text = real_read_text(target, *args, **kwargs)
+        if target == path.resolve():
+            reads.append(target)
             if len(reads) == 2:
-                self.unlink()
+                target.unlink()
         return text
 
-    monkeypatch.setattr(Path, "read_text", unlink_after_second_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", unlink_after_second_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
     assert len(reads) == 2

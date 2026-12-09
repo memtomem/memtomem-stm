@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.proxy import config as proxy_config_mod
 from memtomem_stm.proxy.config import ProxyConfig, collect_proxy_env_overrides
@@ -153,14 +154,14 @@ def test_doctor_undecodable_file_fails_the_check_instead_of_crashing(tmp_path):
 def test_doctor_unreadable_file_renders_the_type_name(tmp_path, monkeypatch):
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
 
-    def refuse(self, *args, **kwargs):
-        if self == path.resolve():
+    def refuse(target, *args, **kwargs):
+        if target == path.resolve():
             raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", refuse)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", refuse)
     result = CliRunner().invoke(cli, ["doctor", "--config", str(path), "--json"])
 
     check = _config_json_check(result.output)

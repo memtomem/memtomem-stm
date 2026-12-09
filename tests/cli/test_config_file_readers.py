@@ -21,14 +21,14 @@ UNDECODABLE = b'{"a": "\xff' + CANARY.encode() + b'"}'
 
 
 def _refuse_reads_of(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
 
-    def refuse(self, *args, **kwargs):
-        if self == path.resolve():
+    def refuse(target, *args, **kwargs):
+        if target == path.resolve():
             raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", refuse)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", refuse)
 
 
 def _assert_clean_exit(result) -> None:
@@ -99,17 +99,17 @@ def test_tune_guards_its_second_read(tmp_path, monkeypatch):
     """``tune`` reads the file twice; a failure on the later read exits cleanly too."""
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     reads = []
 
-    def fail_second_read(self, *args, **kwargs):
-        if self == path.resolve():
-            reads.append(self)
+    def fail_second_read(target, *args, **kwargs):
+        if target == path.resolve():
+            reads.append(target)
             if len(reads) == 2:
                 raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_second_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", fail_second_read)
     result = CliRunner().invoke(cli, ["tune", "--config", str(path)])
 
     assert len(reads) == 2
@@ -371,9 +371,9 @@ def test_json_run_on_an_undecodable_file_emits_config_invalid(tmp_path, command)
 
 @pytest.mark.parametrize("command", ["status", "remove"])
 def test_json_run_on_an_unreadable_file_emits_config_unreadable(tmp_path, command):
-    # A directory at the config path is unreadable on every platform; the
-    # exception type differs (IsADirectoryError / PermissionError), the code
-    # does not.
+    # A directory at the config path is unreadable on every platform: the
+    # read refuses anything but a regular file before opening it (#1753), so
+    # the type is the same everywhere.
     path = tmp_path / "proxy.json"
     path.mkdir()
     argv = ["status", "--json"] if command == "status" else ["remove", "fs", "--yes", "--json"]
@@ -381,24 +381,24 @@ def test_json_run_on_an_unreadable_file_emits_config_unreadable(tmp_path, comman
     result = CliRunner().invoke(cli, [*argv, "--config", str(path)])
 
     document = _failure_document(result, command, "config_unreadable", path)
-    assert document["message"].startswith(f"Failed to read {path.resolve()}: ")
+    assert document["message"] == f"Failed to read {path.resolve()}: OSError"
 
 
 def test_json_tune_guards_its_second_read(tmp_path, monkeypatch):
     """``tune`` reads the file twice; a failure on the later read keeps the document."""
     path = tmp_path / "proxy.json"
     path.write_text("{}")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     reads = []
 
-    def fail_second_read(self, *args, **kwargs):
-        if self == path.resolve():
-            reads.append(self)
+    def fail_second_read(target, *args, **kwargs):
+        if target == path.resolve():
+            reads.append(target)
             if len(reads) == 2:
                 raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_second_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", fail_second_read)
     result = CliRunner().invoke(cli, ["tune", "--json", "--config", str(path)])
 
     assert len(reads) == 2

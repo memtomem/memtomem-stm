@@ -2056,17 +2056,17 @@ def test_gateway_commands_fail_cleanly_on_a_too_deep_env_value(tmp_path, monkeyp
 def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
     tmp_path, monkeypatch, action, argv
 ):
-    # ``_load`` reads the file first (``Path.read_text``); the startup-shaped
+    # ``_load`` reads the file first (``read_regular_text``); the startup-shaped
     # read is the shared loader's, through ``read_regular_file_with_stat`` (#1638).
     config, _ = _gateway_file(tmp_path)
-    real_read_text = Path.read_text
+    real_read_text = proxy_cli.read_regular_text
     real_read_regular = proxy_config_mod.read_regular_file_with_stat
     reads = {"cli": 0, "loader": 0}
 
-    def read_text(self, *args, **kwargs):
-        if self == config.resolve():
+    def count_cli_read(target, *args, **kwargs):
+        if target == config.resolve():
             reads["cli"] += 1
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
     def read_regular(path):
         if path.resolve() == config.resolve():
@@ -2074,7 +2074,7 @@ def test_gateway_commands_report_a_config_unreadable_on_the_second_read(
             raise PermissionError(13, "secret-1583 denied")
         return real_read_regular(path)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(proxy_cli, "read_regular_text", count_cli_read)
     monkeypatch.setattr(proxy_config_mod, "read_regular_file_with_stat", read_regular)
 
     result = CliRunner().invoke(cli, ["gateway", *argv, "--config", str(config), "--json"])
