@@ -71,7 +71,7 @@ def test_prune_on_a_fifo_config_reports_a_read_failure(home):
     config = _fifo(home)
     outcome = _run(home, "prune", "x", "--yes", "--config", str(config))
     assert outcome["exit"] == 1, outcome
-    assert f"Failed to read {config}: OSError" in outcome["stderr"]
+    assert f"Failed to read {config.resolve()}: OSError" in outcome["stderr"]
 
 
 def test_prune_json_on_a_fifo_config_is_config_unreadable(home):
