@@ -539,9 +539,13 @@ def _config_shape_failure(resolved: Path, message: str, *, json_action: str | No
 
 
 def _read_config_text(resolved: Path, *, json_action: str | None = None) -> str:
-    """The config file's text, or a clean exit when it cannot be read or decoded."""
+    """The config file's text, or a clean exit when it cannot be read or decoded.
+
+    A FIFO, device or directory is refused as unreadable rather than opened
+    (#1753): a FIFO with no writer would block the command forever.
+    """
     try:
-        return resolved.read_text(encoding="utf-8")
+        return read_regular_text(resolved)
     except (OSError, ValueError) as exc:
         _config_file_failure(resolved, exc, json_action=json_action)
 
@@ -1508,13 +1512,14 @@ def _pre_safe_path_registration_refresh(mcp_path: Path) -> str | None:
     the project directory first on its import path, and nothing the server does
     after starting can undo that. Returns ``None`` for the current
     shape, for an entry someone edited into another shape, and for a file that
-    cannot be read: this is a hint, and the caller already reported the keep.
+    cannot be read or is not a regular file: this is a hint, and the caller
+    already reported the keep.
 
     The refresh writes the config path resolved where it runs, so the entry's
     own ``MEMTOMEM_STM_PROXY__CONFIG_PATH`` is carried into the command.
     """
     try:
-        data = json.loads(mcp_path.read_text(encoding="utf-8"))
+        data = json.loads(read_regular_text(mcp_path))
     except (OSError, ValueError, RecursionError):
         return None
     servers = data.get("mcpServers") if isinstance(data, dict) else None
@@ -13800,7 +13805,7 @@ def doctor(
         # (NOT `_load`, which SystemExits with its own styled message).
         data: dict[str, Any] | None = None
         try:
-            loaded = json.loads(resolved.read_text(encoding="utf-8"))
+            loaded = json.loads(read_regular_text(resolved))
             if isinstance(loaded, dict):
                 data = loaded
                 check("config_json", "config JSON", "PASS", "parses as an object")

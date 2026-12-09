@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.mms_project import (
     _REGISTRY_EMPTY_MSG,
     _show_git_no_marker_text,
@@ -656,17 +657,17 @@ def test_route_apply_guards_its_backup_read(runner, sandbox, monkeypatch):
     _seed_routable_project(runner)
     config = sandbox["home"] / "proxy.json"
     config.write_text("{}", encoding="utf-8")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     reads = []
 
-    def fail_second_read(self, *args, **kwargs):
-        if self == config.resolve():
-            reads.append(self)
+    def fail_second_read(target, *args, **kwargs):
+        if target == config.resolve():
+            reads.append(target)
             if len(reads) == 2:
                 raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_second_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", fail_second_read)
     res = runner.invoke(project_group, ["route", "--config", str(config), "--apply"])
 
     assert len(reads) == 2
@@ -699,17 +700,17 @@ def test_route_json_apply_guards_its_backup_read(runner, sandbox, monkeypatch):
     _seed_routable_project(runner)
     config = sandbox["home"] / "proxy.json"
     config.write_text("{}", encoding="utf-8")
-    real_read_text = Path.read_text
+    real_read_text = proxy_mod.read_regular_text
     reads = []
 
-    def fail_second_read(self, *args, **kwargs):
-        if self == config.resolve():
-            reads.append(self)
+    def fail_second_read(target, *args, **kwargs):
+        if target == config.resolve():
+            reads.append(target)
             if len(reads) == 2:
                 raise PermissionError(13, "Permission denied", "/cnry-dir/cnry-file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", fail_second_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_text", fail_second_read)
     res = runner.invoke(project_group, ["route", "--config", str(config), "--apply", "--json"])
 
     assert len(reads) == 2
