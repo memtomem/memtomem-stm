@@ -9252,17 +9252,26 @@ def _stm_text_parts(final: str, surfaced: str, base: str) -> tuple[str, str, str
     return before, middle, after
 
 
-def _text_blocks_for(template: Any, final: str, surfaced: str, base: str) -> list:
+def _text_blocks_for(
+    template: Any,
+    final: str,
+    surfaced: str,
+    base: str,
+    *,
+    whole_text: Callable[[], str] | None = None,
+) -> list:
     """The text blocks for ``final`` under the upstream text block ``template``.
 
     When the upstream block carries ``annotations`` or block ``_meta``, the
     text STM added — the index notice and surfaced memories — goes into plain
     blocks of its own, so the upstream ``audience``/``priority`` and ``_meta``
-    stay on the upstream text only (#1666).
+    stay on the upstream text only (#1666). Otherwise ``final`` goes into one
+    block as a plain ``str``, taken from ``whole_text`` when the caller
+    shares that conversion.
     """
     split = _stm_text_parts(final, surfaced, base) if _text_block_metadata(template) else None
     if split is None:
-        text = _plain_text(final)
+        text = whole_text() if whole_text is not None else _plain_text(final)
         if template is not None and hasattr(template, "model_copy"):
             return [template.model_copy(update={"text": text})]
         return [mcp_types.TextContent(type="text", text=text)]
@@ -9288,14 +9297,22 @@ def _assemble_result(
     non_text_content = shaped.non_text_content
     has_result_envelope = structured_content is not None or result_meta is not None
     template = shaped.first_text_content
-    # One plain copy of the surfacing carrier, shared by the blocks and the
-    # bare-text return; ``surfaced`` keeps the carrier for the split.
-    plain_result = _plain_text(final_result)
+    # The joined text is converted from the surfacing carrier only when it is
+    # emitted whole, and at most once for the block and the bare return: a
+    # split emits the parts and never copies the whole response.
+    plain: list[str] = []
+
+    def plain_result() -> str:
+        if not plain:
+            plain.append(_plain_text(final_result))
+        return plain[0]
+
     text_blocks = _text_blocks_for(
         template,
-        plain_result,
+        final_result,
         final_result if surfaced is None else surfaced,
         final_result if base is None else base,
+        whole_text=plain_result,
     )
     if non_text_content:
         k = shaped.non_text_before_first_text
@@ -9318,4 +9335,4 @@ def _assemble_result(
             structured_content=structured_content,
             _meta=result_meta,
         )
-    return plain_result
+    return plain_result()

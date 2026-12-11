@@ -310,6 +310,33 @@ async def test_assembly_emits_plain_str_not_the_carrier(build, warm, annotated):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("annotated", [False, True])
+async def test_whole_text_is_converted_only_when_emitted_whole(build, monkeypatch, warm, annotated):
+    # Converting the carrier copies the whole response. A split emits the
+    # parts, so it never needs that copy; a bare response needs it once.
+    converted: list[int] = []
+    real = _manager._plain_text
+
+    def counting(value: str) -> str:
+        if isinstance(value, SurfacedText):
+            converted.append(len(value))
+        return real(value)
+
+    monkeypatch.setattr(_manager, "_plain_text", counting)
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _ModeFaithfulEngine("append")
+    upstream = _annotated(_BODY) if annotated else TextContent(type="text", text=_BODY)
+    session = _upstream(mgr, upstream)
+    await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        converted.clear()
+        await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    assert converted == ([] if annotated else [len(f"{_BODY}\n\n{_MEM}")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
 async def test_unsplit_sdk_block_gets_plain_str(build, warm):
     # A result envelope keeps a CallToolResult while the unannotated block is
     # not split, so the joined text goes into an SDK block as one piece.
@@ -430,7 +457,7 @@ async def test_index_notice_gets_its_own_plain_block(build, background, engine):
         assert "\n\n" not in notice[3]
         assert shape[1:] == [("text", _ANN, None, _BODY), ("text", None, None, _MEM)]
     elif engine == "off_contract":
-        # Surfaced text the mode does not explain stays whole under the
+        # Surfaced text that reports no boundary stays whole under the
         # upstream block; the notice is still split off.
         assert "\n\n" not in notice[3]
         assert shape[1:] == [("text", _ANN, None, f"rewritten: {_BODY}")]

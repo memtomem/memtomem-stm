@@ -11,10 +11,12 @@ class SurfacedText(str):
     """A response with STM text placed before and/or after it.
 
     The value is what the agent receives: ``before``, the response and
-    ``after``, each joined to the next by a blank line and left out when empty
-    (the response never is). The parts travel beside the value, so the proxy
-    can put STM's text into blocks of its own without reading the boundary
-    back from the string (#1669).
+    ``after``, each joined to the next by a blank line. An empty ``before`` or
+    ``after`` is left out with its joiner; the response is always kept, even
+    when it is ``""`` (the structured path surfaces around ``""``, so its value
+    is the block with the joiner beside it). The parts travel beside the
+    value, so the proxy can put STM's text into blocks of its own without
+    reading the boundary back from the string (#1669).
 
     Each part holds the bytes the value contains for it, as a plain ``str``:
     never the caller's object, so a ``DeliveryText`` or ``CachedResponse``
