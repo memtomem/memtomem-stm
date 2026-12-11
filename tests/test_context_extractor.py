@@ -1302,6 +1302,31 @@ class TestShorterCutKeepsThePrivacyDecision:
         assert got == expected
         assert contains_sensitive_content(got)
 
+    @pytest.mark.parametrize(
+        ("server", "tool", "arguments", "expected"),
+        [
+            # A list leaf is scanned raw but never becomes a query part.
+            (
+                "srv",
+                "do",
+                {"text": _RUN_THE, "extra": ["api_key=demo_secret_value"]},
+                f"srv do api_key=demo_secret_value {_RUN_THE}",
+            ),
+            # No argv element matches alone, so only the native-tool path's
+            # own scan of the joined command sees it.
+            (
+                "builtin",
+                "Bash",
+                {"command": ["psql", "password", _VALUE], "description": _RUN_THE},
+                f"psql password {_VALUE} {_RUN_THE}",
+            ),
+        ],
+    )
+    def test_a_raw_input_match_comes_before_the_earlier_query(
+        self, server: str, tool: str, arguments: dict[str, Any], expected: str
+    ) -> None:
+        assert _query(server, tool, arguments) == expected
+
     def test_a_call_with_no_query_still_has_none(self) -> None:
         args = {"command": "cd /srv", "description": _LABEL, "a": _VALUE}
         assert _query("builtin", "Bash", args) is None

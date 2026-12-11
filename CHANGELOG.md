@@ -126,7 +126,7 @@ changes inline only. See the deprecation policy in
 
 - During heuristic query extraction (no template, no `_context_query`), the
   surfacing query now keeps the earliest sentence of a free-text argument or
-  a native tool's `description` (issue #1749). The cut tried `. ` before
+  a native tool's `description` (#1760, issue #1749). The cut tried `. ` before
   `! ` and `? `, so a later `. ` won over an earlier `!` or `?`. The earliest
   sentence end is now the cut when that sentence alone has at least
   `min_query_tokens` whitespace-separated tokens; otherwise the earlier cut is
