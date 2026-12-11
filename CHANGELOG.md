@@ -124,6 +124,26 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- On `legacy` delivery, when compression shortens the text of a tool using the
+  Python MCP SDK's default string output, the response no longer carries the
+  full upstream body in `structuredContent` beside the compressed text
+  (issue #1756). The SDK gives a tool annotated `-> str` a
+  `structuredContent` of `{"result": <the text>}` and a matching
+  `outputSchema`. STM now puts the compressed upstream text in that `result`,
+  without surfaced memories or the index notice. The wrapper is kept because
+  a client that validates against the advertised schema rejects a result
+  without it. Only that exact shape and schema is rewritten; any other
+  `structuredContent` is forwarded as before
+  ([rule](docs/compression.md#the-sdks-text-copy-in-structuredcontent)).
+  Not changed: on `delivery_format: "structured"` such a response still takes
+  the preservation path with `structuredContent` unchanged.
+  **Behavior change**: for such a tool, `structuredContent.result` holds the
+  compressed text instead of the upstream text, and the rewritten response is
+  not stored in the response cache. The response cache schema moves to v11,
+  so the first start after upgrading discards response-cache rows (metrics
+  and feedback are kept). A tool whose client needs the exact upstream value
+  keeps it with `compression: none`.
+
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
   signalled shutdown that cancels the server's tasks (issue #1720). The

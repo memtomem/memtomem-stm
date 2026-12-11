@@ -8124,6 +8124,17 @@ class ProxyManager:
                 return getattr(t, "annotations", None)
         return None
 
+    def _tool_output_schema(self, server: str, tool: str) -> Any:
+        """The upstream ``outputSchema`` of ``tool`` in the ``conn.tools`` snapshot
+        (``None`` for an unknown server or tool, or a tool that declares none)."""
+        conn = self._connections.get(server)
+        if conn is None:
+            return None
+        for t in conn.tools:
+            if getattr(t, "name", None) == tool:
+                return getattr(t, "output_schema", None)
+        return None
+
     def _resolve_cache_ttl(self, server: str, tool: str, *, cfg_snap: ProxyConfig) -> float | None:
         """Effective response-cache TTL (seconds) for a ``(server, tool)`` call.
 
@@ -8340,6 +8351,7 @@ class ProxyManager:
         text_block_metadata: dict[str, Any] | None,
         cache_miss_recorded: bool,
         postprocess_retry_required: bool = False,
+        structured_rewritten: bool = False,
     ) -> Callable[[], None] | None:
         """Stage 5: best-effort cache store of the PRE-surfacing ``comp.compressed``
         (so memories stay fresh and surfacing re-runs on a hit).
@@ -8392,6 +8404,10 @@ class ProxyManager:
           (progressive 1800s / selective 300s) well before the cache TTL (3600s).
           A later cache hit would hand back a dead ``stm_proxy_read_more`` /
           ``stm_proxy_select_chunks`` key.
+        - ``structured_rewritten`` — the SDK's ``{"result": <text>}`` copy was
+          rewritten to the compressed text (#1756). The row's privacy scan would
+          no longer see the upstream value, and a hit would not re-check the
+          tool's ``outputSchema``.
 
         Skipping the store makes the next identical call re-run the pipeline and
         mint a fresh, live key. A progressive first chunk this manager produced is
@@ -8482,6 +8498,18 @@ class ProxyManager:
             logger.debug(
                 "Skipping cache store for %s/%s: response carries a transient "
                 "retrieval key (progressive/selective TOC)",
+                server,
+                tool,
+            )
+        elif structured_rewritten:
+            # The SDK's text copy was rewritten to the compressed text (#1756).
+            # Storing it would need the row's privacy scan to see the upstream
+            # value it replaced, and a hit to re-check the tool's schema; not
+            # storing it keeps both as they were.
+            self._record_unstorable_response(server, tool, cache_miss_recorded=cache_miss_recorded)
+            logger.debug(
+                "Skipping cache store for %s/%s: structuredContent was rewritten "
+                "to the compressed text",
                 server,
                 tool,
             )
@@ -8667,9 +8695,12 @@ class ProxyManager:
         # consumers never go through it: the ``isError`` branch returns the
         # upstream object itself, non-text blocks pass through verbatim, the
         # first text block's ``_meta``/``annotations`` survive via
-        # ``model_copy``, and ``structuredContent``/``meta`` bypass shaping
-        # entirely on their way to the client and to the cache envelope
-        # (#761, #1101).
+        # ``model_copy``, and ``structuredContent``/``meta`` bypass shaping on
+        # their way to the client and to the cache envelope (#761, #1101) —
+        # except the SDK's text copy, which follows the compressed text (#1756).
+        # That match is read here, before the scrub, so the scrub cannot make
+        # two fields equal that the upstream sent different.
+        sdk_text_wrapper = _is_sdk_text_wrapper(result)
         _scrub_result_surrogates(result)
 
         # ── Stage 3: SHAPE (text/non-text split + max_upstream_chars guard) ──
@@ -8686,7 +8717,8 @@ class ProxyManager:
         # attribute, MagicMock fabricates a truthy non-dict) as well as
         # spec-noncompliant upstreams. When either field is present the
         # return shape below is a full ``CallToolResult`` so the fields reach
-        # the client verbatim. Cache v6 reproduces them for successful text-only
+        # the client verbatim, the SDK's text copy aside (#1756, after
+        # COMPRESS). Cache v6 reproduces them for successful text-only
         # results; mixed/non-text envelopes remain live-call-only.
         raw_structured = getattr(result, "structured_content", None)
         raw_meta = getattr(result, "meta", None)
@@ -9074,6 +9106,7 @@ class ProxyManager:
         extract_error = ext.error
 
         prepared_output: str | list | mcp_types.CallToolResult
+        structured_rewritten = False
         if structured_delivery:
             assert isinstance(comp.compressed, DeliveryText)
             descriptor = dict(comp.compressed.descriptor)
@@ -9090,6 +9123,25 @@ class ProxyManager:
                     update={"text": delivery_json(descriptor)}
                 )
         else:
+            # The SDK's ``{"result": <text>}`` copy would hand the client the
+            # full body beside the compressed text (#1756). Dropping it fails a
+            # client that validates against the advertised outputSchema, so it
+            # carries the compressed upstream text instead — without STM's
+            # surfaced memories or index notice, which stay out of upstream
+            # fields (#1666). Only under the SDK's own unconstrained schema, and
+            # only when compression made the cleaned text shorter: a response
+            # that fit, that cleaning or the SHAPE guard alone shortened, or
+            # that a tool's ``compression: none`` passed through keeps the
+            # upstream value, and so does a progressive first chunk whose
+            # footer makes it longer than the text.
+            compressed_text = str(comp.compressed)
+            if (
+                sdk_text_wrapper
+                and len(compressed_text) < len(cleaned)
+                and _is_sdk_text_wrapper_schema(self._tool_output_schema(server, tool))
+            ):
+                structured_content = {"result": compressed_text}
+                structured_rewritten = True
             prepared_output = _assemble_result(
                 final_result,
                 shaped,
@@ -9133,6 +9185,7 @@ class ProxyManager:
             comp=comp,
             non_text_content=non_text_content,
             structured_content=structured_content,
+            structured_rewritten=structured_rewritten,
             result_meta=result_meta,
             cfg_snap=cfg_snap,
             context_query=context_query,
@@ -9287,6 +9340,49 @@ def _text_blocks_for(template: Any, final: str, surfaced: str, base: str, mode: 
     if after:
         blocks.append(mcp_types.TextContent(type="text", text=after))
     return blocks
+
+
+def _is_sdk_text_wrapper(result: Any) -> bool:
+    """Whether ``result`` is one text block plus the SDK's copy of it (#1756).
+
+    The Python MCP SDK gives a tool annotated ``-> str`` a ``structuredContent``
+    of ``{"result": <the text>}`` beside the text block. This reads the fields
+    as the upstream sent them: the caller runs it before the ingest scrub, which
+    would otherwise make a lone surrogate in one field equal to its escaped
+    spelling written literally in the other.
+    """
+    structured = getattr(result, "structured_content", None)
+    if not isinstance(structured, dict) or list(structured) != ["result"]:
+        return False
+    value = structured["result"]
+    blocks = list(getattr(result, "content", None) or [])
+    if type(value) is not str or len(blocks) != 1:
+        return False
+    block = blocks[0]
+    text = getattr(block, "text", None)
+    return getattr(block, "type", None) == "text" and type(text) is str and text == value
+
+
+def _is_sdk_text_wrapper_schema(schema: Any) -> bool:
+    """Whether ``schema`` is exactly the ``outputSchema`` the SDK writes for ``-> str``.
+
+    Any other keyword, on the object or on ``result``, may constrain the value
+    (``minLength``, ``pattern``, …) or say it is something other than a copy of
+    the text, so it keeps the upstream value as it is.
+    """
+    if not isinstance(schema, dict) or set(schema) - {"type", "properties", "required", "title"}:
+        return False
+    if schema.get("type") != "object" or schema.get("required") != ["result"]:
+        return False
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or list(properties) != ["result"]:
+        return False
+    field_schema = properties["result"]
+    return (
+        isinstance(field_schema, dict)
+        and field_schema.get("type") == "string"
+        and not set(field_schema) - {"type", "title"}
+    )
 
 
 def _assemble_result(

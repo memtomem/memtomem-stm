@@ -49,6 +49,44 @@ extension tokens such as `NaN`, `Infinity`, or `-Infinity`, STM maps those
 non-finite numeric values to `null` before any tier re-serializes the payload.
 Responses that already fit the budget still pass through unchanged.
 
+### The SDK's text copy in `structuredContent`
+
+The Python MCP SDK gives a tool annotated `-> str` an `outputSchema` of
+`{"result": string}` and sends `structuredContent: {"result": <the text>}`
+beside the text block. On `legacy` delivery, STM compresses the text and puts
+the compressed text in that `result` too, so the client does not also receive
+the full body. STM keeps the wrapper and does not drop it, because a client that
+validates against the advertised `outputSchema` rejects a result with no
+`structuredContent`. The value is the compressed upstream text only. Surfaced
+memories and index notices stay in the text blocks.
+
+STM rewrites the value only when all of these hold:
+
+- the response has exactly one text block and no other blocks, and
+  `structuredContent` is exactly `{"result": <that text>}`, compared as the
+  upstream sent them;
+- the tool's `outputSchema`, as in the upstream's current tool list, is exactly
+  the SDK's: `type` `object`, `required` `["result"]`, `properties` holding
+  only `result`, which has `type` `string` and at most a `title`, and at most a
+  `title` beside those on the object;
+- compression made the text shorter, counted in characters after cleaning. A
+  response that fits the budget, that only cleaning or `max_upstream_chars`
+  shortened, or whose progressive first chunk with its footer is longer than
+  the text keeps the upstream value.
+
+STM cannot tell this copy apart from a tool that deliberately returns the same
+string in both fields under that schema. Such a tool keeps the value with a
+per-tool `compression: none`, which never shortens the text.
+A rewritten response is not stored in the response cache. The text is then
+carried twice, in the text block and in `result`. The text budget applies to
+the text, and the size of the whole message on the wire is not bounded by it.
+Because the check counts characters, a copy can still come out a few bytes
+larger on the wire than the original when the compressed text has more
+characters that JSON escapes or encodes in more bytes.
+Other `structuredContent` passes through unchanged. On `structured` delivery a
+response that carries `structuredContent` takes the preservation path described
+under [Structured chunk delivery](#structured-chunk-delivery).
+
 ## Selective Compression (2-phase)
 
 **Phase 1** — STM parses the response into sections and returns a compact TOC:

@@ -1534,3 +1534,296 @@ class TestResultSizeMeasurementGate:
         assert await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config) is not None
         assert len(attempts) == 2
         assert limits == [10_000], "the second attempt reused the first's measurement"
+
+
+# ── #1756: the SDK's text wrapper follows the compressed text ────────────────
+
+# What the Python MCP SDK advertises for a tool annotated ``-> str`` (measured
+# on mcp 2.3.0: an ``MCPServer`` tool ``def big() -> str``), and what it sends
+# beside the text block: ``structuredContent: {"result": <the same text>}``.
+_SDK_WRAPPER_SCHEMA = {
+    "properties": {"result": {"title": "Result", "type": "string"}},
+    "required": ["result"],
+    "title": "toolOutput",
+    "type": "object",
+}
+_LONG_BODY = "\n\n".join(f"## Section {i}\n" + ("word " * 200) for i in range(30))
+_MEMORY_BLOCK = "<surfaced-memories>\n- remembered fact\n</surfaced-memories>"
+
+
+def _wrapper_mgr(make_mgr, *, schema=_SDK_WRAPPER_SCHEMA, budget=2000, **kwargs):
+    mgr, store, cache = make_mgr(**kwargs)
+    conn = mgr._connections["srv"]
+    conn.config.max_result_chars = budget
+    conn.tools = [SimpleNamespace(name="tool", annotations=None, output_schema=schema)]
+    return mgr, store, cache
+
+
+def _sdk_result(text: str = _LONG_BODY, *, structured=None, blocks=None):
+    return _result(
+        text,
+        blocks=blocks,
+        structured={"result": text} if structured is None else structured,
+    )
+
+
+class _AppendingEngine:
+    """Puts a memory block after the response text, as ``append`` mode does."""
+
+    observability = None
+    injection_mode = "append"
+
+    async def surface(self, *, response_text: str, **_kwargs) -> str:
+        return f"{response_text}\n\n{_MEMORY_BLOCK}"
+
+
+class TestSdkTextWrapperMirror:
+    @pytest.mark.parametrize(
+        "strategy", [CompressionStrategy.TRUNCATE, CompressionStrategy.SELECTIVE]
+    )
+    async def test_compressed_text_replaces_the_full_body(self, make_mgr, strategy):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        mgr._connections["srv"].config.compression = strategy
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        delivered = res.content[0].text
+        assert len(delivered) < len(_LONG_BODY)
+        assert res.structured_content == {"result": delivered}
+
+    @pytest.mark.parametrize(
+        "structured",
+        [
+            # As long as the body, so only the equality check can keep it.
+            {"result": "z" * len(_LONG_BODY)},
+            {"result": _LONG_BODY, "extra": 1},
+            {"result": 5},
+            {"a": 1},
+        ],
+        ids=["other-string", "extra-key", "not-a-string", "other-key"],
+    )
+    async def test_anything_but_the_exact_wrapper_is_forwarded(self, make_mgr, structured):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        _set_upstream(mgr, _sdk_result(structured=structured))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)  # the text was compressed
+        assert res.structured_content == structured
+
+    async def test_two_text_blocks_are_forwarded(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        blocks = [_text_content(_LONG_BODY), _text_content("tail")]
+        _set_upstream(mgr, _sdk_result(blocks=blocks, structured={"result": _LONG_BODY}))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_text_beside_an_image_is_forwarded(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        blocks = [_text_content(_LONG_BODY), _image_content()]
+        _set_upstream(mgr, _sdk_result(blocks=blocks, structured={"result": _LONG_BODY}))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            None,
+            {
+                **_SDK_WRAPPER_SCHEMA,
+                "properties": {"result": {"type": "string", "minLength": 10_000}},
+            },
+            {
+                **_SDK_WRAPPER_SCHEMA,
+                "properties": {**_SDK_WRAPPER_SCHEMA["properties"], "more": {"type": "string"}},
+            },
+            {**_SDK_WRAPPER_SCHEMA, "additionalProperties": False},
+        ],
+        ids=["no-schema", "constrained-result", "extra-property", "extra-keyword"],
+    )
+    async def test_a_schema_other_than_the_sdk_default_keeps_the_value(self, make_mgr, schema):
+        mgr, _, _ = _wrapper_mgr(make_mgr, schema=schema)
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_an_unknown_tool_keeps_the_value(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        mgr._connections["srv"].tools = []
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_compression_none_keeps_the_value_after_a_shape_cut(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        mgr._connections["srv"].config.compression = CompressionStrategy.NONE
+        mgr._config.max_upstream_chars = 5000
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)  # the SHAPE guard cut it
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_a_replacement_that_is_not_shorter_keeps_the_value(self, make_mgr):
+        # Below the budget, with nothing for the cleaner to remove, the
+        # delivered text is the upstream text: there is nothing to save.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=50_000)
+        body = " ".join(["word"] * 2000)
+        _set_upstream(mgr, _sdk_result(body))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert res.content[0].text == body
+        assert res.structured_content == {"result": body}
+
+    async def test_a_text_only_cleaning_shortened_keeps_the_value(self, make_mgr):
+        # Below the budget the cleaner still trims the trailing space, so the
+        # delivered text is shorter than the upstream one; compression did
+        # nothing, and the value stays as the upstream sent it.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=50_000)
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_a_progressive_frame_longer_than_the_body_keeps_the_value(self, make_mgr):
+        # One character over the default chunk size (4000), with no boundary
+        # to cut at: the first chunk plus its footer is longer than the body.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=1000)
+        conn = mgr._connections["srv"]
+        conn.config.compression = CompressionStrategy.PROGRESSIVE
+        body = "x" * 4001
+        _set_upstream(mgr, _sdk_result(body))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) > len(body)
+        assert res.structured_content == {"result": body}
+
+    async def test_a_surrogate_the_scrub_turns_into_a_match_is_not_a_match(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        text = "\ud800" + _LONG_BODY
+        literal = "\\ud800" + _LONG_BODY  # what the ingest scrub writes for it
+        _set_upstream(mgr, _sdk_result(text, structured={"result": literal}))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        assert res.content[0].text.startswith("\\ud800")
+        assert res.structured_content == {"result": literal}
+
+    async def test_the_same_surrogate_in_both_fields_is_a_match(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        _set_upstream(mgr, _sdk_result("\ud800" + _LONG_BODY))
+        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        assert isinstance(res, CallToolResult)
+        delivered = res.content[0].text
+        assert delivered.startswith("\\ud800")
+        assert len(delivered) < len(_LONG_BODY)
+        assert res.structured_content == {"result": delivered}
+
+    async def test_surfaced_memories_stay_out_of_the_value(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        mgr._surfacing_engine = _AppendingEngine()
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert isinstance(res, CallToolResult)
+        delivered = res.content[0].text
+        suffix = f"\n\n{_MEMORY_BLOCK}"
+        assert delivered.endswith(suffix)
+        assert res.structured_content == {"result": delivered[: -len(suffix)]}
+        assert len(delivered) < len(_LONG_BODY)
+
+    # The two cache tests use a budget the truncation keeps above the
+    # retention floor, so the result carries no read-more key (a keyed result
+    # is never cached anyway, and could not tell the two cases apart).
+    async def test_a_rewritten_response_is_not_cached(self, make_mgr):
+        mgr, _, cache = _wrapper_mgr(make_mgr, budget=25_000, with_cache=True)
+        assert cache is not None
+        session = _set_upstream(mgr, _sdk_result())
+        first = await mgr.call_tool("srv", "tool", {"a": 1})
+        second = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert session.call_tool.await_count == 2
+        assert cache.stats()["total_entries"] == 0
+        summary = mgr.tracker.get_summary()
+        assert (summary["cache_misses"], summary["cache_unstorable"]) == (2, 2)
+        for res in (first, second):
+            assert isinstance(res, CallToolResult)
+            assert len(res.content[0].text) < len(_LONG_BODY)
+            assert res.structured_content == {"result": res.content[0].text}
+
+    async def test_a_kept_wrapper_is_still_cached(self, make_mgr):
+        # The control for the test above: the same call under a schema the
+        # rewrite leaves alone is stored and served as before.
+        mgr, _, cache = _wrapper_mgr(make_mgr, schema=None, budget=25_000, with_cache=True)
+        assert cache is not None
+        session = _set_upstream(mgr, _sdk_result())
+        await mgr.call_tool("srv", "tool", {"a": 1})
+        hit = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert session.call_tool.await_count == 1
+        assert cache.stats()["total_entries"] == 1
+        summary = mgr.tracker.get_summary()
+        assert (summary["cache_misses"], summary["cache_unstorable"]) == (1, 0)
+        assert isinstance(hit, CallToolResult)
+        assert len(hit.content[0].text) < len(_LONG_BODY)
+        assert hit.structured_content == {"result": _LONG_BODY}
+
+    async def test_a_rewritten_response_drops_a_stale_row_when_cache_is_off(self, make_mgr):
+        mgr, _, cache = _wrapper_mgr(make_mgr, with_cache=True)
+        assert cache is not None
+        fp = mgr._cache_key_fingerprint("srv", "tool", cfg_snap=mgr._config)
+        cache.set("srv", "tool", {"a": 1}, "stale text", ttl_seconds=60.0, config_fingerprint=fp)
+        assert cache.stats()["total_entries"] == 1
+        mgr._config.cache.default_ttl_seconds = 0
+        _set_upstream(mgr, _sdk_result())
+        res = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert isinstance(res, CallToolResult)
+        assert res.structured_content == {"result": res.content[0].text}
+        assert cache.stats()["total_entries"] == 0
+        # A disabled cache is neither looked up nor refused: no miss to count.
+        summary = mgr.tracker.get_summary()
+        assert (summary["cache_misses"], summary["cache_unstorable"]) == (0, 0)
+
+    async def test_a_real_client_accepts_the_rewritten_value(self, make_mgr):
+        """The SDK client validates ``structuredContent`` against the schema
+        STM advertises (dropping the wrapper fails that check); a shortened
+        value of the same shape passes it."""
+        from mcp import ClientSession
+        from mcp.client._memory import InMemoryTransport
+        from mcp.server.mcpserver import MCPServer
+
+        from memtomem_stm.proxy._fastmcp_compat import register_proxy_tool, to_call_tool_result
+        from memtomem_stm.proxy.manager import ProxyToolInfo
+
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        _set_upstream(mgr, _sdk_result())
+
+        async def handler(**kwargs: object) -> CallToolResult:
+            return to_call_tool_result(await mgr.call_tool("srv", "tool", dict(kwargs)))
+
+        server = MCPServer("wire-test")
+        register_proxy_tool(
+            server,
+            handler,
+            ProxyToolInfo(
+                prefixed_name="srv__tool",
+                description="desc",
+                input_schema={"type": "object", "properties": {}},
+                server="srv",
+                original_name="tool",
+                output_schema=_SDK_WRAPPER_SCHEMA,
+            ),
+        )
+        async with InMemoryTransport(server) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                listed = await session.list_tools()
+                (tool,) = [t for t in listed.tools if t.name == "srv__tool"]
+                assert tool.output_schema == _SDK_WRAPPER_SCHEMA
+                result = await session.call_tool("srv__tool", {})
+
+        assert result.is_error is not True
+        delivered = result.content[0].text
+        assert len(delivered) < len(_LONG_BODY)
+        assert result.structured_content == {"result": delivered}
