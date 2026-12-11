@@ -8370,9 +8370,10 @@ class ProxyManager:
         unstorable outcome only when ``cache_miss_recorded`` says this call
         counted a miss at lookup (#1473). The completion-time ttl and
         eligibility checks are not used for that count, but they still come
-        before the four branches that follow them (credential refused,
-        progressive passthrough, selective store error, transient key): a
-        response they skip reaches none of those and counts nothing.
+        before the five branches that follow them (credential refused,
+        progressive passthrough, selective store error, transient key,
+        rewritten SDK text copy): a response they skip reaches none of those
+        and counts nothing.
 
         Successful text responses may include JSON-safe result-level
         ``structuredContent``/``_meta``; cache v6 stores and reconstructs that
@@ -8387,7 +8388,7 @@ class ProxyManager:
         (``_tool_cache_eligible``: a self-declared writer under the conservative/
         strict annotation policy, or an explicit ``cache: false`` override) is
         skipped too — the lookup path in ``_call_tool_guarded`` mirrors this so the
-        tool is neither stored nor served. Beyond that, two responses are
+        tool is neither stored nor served. Beyond that, these responses are
         deliberately NOT cached even for an eligible tool:
 
         - ``comp.progressive_passthrough_on_error`` — a transient-store-failure

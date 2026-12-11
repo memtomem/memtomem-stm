@@ -2572,7 +2572,7 @@ class TestKeyedRowKeys:
                         json.dumps(self.QUERY, ensure_ascii=False),
                     )
                 )
-                for version in ("8", "9", "10")
+                for version in ("8", "9", "10", "11")
             ),
         }
         assert stored.isdisjoint(guesses)

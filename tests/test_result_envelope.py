@@ -1670,11 +1670,19 @@ class TestSdkTextWrapperMirror:
 
     async def test_a_replacement_that_is_not_shorter_keeps_the_value(self, make_mgr):
         # Below the budget, with nothing for the cleaner to remove, the
-        # delivered text is the upstream text: there is nothing to save.
-        mgr, _, _ = _wrapper_mgr(make_mgr, budget=50_000)
+        # delivered text is the upstream text: there is nothing to save. A
+        # rewrite would carry the same value, so the cache shows whether one
+        # happened — a rewritten response is never stored.
+        mgr, _, cache = _wrapper_mgr(make_mgr, budget=50_000, with_cache=True)
+        assert cache is not None
         body = " ".join(["word"] * 2000)
-        _set_upstream(mgr, _sdk_result(body))
-        res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+        session = _set_upstream(mgr, _sdk_result(body))
+        await mgr.call_tool("srv", "tool", {"a": 1})
+        res = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert session.call_tool.await_count == 1
+        assert cache.stats()["total_entries"] == 1
+        summary = mgr.tracker.get_summary()
+        assert (summary["cache_misses"], summary["cache_unstorable"]) == (1, 0)
         assert isinstance(res, CallToolResult)
         assert res.content[0].text == body
         assert res.structured_content == {"result": body}
