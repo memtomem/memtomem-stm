@@ -11,7 +11,10 @@ trap 'rm -f "$requirements"' EXIT
 # `langchain` extra (langsmith, langgraph-sdk), and src/ never imports it.
 # The runtime scope keeps no ignores, so orjson reaching the runtime closure
 # still fails the gate. Remove these IDs once orjson ships a fixed release,
-# and bump the lock to it in the same change.
+# and in the same change bump the lock to it and add an `orjson>=<fixed>` floor
+# to the `langchain` extra in pyproject.toml: the lock covers only this repo,
+# so without the floor a user installing the extra can still resolve an
+# affected orjson.
 extras_ignores=(
   --ignore-vuln PYSEC-2026-4403
   --ignore-vuln PYSEC-2026-4405
