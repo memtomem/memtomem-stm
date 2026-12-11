@@ -121,6 +121,18 @@ changes inline only. See the deprecation policy in
     `project route` above, nothing changes on Windows, where Win32 steps
     through `..` lexically, as `resolve()` does; extended-length (`\\?\`)
     paths, which skip that step, are not examined.
+- When the upstream text block carries metadata, the proxy now places the
+  surfaced memories where the surfacing engine reports them with its result,
+  instead of matching the response text at the end `injection_mode` names
+  (issue #1669). The built-in formatter returns a `SurfacedText`
+  (`memtomem_stm.surfacing.surfaced_text`) whose value is the same text as
+  before and whose `before` / `after` parts are the memory block; the built-in
+  engine's output and block layout are unchanged.
+  **Behavior change**: a custom surfacing engine that returns a plain `str` no
+  longer has its memory text split out of an annotated upstream block, even
+  when the text follows the formatter's layout; the whole text stays in the
+  upstream block. Return a `SurfacedText` built around the response to keep
+  the split.
 
 ### Fixed
 

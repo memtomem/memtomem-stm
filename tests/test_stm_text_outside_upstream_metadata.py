@@ -29,13 +29,15 @@ from memtomem_stm.proxy.config import (
 )
 from memtomem_stm.proxy import manager as _manager
 from memtomem_stm.proxy.progressive import PROGRESSIVE_FOOTER_TOKEN
+from memtomem_stm.surfacing.surfaced_text import SurfacedText
 
 _ANN = Annotations(audience=["user"], priority=0.2)
 _MEM = "<surfaced-memories>\n- remembered fact\n</surfaced-memories>"
 
 
 class _ModeFaithfulEngine:
-    """Renders like ``SurfacingFormatter.render``: block before or after the text.
+    """Renders like ``SurfacingFormatter.render``: block before or after the text,
+    reported with the result as a ``SurfacedText``.
 
     The shared ``FakeSurfacingEngine`` appends whatever its mode says, so it
     cannot exercise a prepended block.
@@ -48,8 +50,8 @@ class _ModeFaithfulEngine:
 
     async def surface(self, *, response_text: str, **_: Any) -> str:
         if self.injection_mode == "prepend":
-            return f"{_MEM}\n\n{response_text}"
-        return f"{response_text}\n\n{_MEM}"
+            return SurfacedText(response_text, before=_MEM)
+        return SurfacedText(response_text, after=_MEM)
 
 
 class _FormatterEngine:
@@ -205,49 +207,189 @@ async def test_prepended_memories_come_first_in_a_plain_block(build, warm):
     assert _shape(res) == [("text", None, None, _MEM), ("text", _ANN, None, _BODY)]
 
 
+# ── the boundary comes from the engine's result (#1669) ──────────────────
+
+
+class _BothSidesEngine:
+    """Reports text on both sides, which no single-end string split produces."""
+
+    injection_mode = "append"
+    observability = None
+
+    async def surface(self, *, response_text: str, **_: Any) -> str:
+        return SurfacedText(response_text, before="<pre>", after="<post>")
+
+
+class _PlainLayoutEngine:
+    """Returns the formatter's ``append`` layout as a plain ``str``."""
+
+    injection_mode = "append"
+    observability = None
+
+    async def surface(self, *, response_text: str, **_: Any) -> str:
+        return f"{response_text}\n\n{_MEM}"
+
+
+class _OtherResponseEngine:
+    """Reports a boundary around text that is not the response it was given."""
+
+    injection_mode = "append"
+    observability = None
+
+    async def surface(self, *, response_text: str, **_: Any) -> str:
+        return SurfacedText("other text", after=_MEM)
+
+
+def _texts(res) -> list:
+    return [res] if isinstance(res, str) else [b.text for b in res.content]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_both_reported_parts_get_their_own_blocks(build, warm):
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _BothSidesEngine()
+    session = _upstream(mgr, _annotated(_BODY))
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    assert _shape(res) == [
+        ("text", None, None, "<pre>"),
+        ("text", _ANN, None, _BODY),
+        ("text", None, None, "<post>"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_plain_str_in_the_formatter_layout_stays_whole(build, warm):
+    # Behavior change: the layout is no longer read back from the string.
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _PlainLayoutEngine()
+    session = _upstream(mgr, _annotated(_BODY))
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    assert _shape(res) == [("text", _ANN, None, f"{_BODY}\n\n{_MEM}")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_boundary_around_other_text_stays_whole(build, warm):
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _OtherResponseEngine()
+    session = _upstream(mgr, _annotated(_BODY))
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    assert _shape(res) == [("text", _ANN, None, f"other text\n\n{_MEM}")]
+    assert [type(t) for t in _texts(res)] == [str]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("annotated", [False, True])
+async def test_assembly_emits_plain_str_not_the_carrier(build, warm, annotated):
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _ModeFaithfulEngine("append")
+    upstream = _annotated(_BODY) if annotated else TextContent(type="text", text=_BODY)
+    session = _upstream(mgr, upstream)
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    texts = _texts(res)
+    assert texts == ([_BODY, _MEM] if annotated else [f"{_BODY}\n\n{_MEM}"])
+    assert not any(isinstance(t, SurfacedText) for t in texts)
+    if not annotated:
+        assert type(res) is str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_unsplit_sdk_block_gets_plain_str(build, warm):
+    # A result envelope keeps a CallToolResult while the unannotated block is
+    # not split, so the joined text goes into an SDK block as one piece.
+    mgr, _, _ = build()
+    mgr._surfacing_engine = _ModeFaithfulEngine("append")
+    session = mgr._connections["srv"].session
+    session.call_tool = AsyncMock(
+        return_value=CallToolResult(
+            content=[TextContent(type="text", text=_BODY)], _meta={"trace": "t-1"}
+        )
+    )
+    res = await mgr.call_tool("srv", "tool", {"q": 1})
+    if warm:
+        res = await mgr.call_tool("srv", "tool", {"q": 1})
+        assert session.call_tool.await_count == 1
+    assert isinstance(res, CallToolResult)
+    [block] = res.content
+    assert block.text == f"{_BODY}\n\n{_MEM}"
+    assert type(block.text) is str
+
+
 # Each of these matches both ends of the injected string, so a split that
-# accepted whichever end matched would cut in the wrong place.
+# read the boundary back from the string could cut in the wrong place; the
+# carried parts place it exactly.
 @pytest.mark.parametrize(
     ("mode", "base"),
     [("prepend", "<"), ("append", ">"), ("append", ""), ("prepend", "")],
 )
-def test_split_reads_only_the_end_the_mode_names(mode, base):
-    surfaced = f"{_MEM}\n\n{base}" if mode == "prepend" else f"{base}\n\n{_MEM}"
-    before, kept, after = _manager._split_stm_text(surfaced, surfaced, base, mode)  # type: ignore[misc]
+def test_parts_place_ambiguous_bases_exactly(mode, base):
+    if mode == "prepend":
+        surfaced = SurfacedText(base, before=_MEM)
+    else:
+        surfaced = SurfacedText(base, after=_MEM)
+    before, kept, after = _manager._stm_text_parts(surfaced, surfaced, base)  # type: ignore[misc]
     assert kept == base
     assert (before, after) == ((_MEM, "") if mode == "prepend" else ("", _MEM))
 
 
-def test_split_cases():
+def test_parts_cases():
     base = "body"
     # nothing added
-    assert _manager._split_stm_text(base, base, base, "append") == ("", base, "")
-    assert _manager._split_stm_text(base, base, base, None) == ("", base, "")
+    assert _manager._stm_text_parts(base, base, base) == ("", base, "")
     # a notice in front, no memories, no engine
-    assert _manager._split_stm_text("[Indexed] x.\n\nbody", base, base, None) == (
+    assert _manager._stm_text_parts("[Indexed] x.\n\nbody", base, base) == (
         "[Indexed] x.",
         base,
         "",
     )
     # notice and appended memories
-    surfaced = f"body\n\n{_MEM}"
-    assert _manager._split_stm_text(f"[Indexed] x.\n\n{surfaced}", surfaced, base, "append") == (
+    appended = SurfacedText(base, after=_MEM)
+    assert _manager._stm_text_parts(f"[Indexed] x.\n\n{appended}", appended, base) == (
         "[Indexed] x.",
         base,
         _MEM,
     )
-    # memory text the mode does not explain: the notice is still split off,
+    # notice and prepended memories share the leading part
+    prepended = SurfacedText(base, before=_MEM)
+    assert _manager._stm_text_parts(f"[Indexed] x.\n\n{prepended}", prepended, base) == (
+        f"[Indexed] x.\n\n{_MEM}",
+        base,
+        "",
+    )
+    # surfaced text that reports no boundary: the notice is still split off,
     # the surfaced body stays one piece under the upstream block
     odd = "something else entirely"
-    assert _manager._split_stm_text(f"[Indexed] x.\n\n{odd}", odd, base, "append") == (
+    assert _manager._stm_text_parts(f"[Indexed] x.\n\n{odd}", odd, base) == (
         "[Indexed] x.",
         odd,
         "",
     )
-    # memories present but no mode to read them by
-    assert _manager._split_stm_text(surfaced, surfaced, base, None) == ("", surfaced, "")
+    # plain text in the formatter's layout is not read back from the string
+    layout = f"body\n\n{_MEM}"
+    assert _manager._stm_text_parts(layout, layout, base) == ("", layout, "")
+    # a carrier placed around some other text is plain text here, as a str
+    other = SurfacedText("other", after=_MEM)
+    parts = _manager._stm_text_parts(other, other, base)
+    assert parts == ("", f"other\n\n{_MEM}", "")
+    assert type(parts[1]) is str
     # final does not end with surfaced: nothing recognised
-    assert _manager._split_stm_text("unrelated", surfaced, base, "append") is None
+    assert _manager._stm_text_parts("unrelated", appended, base) is None
 
 
 # ── auto-index notice ────────────────────────────────────────────────────
@@ -397,6 +539,50 @@ async def test_progressive_first_chunk_stays_in_the_upstream_block(build, indexe
     first, memories = shape[0][3], shape[1][3]
     assert PROGRESSIVE_FOOTER_TOKEN in first
     assert memories == _MEM
+    assert _reassemble(mgr, first) == mgr_cleaned(mgr, _LONG)
+
+
+@pytest.mark.asyncio
+async def test_progressive_surfaced_value_copies_and_keeps_offsets(build):
+    """The legacy progressive path hands the formatter a ``DeliveryText``; the
+    value it returns must copy and pickle like the plain ``str`` it replaced,
+    and the first chunk's footer offsets must still reassemble the source."""
+    import copy
+    import pickle
+
+    from memtomem_stm.proxy.delivery import DeliveryText
+
+    class _Recording(_FormatterEngine):
+        def __init__(self) -> None:
+            super().__init__("append")
+            self.calls: list[tuple[str, str]] = []
+
+        async def surface(self, *, response_text: str, **kw: Any) -> str:
+            out = await super().surface(response_text=response_text, **kw)
+            self.calls.append((response_text, out))
+            return out
+
+    mgr, _, _ = build(
+        compression=CompressionStrategy.PROGRESSIVE,
+        progressive=ProgressiveConfig(chunk_size=2000),
+    )
+    engine = _Recording()
+    mgr._surfacing_engine = engine
+    _upstream(mgr, _annotated(_LONG))
+    res = await mgr.call_tool("srv", "tool", {})
+    [(given, out)] = engine.calls
+    assert isinstance(given, DeliveryText)
+    assert isinstance(out, SurfacedText)
+    for copied in (copy.deepcopy(out), pickle.loads(pickle.dumps(out))):
+        assert type(copied) is SurfacedText
+        assert str.__str__(copied) == str.__str__(out)
+        assert (copied.before, copied.response, copied.after) == (
+            out.before,
+            out.response,
+            out.after,
+        )
+    first = _shape(res)[0][3]
+    assert first == given
     assert _reassemble(mgr, first) == mgr_cleaned(mgr, _LONG)
 
 
