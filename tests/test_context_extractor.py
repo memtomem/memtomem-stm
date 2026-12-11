@@ -1116,3 +1116,154 @@ def test_non_builtin_extraction_is_unchanged(
 ) -> None:
     got = ContextExtractor().extract_query(server, tool, arguments, SurfacingConfig(), cwd=_REPO)
     assert got == expected
+
+
+def _srv(tool: str, arguments: dict[str, Any], **config_kwargs: Any) -> str | None:
+    cfg = SurfacingConfig(**config_kwargs)
+    return ContextExtractor().extract_query("srv", tool, arguments, cfg)
+
+
+class TestWindowsPathArguments:
+    """A path argument is split on ``\\`` and loses a leading drive prefix,
+    while every query the engine's privacy check flags today is returned
+    unchanged (issue #1748)."""
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("C:\\src\\auth\\jwt_handler.py", "src auth jwt handler py"),
+            ("src\\auth\\jwt_handler.py", "src auth jwt handler py"),
+            ("C:/Users/dev/app-v2/main.py", "Users dev app v2 main py"),
+            ("\\\\server\\share\\docs\\notes.md", "server share docs notes md"),
+            # Controls that already hold on the base: ``:`` is not a separator,
+            # and a POSIX path is tokenized as before.
+            ("src/a.py:42", "src py:42 read file"),
+            ("/src/auth/jwt_handler.py", "src auth jwt handler py"),
+        ],
+    )
+    def test_path_query(self, path: str, expected: str) -> None:
+        assert _srv("read_file", {"path": path}) == expected
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("C:\\xx\\yy", "xx yy"),
+            ("C:", "C:"),
+            ("ab:\\xx", "ab: xx"),
+        ],
+    )
+    def test_drive_prefix_only_before_a_separator(self, path: str, expected: str) -> None:
+        assert ContextExtractor._tokenize_path(path) == expected
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/src/auth/jwt_handler.py", "src/a.py:42", "/etc/hosts", "a/b-c/d_e.f", "C:src/x.py"],
+    )
+    def test_tokenizers_agree_without_backslash_or_drive(self, path: str) -> None:
+        assert ContextExtractor._tokenize_path(path) == ContextExtractor._tokenize_path_legacy(path)
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "expected"),
+        [
+            # A separator glued to the path keeps ``password =`` together.
+            (
+                "read_file",
+                {"name": "password", "path": "=\\aa\\bb"},
+                "password =\\aa\\bb read file",
+            ),
+            # The glued path is one token, so the tool name pads the query.
+            ("pwd_=probe", {"path": "C:\\aa\\bb\\cc"}, "C:\\aa\\bb\\cc pwd =probe"),
+            # Split, this one yields no query at all.
+            ("pwd_=probe", {"path": "C:\\a\\b"}, "C:\\a\\b pwd =probe"),
+        ],
+    )
+    def test_query_flagged_today_is_unchanged(
+        self, tool: str, arguments: dict[str, Any], expected: str
+    ) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        got = _srv(tool, arguments)
+        assert got == expected
+        assert contains_sensitive_content(got)
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "split_query"),
+        [
+            ("read_file", {"name": "password", "path": "=\\aa\\bb"}, "password aa bb"),
+            ("pwd_=probe", {"path": "C:\\aa\\bb\\cc"}, "aa bb cc"),
+            ("pwd_=probe", {"path": "C:\\a\\b"}, None),
+        ],
+    )
+    def test_split_alone_would_hide_it(
+        self, tool: str, arguments: dict[str, Any], split_query: str | None
+    ) -> None:
+        """The positive control: the split query on its own is not flagged,
+        so the rule, not the tokenizer, keeps the cases above flagged."""
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        ext = ContextExtractor()
+        legacy_parts, parts = ext._heuristic_parts(arguments)
+        assert parts != legacy_parts
+        got = ext._assemble(parts, tool, SurfacingConfig())
+        assert got == split_query
+        assert got is None or not contains_sensitive_content(got)
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "expected"),
+        [
+            (
+                "read_file",
+                {"path": "C:\\cfg\\api_key=demo_secret_value\\x.txt"},
+                "srv read_file C:\\cfg\\api_key=demo_secret_value\\x.txt",
+            ),
+            # Only the split route would clear the floor: still no query.
+            ("read", {"path": "src\\auth\\docs", "_note": "password=demo"}, None),
+            # Only today's route clears the floor: the raw inputs, as today.
+            (
+                "read_file",
+                {"path": "C:\\a\\b", "_note": "password=demo"},
+                "srv read_file password=demo C:\\a\\b",
+            ),
+        ],
+    )
+    def test_raw_secret_keeps_todays_outcome(
+        self, tool: str, arguments: dict[str, Any], expected: str | None
+    ) -> None:
+        assert _srv(tool, arguments) == expected
+
+    @pytest.mark.parametrize(
+        ("tool", "path", "expected"),
+        [
+            # Single-character segments are dropped: below the default floor.
+            ("read_file", "C:\\a\\b", None),
+            # Split, the path clears the floor without tool-name padding.
+            ("read", "src\\auth\\docs", "src auth docs"),
+            # Split, the words are visible to the privacy check (a new skip).
+            ("read_file", "C:\\BEGIN\\RSA\\PRIVATE\\KEY.txt", "BEGIN RSA PRIVATE KEY txt"),
+            # A literal backslash in a POSIX filename is now a separator.
+            ("read", "/src/a\\b", None),
+        ],
+    )
+    def test_eligibility_changes(self, tool: str, path: str, expected: str | None) -> None:
+        assert _srv(tool, {"path": path}) == expected
+
+    def test_split_path_is_newly_flagged(self) -> None:
+        """The glued form hid the key header from the privacy check; split,
+        it is visible, so the engine skips this query."""
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        arguments = {"path": "C:\\BEGIN\\RSA\\PRIVATE\\KEY.txt"}
+        ext = ContextExtractor()
+        legacy_parts, _ = ext._heuristic_parts(arguments)
+        legacy = ext._assemble(legacy_parts, "read_file", SurfacingConfig())
+        assert legacy == "C:\\BEGIN\\RSA\\PRIVATE\\KEY txt read file"
+        assert not contains_sensitive_content(legacy)
+        got = _srv("read_file", arguments)
+        assert got == "BEGIN RSA PRIVATE KEY txt"
+        assert contains_sensitive_content(got)
+
+    def test_assemble_does_not_mutate_its_input(self) -> None:
+        parts = ["etc hosts"]
+        got = ContextExtractor._assemble(parts, "read_file", SurfacingConfig())
+        assert got == "etc hosts read file"
+        assert parts == ["etc hosts"]

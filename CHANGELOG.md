@@ -124,6 +124,23 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The surfacing query built from a proxied tool's Windows path argument now
+  holds the path's words: `C:\src\auth\jwt_handler.py` gives
+  `src auth jwt handler py`, as `/src/auth/jwt_handler.py` always did, where
+  it used to give `C:\src\auth\jwt handler py` (issue #1748). The path
+  tokenizer now splits on `\` and drops a leading drive prefix followed by a
+  separator (`C:\`, `C:/`). A query that the privacy check flags today is
+  returned unchanged, so it is still skipped as `sensitive_query`, even where
+  the split form alone would not be flagged.
+  **Behavior change**: the query for such an argument can differ, and with
+  it whether a query is made or flagged. With `read_file` and the default
+  `min_query_tokens`, `C:\a\b` no longer yields a query (single-character
+  segments are dropped); a split path can clear the floor without the
+  tool-name padding; `C:\BEGIN\RSA\PRIVATE\KEY.txt` is now flagged and
+  skipped. The path tokenizer also splits a POSIX filename on a literal `\`:
+  `/src/a\b` contributes only `src` to the query (a path with a space still
+  takes the free-text branch and keeps its `\`).
+
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
   signalled shutdown that cancels the server's tasks (issue #1720). The

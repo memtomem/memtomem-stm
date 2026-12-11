@@ -15,6 +15,8 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _HEX_RE = re.compile(r"^[0-9a-f]{24,}$", re.I)
 _SEMANTIC_KEYS = {"query", "search", "path", "file", "url", "topic", "name", "title", "description"}
 _PATH_KEYS = {"path", "file", "filepath", "file_path", "filename"}
+# A Windows drive prefix, only when a separator follows (``C:\``, ``C:/``).
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?=[\\/])")
 # Grep/Glob carry their search target in ``pattern`` (or ``glob``); tokenizing
 # it turns one opaque regex/glob token into searchable words so the query can
 # clear ``min_query_tokens`` and surfacing actually fires for those tools.
@@ -190,10 +192,36 @@ class ContextExtractor:
             return sensitive_raw if sensitive_raw and result is not None else result
 
         # 3. Heuristic extraction — prioritize argument values over tool name.
+        # A path argument is split on ``\`` and loses a drive prefix, but the
+        # assembled query is what the engine's check scans, and splitting can
+        # hide what the glued form shows: a separator glued to a path
+        # (``password =\aa\bb``) or the tool-name padding a one-token path
+        # needs (``C:\aa\bb\cc pwd =probe``). So today's query is built too,
+        # and whenever it is flagged it is returned as it is: every query
+        # flagged before the split is the same string after it, with the same
+        # skip reason, digest and token count. With a sensitive raw input,
+        # whether a query exists is still decided by today's route.
+        legacy_parts, parts = self._heuristic_parts(arguments)
+        split_changed = parts != legacy_parts
+        legacy = self._assemble(legacy_parts, tool, config)
+        if sensitive_raw is not None:
+            return sensitive_raw if legacy is not None else None
+        if not split_changed:
+            return legacy
+        if legacy is not None and contains_sensitive_content(legacy):
+            return legacy
+        return self._assemble(parts, tool, config)
+
+    def _heuristic_parts(self, arguments: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """The query parts of the heuristic route, with path arguments
+        tokenized the old way and the new way: ``(legacy_parts, parts)``.
+        The two lists differ only where a path argument holds ``\\`` or a
+        drive prefix; every other part is the same string in both."""
         # Iterate in sorted key order so two identical calls whose arguments
         # were built in a different order produce the same query string (the
         # surfacing cache is keyed on that string, and a stable query keeps the
         # cooldown/dedup heuristics consistent).
+        legacy_parts: list[str] = []
         parts: list[str] = []
 
         for key, value in sorted(arguments.items()):
@@ -203,11 +231,18 @@ class ContextExtractor:
                 # Tokenize file paths and Grep/Glob patterns into meaningful
                 # words; otherwise keep the first sentence of free text.
                 if key in _PATH_KEYS and ("/" in value or "\\" in value) and " " not in value:
-                    parts.append(self._tokenize_path(value))
-                elif key in _PATTERN_KEYS:
-                    parts.append(self._tokenize_pattern(value))
+                    old = self._tokenize_path_legacy(value)
+                    legacy_parts.append(old)
+                    # The two tokenizers differ only on ``\`` and a drive prefix.
+                    if "\\" in value or _DRIVE_PREFIX_RE.match(value):
+                        parts.append(self._tokenize_path(value))
+                    else:
+                        parts.append(old)
+                    continue
+                if key in _PATTERN_KEYS:
+                    part = self._tokenize_pattern(value)
                 else:
-                    parts.append(self._first_sentence(value, max_chars=200))
+                    part = self._first_sentence(value, max_chars=200)
             elif (
                 key in _SEMANTIC_KEYS
                 and isinstance(value, (str, int, float))
@@ -215,10 +250,20 @@ class ContextExtractor:
             ):
                 # Short strings (<= 2 chars) and numbers still count; containers
                 # are skipped so a nested dict or list is never stringified.
-                val_str = str(value)
-                if not self._is_identifier(val_str):
-                    parts.append(val_str)
+                part = str(value)
+                if self._is_identifier(part):
+                    continue
+            else:
+                continue
+            legacy_parts.append(part)
+            parts.append(part)
+        return legacy_parts, parts
 
+    @staticmethod
+    def _assemble(parts: list[str], tool: str, config: SurfacingConfig) -> str | None:
+        """Join the heuristic route's parts into its query, or ``None`` below
+        ``min_query_tokens``. Pads with the tool name in a new list; ``parts``
+        is never changed, so a caller can still compare it."""
         # Proxied (non-builtin) tools only — native-tool calls return from
         # ``_extract_builtin`` above and are never padded, because a bare
         # ``Bash`` / ``Read`` token only adds tool-name noise to the search.
@@ -234,12 +279,12 @@ class ContextExtractor:
         # cooldown slot, and a large ``min_query_tokens`` widens how often the
         # tool name dilutes the args — tune it there if this gets noisy.
         if len(" ".join(parts).split()) < config.min_query_tokens:
-            parts.append(tool.replace("_", " "))
+            parts = [*parts, tool.replace("_", " ")]
 
         query = " ".join(parts).strip()
         if len(query.split()) < config.min_query_tokens:
             return None
-        return sensitive_raw or query
+        return query
 
     def _extract_builtin(
         self, arguments: dict[str, Any], config: SurfacingConfig, cwd: str | None
@@ -516,7 +561,23 @@ class ContextExtractor:
         """Convert a file path into space-separated meaningful tokens.
 
         /src/auth/jwt_handler.py → "src auth jwt handler py"
+        C:\\src\\auth\\jwt_handler.py → "src auth jwt handler py"
+
+        Splits on ``/ \\ . _ -`` and drops one leading drive prefix before a
+        separator (``C:\\``, ``C:/``; ``C:src`` keeps it). A literal ``\\``
+        in a POSIX filename is a separator too: ``/src/a\\b`` → ``src``.
         """
+        path = _DRIVE_PREFIX_RE.sub("", path, count=1)
+        parts = re.split(r"[/\\._\-]+", path.strip("/\\"))
+        tokens = [p for p in parts if len(p) > 1 and not p.isdigit()]
+        return " ".join(tokens)
+
+    @staticmethod
+    def _tokenize_path_legacy(path: str) -> str:
+        """The path tokenizer before ``\\`` was a separator. The heuristic
+        route builds today's query with it for the privacy rule (see
+        ``extract_query``), and reuses its output as the new query's part
+        for a path with no ``\\`` and no drive prefix, where both agree."""
         # Strip leading slashes and split by / . _ -
         parts = re.split(r"[/._\-]+", path.strip("/"))
         # Filter out empty, very short, or purely numeric parts
