@@ -6169,6 +6169,10 @@ class TestExcludedNeighbours:
         assert "codex neighbour text" not in out
 
 
+_SPLIT_LABEL = ". Check the database. password"
+_SPLIT_VALUE = "=demo_secret_value"
+
+
 class TestBuiltinQueryPrivacy:
     """A query that looks sensitive is not sent to the LTM in any form (#1344):
     not as text, and not as its digest either, which carries none of the
@@ -6195,6 +6199,25 @@ class TestBuiltinQueryPrivacy:
                 },
             ),
             ("lc", "search_docs", {"query": "why does api_key=demo_secret_value fail"}),
+            # A label and its value in separate arguments: the earliest-end
+            # cut (#1749) would drop the label, so the earlier query is kept.
+            ("srv", "do", {"text": _SPLIT_LABEL, "value": _SPLIT_VALUE}),
+            ("builtin", "WebSearch", {"query": _SPLIT_LABEL, "value": _SPLIT_VALUE}),
+            (
+                "builtin",
+                "Bash",
+                {"command": "psql", "description": _SPLIT_LABEL, "a": _SPLIT_VALUE},
+            ),
+            (
+                "builtin",
+                "Bash",
+                {
+                    "command": "git status",
+                    "description": "Run the tests! Then deploy it. Done.",
+                    "query": _SPLIT_LABEL,
+                    "value": _SPLIT_VALUE,
+                },
+            ),
         ],
     )
     async def test_a_sensitive_query_is_skipped_before_the_ltm(self, server, tool, args):
