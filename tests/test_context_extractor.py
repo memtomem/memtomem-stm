@@ -328,11 +328,86 @@ class TestIsIdentifier:
 
 class TestFirstSentence:
     def test_truncates_at_period(self):
-        assert ContextExtractor._first_sentence("Hello. World.", max_chars=200) == "Hello."
+        assert ContextExtractor._first_sentence("Hello. World.", max_chars=200, min_words=1) == (
+            "Hello.",
+            "Hello.",
+        )
 
     def test_respects_max_chars(self):
-        result = ContextExtractor._first_sentence("A" * 300, max_chars=100)
-        assert len(result) == 100
+        cut, legacy = ContextExtractor._first_sentence("A" * 300, max_chars=100, min_words=1)
+        assert cut == legacy == "A" * 100
+
+    # (text, max_chars, min_words, cut, legacy). ``legacy`` is the cut before
+    # #1749: the first of ". ", "! ", "? " in that order, by first occurrence.
+    @pytest.mark.parametrize(
+        ("text", "max_chars", "min_words", "cut", "legacy"),
+        [
+            ("Done! Then it ran. Next.", 200, 3, "Done! Then it ran.", "Done! Then it ran."),
+            ("Why? Because. Ok", 200, 3, "Why? Because.", "Why? Because."),
+            ("Stop! Now? Yes.", 200, 3, "Stop!", "Stop!"),
+            ("Hello. World.", 200, 3, "Hello.", "Hello."),
+            (
+                "Run the tests! Then deploy it. Done.",
+                200,
+                3,
+                "Run the tests!",
+                "Run the tests! Then deploy it.",
+            ),
+            (
+                "Run tests! Then deploy it. Done.",
+                200,
+                3,
+                "Run tests! Then deploy it.",
+                "Run tests! Then deploy it.",
+            ),
+            (
+                "What is failing here? Check the log. Then fix.",
+                200,
+                3,
+                "What is failing here?",
+                "What is failing here? Check the log.",
+            ),
+            ("line one\nline two. three", 200, 3, "line one line two.", "line one line two."),
+            (
+                "Run tests! Read the logs? Then deploy it. Done.",
+                200,
+                2,
+                "Run tests!",
+                "Run tests! Read the logs? Then deploy it.",
+            ),
+            # Only the earliest end is tried: the "?" cut would clear 3 but
+            # is not taken.
+            (
+                "Run tests! Read the logs? Then deploy it. Done.",
+                200,
+                3,
+                "Run tests! Read the logs? Then deploy it.",
+                "Run tests! Read the logs? Then deploy it.",
+            ),
+            ("Done! Then it ran. Next.", 200, 1, "Done!", "Done! Then it ran."),
+            ("Why? Because. Ok", 200, 1, "Why?", "Why? Because."),
+            # A delimiter at or past max_chars is not a cut.
+            ("A" * 150 + ". b", 100, 1, "A" * 100, "A" * 100),
+            ("A" * 100 + ". b", 100, 1, "A" * 100, "A" * 100),
+            # ". " at index 9, the last eligible one: excluding it would give "A!".
+            ("A! BBBBBB. c", 10, 2, "A! BBBBBB.", "A! BBBBBB."),
+            # A delimiter at index 0 does not hide a later one of its kind.
+            (
+                ". Run the tests. Then deploy it! Done.",
+                200,
+                3,
+                ". Run the tests.",
+                ". Run the tests. Then deploy it!",
+            ),
+            (". a b. c", 200, 3, ". a b.", ". a b. c"),
+            (". a. b", 200, 3, ". a. b", ". a. b"),
+        ],
+    )
+    def test_earliest_end_when_it_clears_the_floor(
+        self, text: str, max_chars: int, min_words: int, cut: str, legacy: str
+    ) -> None:
+        got = ContextExtractor._first_sentence(text, max_chars=max_chars, min_words=min_words)
+        assert got == (cut, legacy)
 
 
 # --- Native-tool (``server == "builtin"``) extraction ---------------------------
@@ -1201,10 +1276,9 @@ class TestWindowsPathArguments:
         so the rule, not the tokenizer, keeps the cases above flagged."""
         from memtomem_stm.proxy.privacy import contains_sensitive_content
 
-        ext = ContextExtractor()
-        legacy_parts, parts = ext._heuristic_parts(arguments)
-        assert parts != legacy_parts
-        got = ext._assemble(parts, tool, SurfacingConfig())
+        mixes = _mixes(arguments, tool)
+        got = mixes[(True, True)]
+        assert got != mixes[(False, False)]
         assert got == split_query
         assert got is None or not contains_sensitive_content(got)
 
@@ -1253,9 +1327,7 @@ class TestWindowsPathArguments:
         from memtomem_stm.proxy.privacy import contains_sensitive_content
 
         arguments = {"path": "C:\\BEGIN\\RSA\\PRIVATE\\KEY.txt"}
-        ext = ContextExtractor()
-        legacy_parts, _ = ext._heuristic_parts(arguments)
-        legacy = ext._assemble(legacy_parts, "read_file", SurfacingConfig())
+        legacy = _mixes(arguments, "read_file")[(False, False)]
         assert legacy == "C:\\BEGIN\\RSA\\PRIVATE\\KEY txt read file"
         assert not contains_sensitive_content(legacy)
         got = _srv("read_file", arguments)
@@ -1267,3 +1339,198 @@ class TestWindowsPathArguments:
         got = ContextExtractor._assemble(parts, "read_file", SurfacingConfig())
         assert got == "etc hosts read file"
         assert parts == ["etc hosts"]
+
+
+# --- Earliest sentence end, per value, both paths (#1749) ----------------------
+
+
+def _query(server: str, tool: str, arguments: dict[str, Any], floor: int = 3) -> str | None:
+    cfg = SurfacingConfig(min_query_tokens=floor)
+    return ContextExtractor().extract_query(server, tool, arguments, cfg, cwd=_REPO)
+
+
+_RUN_THE = "Run the tests! Then deploy it. Done."
+# "Run tests!" has two tokens: it clears a floor of 2 but not the default 3.
+_RUN = "Run tests! Then deploy it. Done."
+
+
+class TestEarliestSentenceEnd:
+    """The earliest sentence end is the cut only when that sentence alone clears
+    ``min_query_tokens``; otherwise the earlier cut is kept, so the same calls
+    yield a query as before."""
+
+    @pytest.mark.parametrize(
+        ("arguments", "floor", "expected"),
+        [
+            ({"text": "Done! Then it ran. Next."}, 3, "Done! Then it ran."),
+            ({"text": "Done! Then it ran. Next."}, 1, "Done!"),
+            ({"text": _RUN_THE}, 3, "Run the tests!"),
+            ({"text": _RUN}, 3, "Run tests! Then deploy it."),
+            ({"text": _RUN}, 2, "Run tests!"),
+        ],
+    )
+    def test_proxied_free_text(self, arguments: dict[str, Any], floor: int, expected: str) -> None:
+        assert _query("srv", "do", arguments, floor) == expected
+
+    @pytest.mark.parametrize(
+        ("description", "floor", "expected"),
+        [
+            # The issue's row: with the earliest cut alone it was no query.
+            ("Done! Then it ran. Next.", 3, "Done! Then it ran. status"),
+            (_RUN_THE, 3, "Run the tests! status"),
+            (_RUN, 3, "Run tests! Then deploy it. status"),
+            (_RUN, 2, "Run tests! status"),
+            (_RUN_THE, 4, "Run the tests! Then deploy it. status"),
+        ],
+    )
+    def test_builtin_description(self, description: str, floor: int, expected: str) -> None:
+        args = {"command": "git status", "description": description}
+        assert _query("builtin", "Bash", args, floor) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "floor", "expected"),
+        [
+            (_RUN_THE, 3, "Run the tests!"),
+            (_RUN, 3, "Run tests! Then deploy it."),
+            (_RUN, 2, "Run tests!"),
+            (_RUN_THE, 4, "Run the tests! Then deploy it."),
+        ],
+    )
+    def test_builtin_other_free_text(self, text: str, floor: int, expected: str) -> None:
+        assert _query("builtin", "WebSearch", {"query": text}, floor) == expected
+
+
+_LABEL = ". Check the database. password"
+_VALUE = "=demo_secret_value"
+
+
+class TestShorterCutKeepsThePrivacyDecision:
+    """A shorter cut can drop a credential label whose value is another
+    argument. When the query the earlier cut gives is sensitive, it is returned,
+    so the engine refuses the call as before (#1749)."""
+
+    @pytest.mark.parametrize(
+        ("server", "tool", "arguments", "expected"),
+        [
+            ("srv", "do", {"text": _LABEL, "value": _VALUE}, f"{_LABEL} {_VALUE}"),
+            # The changed part is not the first one.
+            (
+                "srv",
+                "do",
+                {"a": "deploy notes", "text": _LABEL, "value": _VALUE},
+                f"deploy notes {_LABEL} {_VALUE}",
+            ),
+            ("builtin", "WebSearch", {"query": _LABEL, "value": _VALUE}, f"{_LABEL} {_VALUE}"),
+            (
+                "builtin",
+                "Bash",
+                {"command": "psql", "description": _LABEL, "a": _VALUE},
+                f"{_LABEL} {_VALUE} psql",
+            ),
+            # The description (lead) and a free-text part both change.
+            (
+                "builtin",
+                "Bash",
+                {
+                    "command": "git status",
+                    "description": _RUN_THE,
+                    "query": _LABEL,
+                    "value": _VALUE,
+                },
+                f"Run the tests! Then deploy it. status {_LABEL} {_VALUE}",
+            ),
+        ],
+    )
+    def test_the_earlier_query_is_returned_when_it_is_sensitive(
+        self, server: str, tool: str, arguments: dict[str, Any], expected: str
+    ) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        got = _query(server, tool, arguments)
+        assert got == expected
+        assert contains_sensitive_content(got)
+
+    @pytest.mark.parametrize(
+        ("server", "tool", "arguments", "expected"),
+        [
+            # A list leaf is scanned raw but never becomes a query part.
+            (
+                "srv",
+                "do",
+                {"text": _RUN_THE, "extra": ["api_key=demo_secret_value"]},
+                f"srv do api_key=demo_secret_value {_RUN_THE}",
+            ),
+            # No argv element matches alone, so only the native-tool path's
+            # own scan of the joined command sees it.
+            (
+                "builtin",
+                "Bash",
+                {"command": ["psql", "password", _VALUE], "description": _RUN_THE},
+                f"psql password {_VALUE} {_RUN_THE}",
+            ),
+        ],
+    )
+    def test_a_raw_input_match_comes_before_the_earlier_query(
+        self, server: str, tool: str, arguments: dict[str, Any], expected: str
+    ) -> None:
+        assert _query(server, tool, arguments) == expected
+
+    def test_a_call_with_no_query_still_has_none(self) -> None:
+        args = {"command": "cd /srv", "description": _LABEL, "a": _VALUE}
+        assert _query("builtin", "Bash", args) is None
+
+    def test_a_clean_earlier_query_does_not_override_the_cut(self) -> None:
+        assert _query("srv", "do", {"text": _RUN_THE, "value": "deploy notes"}) == (
+            "Run the tests! deploy notes"
+        )
+
+
+def _mixes(arguments: dict[str, Any], tool: str) -> dict[tuple[bool, bool], str | None]:
+    """The heuristic route's query with each rule at its earlier or current
+    form, keyed ``(split_paths, earliest_cut)``."""
+    ext = ContextExtractor()
+    cfg = SurfacingConfig()
+    variants = ext._heuristic_parts(arguments, cfg.min_query_tokens)
+    return {rules: ext._assemble(parts, tool, cfg) for rules, parts in variants.items()}
+
+
+class TestEarlierRuleMixes:
+    """With both the path split (#1748) and the earliest sentence cut (#1749)
+    changing a call's parts, a query flagged with either rule or both at their
+    earlier form is still returned, so the engine refuses the call as either
+    parent change alone did."""
+
+    @pytest.mark.parametrize(
+        ("arguments", "flagged", "expected"),
+        [
+            # Only the query both earlier rules give shows ``password =``.
+            ({"a": _LABEL, "path": "=\\aa\\bb"}, (False, False), f"{_LABEL} =\\aa\\bb"),
+            # Only the split path with the longer cut shows it: the split
+            # frees ``=demovalue`` from the drive prefix, the longer cut keeps
+            # the label.
+            (
+                {"a": _LABEL, "path": "C:\\=demovalue\\notes"},
+                (True, False),
+                f"{_LABEL} =demovalue notes",
+            ),
+        ],
+    )
+    def test_the_flagged_mix_is_returned(
+        self, arguments: dict[str, Any], flagged: tuple[bool, bool], expected: str
+    ) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        mixes = _mixes(arguments, "read_file")
+        assert mixes[flagged] == expected
+        # The positive control: no other mix is flagged, today's included, so
+        # checking this mix is what keeps the call refused.
+        for rules, query in mixes.items():
+            if rules != flagged:
+                assert query is None or not contains_sensitive_content(query), rules
+        got = _srv("read_file", arguments)
+        assert got == expected
+        assert contains_sensitive_content(got)
+
+    def test_no_flagged_mix_returns_todays_query(self) -> None:
+        args = {"a": _LABEL, "path": "C:\\docs\\notes"}
+        assert _srv("read_file", args) == ". Check the database. docs notes"

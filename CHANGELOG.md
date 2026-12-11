@@ -124,6 +124,22 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- During heuristic query extraction (no template, no `_context_query`), the
+  surfacing query now keeps the earliest sentence of a free-text argument or
+  a native tool's `description` (#1760, issue #1749). The cut tried `. ` before
+  `! ` and `? `, so a later `. ` won over an earlier `!` or `?`. The earliest
+  sentence end is now the cut when that sentence alone has at least
+  `min_query_tokens` whitespace-separated tokens; otherwise the earlier cut is
+  kept. The cut's `"\n"` delimiter, which could never match, is gone.
+  **Behavior change**: such query text is shorter (`Run the tests! Then
+  deploy it. Done.` → `Run the tests!`, was `Run the tests! Then deploy it.`).
+  The cut alone changes no call's eligibility: extraction returns a query for
+  exactly the same calls as with the earlier cut (the Windows path change
+  below does change eligibility for some path arguments), and a call
+  the sensitive-query check refused before is still refused. What the shorter
+  text retrieves, and how the relevance gate's cooldown compares it with
+  recent queries, can differ.
+
 - The surfacing query built from a proxied tool's Windows path argument now
   holds the path's words: `C:\src\auth\jwt_handler.py` gives
   `src auth jwt handler py`, as `/src/auth/jwt_handler.py` always did, where
@@ -131,7 +147,10 @@ changes inline only. See the deprecation policy in
   tokenizer now splits on `\` and drops a leading drive prefix followed by a
   separator (`C:\`, `C:/`). A query that the privacy check flags today is
   returned unchanged, so it is still skipped as `sensitive_query`, even where
-  the split form alone would not be flagged.
+  the split form alone would not be flagged. Together with the earliest
+  sentence cut above, the query is also checked with the earlier cut, the
+  earlier path form, or both, so a call that either change alone would leave
+  refused is still refused.
   **Behavior change**: the query for such an argument can differ, and with
   it whether a query is made or flagged. With `read_file` and the default
   `min_query_tokens`, `C:\a\b` no longer yields a query (single-character

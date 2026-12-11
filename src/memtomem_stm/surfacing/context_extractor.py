@@ -21,6 +21,8 @@ _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?=[\\/])")
 # it turns one opaque regex/glob token into searchable words so the query can
 # clear ``min_query_tokens`` and surfacing actually fires for those tools.
 _PATTERN_KEYS = {"pattern", "glob"}
+# Sentence ends for ``_first_sentence``, in the order its earlier cut tries them.
+_SENTENCE_ENDS = (". ", "! ", "? ")
 
 # --- Native-tool (``server == "builtin"``) extraction --------------------------
 # Hook calls carry raw shell commands and absolute paths. Sent verbatim, shell
@@ -192,37 +194,57 @@ class ContextExtractor:
             return sensitive_raw if sensitive_raw and result is not None else result
 
         # 3. Heuristic extraction — prioritize argument values over tool name.
-        # A path argument is split on ``\`` and loses a drive prefix, but the
-        # assembled query is what the engine's check scans, and splitting can
-        # hide what the glued form shows: a separator glued to a path
-        # (``password =\aa\bb``) or the tool-name padding a one-token path
-        # needs (``C:\aa\bb\cc pwd =probe``). So today's query is built too,
-        # and whenever it is flagged it is returned as it is: every query
-        # flagged before the split is the same string after it, with the same
-        # skip reason, digest and token count. With a sensitive raw input,
-        # whether a query exists is still decided by today's route.
-        legacy_parts, parts = self._heuristic_parts(arguments)
-        split_changed = parts != legacy_parts
-        legacy = self._assemble(legacy_parts, tool, config)
+        # Two rules here reshape what the query holds: a path argument is
+        # split on ``\`` and loses a drive prefix (#1748), and free text is cut
+        # at its earliest sentence end (#1749). The assembled query is what the
+        # engine's check scans, and either rule can hide what an earlier form
+        # shows: a separator glued to a path (``password =\aa\bb``), the
+        # tool-name padding a one-token path needs (``C:\aa\bb\cc pwd =probe``),
+        # or a credential label the shorter cut drops while its value is
+        # another argument (``… password`` and ``=…``). So the query is also
+        # built with each rule at its earlier form, alone and together, and the
+        # first of those that is flagged is returned as it is, the one with
+        # both earlier rules first: a query flagged with either rule or both at
+        # their earlier form is still flagged, and one flagged before both is
+        # the same string, with the same skip reason, digest and token count.
+        # With a sensitive raw input, whether a query exists is decided by the
+        # query both earlier rules give.
+        variants = self._heuristic_parts(arguments, config.min_query_tokens)
+        earlier_parts = variants[(False, False)]
+        legacy = self._assemble(earlier_parts, tool, config)
         if sensitive_raw is not None:
             return sensitive_raw if legacy is not None else None
-        if not split_changed:
+        parts = variants[(True, True)]
+        if parts == earlier_parts:
             return legacy
         if legacy is not None and contains_sensitive_content(legacy):
             return legacy
+        # One rule at its earlier form: only when both rules changed the parts.
+        for rules in ((True, False), (False, True)):
+            mixed_parts = variants[rules]
+            if mixed_parts in (earlier_parts, parts):
+                continue
+            mixed = self._assemble(mixed_parts, tool, config)
+            if mixed is not None and contains_sensitive_content(mixed):
+                return mixed
         return self._assemble(parts, tool, config)
 
-    def _heuristic_parts(self, arguments: dict[str, Any]) -> tuple[list[str], list[str]]:
-        """The query parts of the heuristic route, with path arguments
-        tokenized the old way and the new way: ``(legacy_parts, parts)``.
-        The two lists differ only where a path argument holds ``\\`` or a
-        drive prefix; every other part is the same string in both."""
+    def _heuristic_parts(
+        self, arguments: dict[str, Any], min_words: int
+    ) -> dict[tuple[bool, bool], list[str]]:
+        """The query parts of the heuristic route, keyed by which rules are at
+        their current form: ``(split_paths, earliest_cut)``. ``(False, False)``
+        is the earlier route and ``(True, True)`` today's. The lists differ
+        only where a path argument holds ``\\`` or a drive prefix, or where
+        the earliest sentence cut replaces the earlier cut of free text;
+        every other part is the same string in all four."""
         # Iterate in sorted key order so two identical calls whose arguments
         # were built in a different order produce the same query string (the
         # surfacing cache is keyed on that string, and a stable query keeps the
         # cooldown/dedup heuristics consistent).
-        legacy_parts: list[str] = []
-        parts: list[str] = []
+        # One row per part: (rule, earlier form, current form), where rule is
+        # "path", "cut", or "" for a part neither rule changes.
+        rows: list[tuple[str, str, str]] = []
 
         for key, value in sorted(arguments.items()):
             if key.startswith("_"):
@@ -232,17 +254,18 @@ class ContextExtractor:
                 # words; otherwise keep the first sentence of free text.
                 if key in _PATH_KEYS and ("/" in value or "\\" in value) and " " not in value:
                     old = self._tokenize_path_legacy(value)
-                    legacy_parts.append(old)
                     # The two tokenizers differ only on ``\`` and a drive prefix.
                     if "\\" in value or _DRIVE_PREFIX_RE.match(value):
-                        parts.append(self._tokenize_path(value))
+                        rows.append(("path", old, self._tokenize_path(value)))
                     else:
-                        parts.append(old)
+                        rows.append(("", old, old))
                     continue
                 if key in _PATTERN_KEYS:
                     part = self._tokenize_pattern(value)
                 else:
-                    part = self._first_sentence(value, max_chars=200)
+                    cut, earlier = self._first_sentence(value, max_chars=200, min_words=min_words)
+                    rows.append(("cut", earlier, cut))
+                    continue
             elif (
                 key in _SEMANTIC_KEYS
                 and isinstance(value, (str, int, float))
@@ -255,9 +278,15 @@ class ContextExtractor:
                     continue
             else:
                 continue
-            legacy_parts.append(part)
-            parts.append(part)
-        return legacy_parts, parts
+            rows.append(("", part, part))
+        return {
+            (split, cut): [
+                current if (rule == "path" and split) or (rule == "cut" and cut) else earlier
+                for rule, earlier, current in rows
+            ]
+            for split in (False, True)
+            for cut in (False, True)
+        }
 
     @staticmethod
     def _assemble(parts: list[str], tool: str, config: SurfacingConfig) -> str | None:
@@ -313,6 +342,9 @@ class ContextExtractor:
 
         lead: list[str] = []
         parts: list[str] = []
+        # Index in ``lead`` / ``parts`` → the longer cut ``_first_sentence`` gave up.
+        legacy_lead: dict[int, str] = {}
+        legacy_parts: dict[int, str] = {}
         saw_command = False
         command_contributed = False
         # Whether anything other than a path argument added tokens.
@@ -328,7 +360,12 @@ class ContextExtractor:
                 continue
             if key == "description" and isinstance(value, str):
                 if value.strip():
-                    lead.append(self._first_sentence(value, max_chars=200))
+                    cut, earlier = self._first_sentence(
+                        value, max_chars=200, min_words=config.min_query_tokens
+                    )
+                    if cut != earlier:
+                        legacy_lead[len(lead)] = earlier
+                    lead.append(cut)
                 continue
             if key in _PATH_KEYS and isinstance(value, str):
                 # Every path argument, with or without a slash or a space:
@@ -340,7 +377,12 @@ class ContextExtractor:
                 if key in _PATTERN_KEYS:
                     parts.append(self._tokenize_pattern(value))
                 else:
-                    parts.append(self._first_sentence(value, max_chars=200))
+                    cut, earlier = self._first_sentence(
+                        value, max_chars=200, min_words=config.min_query_tokens
+                    )
+                    if cut != earlier:
+                        legacy_parts[len(parts)] = earlier
+                    parts.append(cut)
             elif (
                 key in _SEMANTIC_KEYS
                 and isinstance(value, (str, int, float))
@@ -370,7 +412,31 @@ class ContextExtractor:
             return None
         if sensitive:
             return " ".join(v.strip() for v in raw if v.strip())
+        if legacy_lead or legacy_parts:
+            earlier = " ".join(
+                [*self._swap_in(lead, legacy_lead), *self._swap_in(parts, legacy_parts)]
+            ).strip()
+            return self._keep_refusal(query, earlier)
         return query
+
+    @staticmethod
+    def _swap_in(parts: list[str], legacy: dict[int, str]) -> list[str]:
+        """``parts`` with each sentence at the longer cut it replaced."""
+        return [legacy.get(i, part) for i, part in enumerate(parts)]
+
+    @staticmethod
+    def _keep_refusal(query: str, earlier: str) -> str:
+        """``earlier`` when it is sensitive, else ``query``.
+
+        ``earlier`` is the query the longer sentence cuts give, which is what
+        extraction returned before the earliest-end cut. A shorter cut can drop
+        a credential label whose value is another argument (``… password`` and
+        ``=…``), and the per-value raw scan does not see the pair. Returning
+        the earlier query keeps the engine's refusal of such a call. It clears
+        the token floor whenever ``query`` does: each longer cut has at least
+        the tokens of the cut it replaced.
+        """
+        return earlier if contains_sensitive_content(earlier) else query
 
     @staticmethod
     def _join_argv(argv: list[Any]) -> str:
@@ -575,9 +641,10 @@ class ContextExtractor:
     @staticmethod
     def _tokenize_path_legacy(path: str) -> str:
         """The path tokenizer before ``\\`` was a separator. The heuristic
-        route builds today's query with it for the privacy rule (see
-        ``extract_query``), and reuses its output as the new query's part
-        for a path with no ``\\`` and no drive prefix, where both agree."""
+        route builds the queries with the earlier path form with it for the
+        privacy fallback (see ``extract_query``), and reuses its output as the
+        current part for a path with no ``\\`` and no drive prefix, where both
+        agree."""
         # Strip leading slashes and split by / . _ -
         parts = re.split(r"[/._\-]+", path.strip("/"))
         # Filter out empty, very short, or purely numeric parts
@@ -600,11 +667,27 @@ class ContextExtractor:
         return " ".join(tokens)
 
     @staticmethod
-    def _first_sentence(text: str, max_chars: int = 200) -> str:
-        text = text[: max_chars * 2]
-        text = text.replace("\n", " ").strip()
-        for delim in (". ", "! ", "? ", "\n"):
-            idx = text.find(delim)
-            if 0 < idx < max_chars:
-                return text[: idx + 1]
-        return text[:max_chars]
+    def _first_sentence(text: str, max_chars: int = 200, *, min_words: int) -> tuple[str, str]:
+        """Return ``(cut, legacy)``: the first sentence of ``text`` for a query.
+
+        ``cut`` ends at the earliest ``. ``, ``! `` or ``? `` that starts in
+        ``(0, max_chars)``, when that sentence has at least ``min_words``
+        tokens. Otherwise it is ``legacy``, the earlier rule: the first
+        delimiter in ``_SENTENCE_ENDS`` order whose first occurrence starts
+        there, else the first ``max_chars`` characters. A sentence too short
+        to be a query by itself must not turn a call that yields a query into
+        one that does not, so ``cut`` is never shorter than the floor unless
+        ``legacy`` is too. ``cut`` is always a prefix of ``legacy``; callers
+        use ``legacy`` to keep the privacy decision the longer text gave.
+        """
+        text = text[: max_chars * 2].replace("\n", " ").strip()
+        first = next((i for d in _SENTENCE_ENDS if 0 < (i := text.find(d)) < max_chars), None)
+        legacy = text[: first + 1] if first is not None else text[:max_chars]
+        # Searched from index 1, so a delimiter at index 0 (". Run the
+        # tests. …") does not hide a later one of the same kind.
+        earliest = min(
+            (i for d in _SENTENCE_ENDS if 0 < (i := text.find(d, 1)) < max_chars), default=None
+        )
+        if earliest is not None and len(text[: earliest + 1].split()) >= min_words:
+            return text[: earliest + 1], legacy
+        return legacy, legacy
