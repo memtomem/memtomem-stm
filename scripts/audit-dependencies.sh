@@ -25,11 +25,11 @@ case "$scope" in
     ;;
   extras)
     export_args=(--no-dev --all-extras)
-    ignore_args=("${extras_ignores[@]}")
+    ignore_args=(${extras_ignores[@]+"${extras_ignores[@]}"})
     ;;
   dev)
     export_args=(--all-groups --all-extras)
-    ignore_args=("${extras_ignores[@]}")
+    ignore_args=(${extras_ignores[@]+"${extras_ignores[@]}"})
     ;;
   *)
     echo "usage: $0 {runtime|extras|dev}" >&2
@@ -38,7 +38,9 @@ case "$scope" in
 esac
 
 uv export --quiet --locked --no-emit-project "${export_args[@]}" -o "$requirements"
-# The `${arr[@]+...}` form keeps an empty array legal under `set -u` on bash 3.2.
+# Arrays that can be empty are read with the `${arr[@]+...}` form: on bash 3.2,
+# `set -u` rejects a plain read of an empty array (ignore_args under runtime, and
+# both arrays under every scope once the IDs above are removed).
 uv run --frozen --group audit pip-audit \
   --require-hashes --disable-pip --strict --requirement "$requirements" \
   ${ignore_args[@]+"${ignore_args[@]}"}
