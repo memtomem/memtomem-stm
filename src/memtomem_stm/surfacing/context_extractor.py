@@ -19,6 +19,8 @@ _PATH_KEYS = {"path", "file", "filepath", "file_path", "filename"}
 # it turns one opaque regex/glob token into searchable words so the query can
 # clear ``min_query_tokens`` and surfacing actually fires for those tools.
 _PATTERN_KEYS = {"pattern", "glob"}
+# Sentence ends for ``_first_sentence``, in the order its earlier cut tries them.
+_SENTENCE_ENDS = (". ", "! ", "? ")
 
 # --- Native-tool (``server == "builtin"``) extraction --------------------------
 # Hook calls carry raw shell commands and absolute paths. Sent verbatim, shell
@@ -195,6 +197,8 @@ class ContextExtractor:
         # surfacing cache is keyed on that string, and a stable query keeps the
         # cooldown/dedup heuristics consistent).
         parts: list[str] = []
+        # Index in ``parts`` → the longer cut ``_first_sentence`` gave up.
+        legacy: dict[int, str] = {}
 
         for key, value in sorted(arguments.items()):
             if key.startswith("_"):
@@ -207,7 +211,12 @@ class ContextExtractor:
                 elif key in _PATTERN_KEYS:
                     parts.append(self._tokenize_pattern(value))
                 else:
-                    parts.append(self._first_sentence(value, max_chars=200))
+                    cut, earlier = self._first_sentence(
+                        value, max_chars=200, min_words=config.min_query_tokens
+                    )
+                    if cut != earlier:
+                        legacy[len(parts)] = earlier
+                    parts.append(cut)
             elif (
                 key in _SEMANTIC_KEYS
                 and isinstance(value, (str, int, float))
@@ -239,7 +248,11 @@ class ContextExtractor:
         query = " ".join(parts).strip()
         if len(query.split()) < config.min_query_tokens:
             return None
-        return sensitive_raw or query
+        if sensitive_raw:
+            return sensitive_raw
+        if legacy:
+            return self._keep_refusal(query, " ".join(self._swap_in(parts, legacy)).strip())
+        return query
 
     def _extract_builtin(
         self, arguments: dict[str, Any], config: SurfacingConfig, cwd: str | None
@@ -268,6 +281,9 @@ class ContextExtractor:
 
         lead: list[str] = []
         parts: list[str] = []
+        # Index in ``lead`` / ``parts`` → the longer cut ``_first_sentence`` gave up.
+        legacy_lead: dict[int, str] = {}
+        legacy_parts: dict[int, str] = {}
         saw_command = False
         command_contributed = False
         # Whether anything other than a path argument added tokens.
@@ -283,7 +299,12 @@ class ContextExtractor:
                 continue
             if key == "description" and isinstance(value, str):
                 if value.strip():
-                    lead.append(self._first_sentence(value, max_chars=200))
+                    cut, earlier = self._first_sentence(
+                        value, max_chars=200, min_words=config.min_query_tokens
+                    )
+                    if cut != earlier:
+                        legacy_lead[len(lead)] = earlier
+                    lead.append(cut)
                 continue
             if key in _PATH_KEYS and isinstance(value, str):
                 # Every path argument, with or without a slash or a space:
@@ -295,7 +316,12 @@ class ContextExtractor:
                 if key in _PATTERN_KEYS:
                     parts.append(self._tokenize_pattern(value))
                 else:
-                    parts.append(self._first_sentence(value, max_chars=200))
+                    cut, earlier = self._first_sentence(
+                        value, max_chars=200, min_words=config.min_query_tokens
+                    )
+                    if cut != earlier:
+                        legacy_parts[len(parts)] = earlier
+                    parts.append(cut)
             elif (
                 key in _SEMANTIC_KEYS
                 and isinstance(value, (str, int, float))
@@ -325,7 +351,31 @@ class ContextExtractor:
             return None
         if sensitive:
             return " ".join(v.strip() for v in raw if v.strip())
+        if legacy_lead or legacy_parts:
+            earlier = " ".join(
+                [*self._swap_in(lead, legacy_lead), *self._swap_in(parts, legacy_parts)]
+            ).strip()
+            return self._keep_refusal(query, earlier)
         return query
+
+    @staticmethod
+    def _swap_in(parts: list[str], legacy: dict[int, str]) -> list[str]:
+        """``parts`` with each sentence at the longer cut it replaced."""
+        return [legacy.get(i, part) for i, part in enumerate(parts)]
+
+    @staticmethod
+    def _keep_refusal(query: str, earlier: str) -> str:
+        """``earlier`` when it is sensitive, else ``query``.
+
+        ``earlier`` is the query the longer sentence cuts give, which is what
+        extraction returned before the earliest-end cut. A shorter cut can drop
+        a credential label whose value is another argument (``… password`` and
+        ``=…``), and the per-value raw scan does not see the pair. Returning
+        the earlier query keeps the engine's refusal of such a call. It clears
+        the token floor whenever ``query`` does: each longer cut has at least
+        the tokens of the cut it replaced.
+        """
+        return earlier if contains_sensitive_content(earlier) else query
 
     @staticmethod
     def _join_argv(argv: list[Any]) -> str:
@@ -539,11 +589,27 @@ class ContextExtractor:
         return " ".join(tokens)
 
     @staticmethod
-    def _first_sentence(text: str, max_chars: int = 200) -> str:
-        text = text[: max_chars * 2]
-        text = text.replace("\n", " ").strip()
-        for delim in (". ", "! ", "? ", "\n"):
-            idx = text.find(delim)
-            if 0 < idx < max_chars:
-                return text[: idx + 1]
-        return text[:max_chars]
+    def _first_sentence(text: str, max_chars: int = 200, *, min_words: int) -> tuple[str, str]:
+        """Return ``(cut, legacy)``: the first sentence of ``text`` for a query.
+
+        ``cut`` ends at the earliest ``. ``, ``! `` or ``? `` that starts in
+        ``(0, max_chars)``, when that sentence has at least ``min_words``
+        tokens. Otherwise it is ``legacy``, the earlier rule: the first
+        delimiter in ``_SENTENCE_ENDS`` order whose first occurrence starts
+        there, else the first ``max_chars`` characters. A sentence too short
+        to be a query by itself must not turn a call that yields a query into
+        one that does not, so ``cut`` is never shorter than the floor unless
+        ``legacy`` is too. ``cut`` is always a prefix of ``legacy``; callers
+        use ``legacy`` to keep the privacy decision the longer text gave.
+        """
+        text = text[: max_chars * 2].replace("\n", " ").strip()
+        first = next((i for d in _SENTENCE_ENDS if 0 < (i := text.find(d)) < max_chars), None)
+        legacy = text[: first + 1] if first is not None else text[:max_chars]
+        # Searched from index 1, so a delimiter at index 0 (". Run the
+        # tests. …") does not hide a later one of the same kind.
+        earliest = min(
+            (i for d in _SENTENCE_ENDS if 0 < (i := text.find(d, 1)) < max_chars), default=None
+        )
+        if earliest is not None and len(text[: earliest + 1].split()) >= min_words:
+            return text[: earliest + 1], legacy
+        return legacy, legacy
