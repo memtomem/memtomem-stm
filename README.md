@@ -9,21 +9,34 @@
 
 > 🧪 **Beta** — the core proxy path (compression, caching, surfacing) is ready for everyday use. APIs and defaults may still change between 0.x minor releases, always with an Upgrade notes entry, and a few features are marked [experimental](https://github.com/memtomem/memtomem-stm/blob/main/README.md#feature-maturity). Feedback and issue reports are especially welcome: [Issues](https://github.com/memtomem/memtomem-stm/issues) · [Discussions](https://github.com/memtomem/memtomem-stm/discussions).
 
-Spend fewer tokens. Remember more. Ship faster.
+One local MCP proxy that compresses tool responses, caches repeated calls, and
+adds relevant memory from your own memtomem server.
 
-memtomem-stm is an MCP proxy that can substantially reduce the model-visible
-size of large tool responses and surface **cross-session memory from a
-configured memtomem LTM** — with no changes to your upstream MCP servers. The
-actual reduction depends on response shape, compression strategy, and whether
-the call travels through MCP; verify it against your workload with the
-repository's deterministic `bench_qa` suite.
+memtomem-stm sits between your MCP client and the MCP servers you register
+with it. Each client starts its own STM process over stdio and calls those
+servers' tools through it; servers the client still connects to directly
+bypass STM. STM can shrink a response, answer a repeat from its cache instead
+of calling the upstream again, and add memories from a memtomem LTM server you
+configure — without changes to upstream code.
 
-It sits between your AI agent and its upstream MCP servers, compressing tool responses, caching repeated calls, and automatically surfacing relevant context from prior sessions via a memtomem LTM server.
+It only sees calls routed through it over MCP. Your client's built-in tools
+(file reads, shell, web fetch) bypass it; the optional `mms hook` covers part
+of that path, described in
+[What STM proxies](https://github.com/memtomem/memtomem-stm/blob/main/README.md#what-stm-proxies--and-what-it-doesnt).
 
 **What memtomem-stm does:**
-- **Cuts token spend on repeated reads** — compresses and caches tool responses, so the agent doesn't re-pay for the same file or search result. Works with Claude Code, Cursor, Claude Desktop, or any MCP client.
-- **Carries context across sessions** — surfaces prior decisions from memtomem LTM automatically, so the agent picks up where it left off rather than re-discovering what it already knew.
-- **Drops in front of any MCP server** — adds compression, caching, and observability as a proxy layer, without changes to upstream code.
+- **Compresses large responses** — reduces long tool output toward a
+  configurable budget, and can split it into pages the agent reads on demand.
+  [Compression](https://github.com/memtomem/memtomem-stm/blob/main/docs/compression.md)
+- **Caches repeated calls** — can answer a matching repeat from a local SQLite
+  cache instead of calling the upstream again. The configured cache policy
+  decides which tools are eligible, and a response split into pages is not
+  cached.
+  [Caching](https://github.com/memtomem/memtomem-stm/blob/main/docs/caching.md)
+- **Adds memory next to the response** — with a memtomem LTM server
+  configured, can add relevant memories from it to tool responses, cache hits
+  included. The memories come from that server.
+  [Surfacing](https://github.com/memtomem/memtomem-stm/blob/main/docs/surfacing.md)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/memtomem/memtomem-stm/main/docs/assets/architecture.svg" width="480" alt="Your agent, such as Claude Code, Cursor, or Claude Desktop, talks MCP to memtomem-stm, which passes tool responses through CLEAN, COMPRESS, then SURFACE. STM forwards tool calls over MCP (stdio, SSE, or HTTP) to upstream servers such as filesystem, github, or any other MCP server. When a memtomem LTM server is configured, SURFACE reads relevant memories from it, also over MCP.">
