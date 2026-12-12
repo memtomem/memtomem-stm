@@ -173,6 +173,28 @@ spaces, so the engine's check sees them whole and skips the call as
 have used. A step that yields no query still yields
 none: a secret does not turn a call without retrieval intent into one.
 
+### First sentence of free text
+
+The heuristic step (no template, no `_context_query`) cuts free text to its
+first sentence, on proxied and native-tool calls alike: a string argument that
+it does not read as a path, a pattern, a shell command or an identifier, and a
+native tool's `description`. Templates interpolate arguments whole. The
+text's first 400 characters, newlines turned into spaces and the ends trimmed,
+are cut after the earliest `. `, `! ` or `? ` that starts within the first 200
+characters (not at the very first character), when that sentence has at least
+`min_query_tokens` whitespace-separated tokens (a lone `.` counts as one).
+Otherwise the cut is the earlier rule: after the first `. `, else the first
+`! `, else the first `? `, each counted only when its first occurrence starts
+within the first 200 characters and not at the very first character, and with
+none of them, the first 200 characters. That earlier cut can itself be shorter
+than the floor (`Stop! Now? Yes.` → `Stop!`). The earliest cut is taken only
+when it meets the floor, so extraction yields a query for exactly the same
+calls as with the earlier rule alone. When the shorter cut changes the query
+and the query the earlier cuts give would be refused as sensitive (a
+credential label in one argument, its value in another), that query is
+returned instead, so the call is still refused. A raw input that matches on
+its own takes precedence: the raw inputs are returned, as described above.
+
 ### Native-tool hook calls (Bash, Read, …)
 
 Calls that arrive through `mms hook` (`server == "builtin"`) take a different
@@ -215,8 +237,8 @@ are unaffected.
   `/tmp/repo`, a temp path outside `cwd`, and its segment is skipped; a
   relative path (`cat src/x.py`) is unaffected.
   If no segment contributes, there is no query, even though the call has a
-  `description`. Otherwise the query is the description's first sentence plus
-  those tokens.
+  `description`. Otherwise the query is the description's
+  [first sentence](#first-sentence-of-free-text) plus those tokens.
 - **No tool-name padding.** A native-tool query under its floor is skipped
   rather than padded with `Bash` or `Read`. Proxied tools keep the padding.
 - **Path-only queries need one token fewer.** A query made only of path

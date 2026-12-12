@@ -136,6 +136,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- During heuristic query extraction (no template, no `_context_query`), the
+  surfacing query now keeps the earliest sentence of a free-text argument or
+  a native tool's `description` (#1760, issue #1749). The cut tried `. ` before
+  `! ` and `? `, so a later `. ` won over an earlier `!` or `?`. The earliest
+  sentence end is now the cut when that sentence alone has at least
+  `min_query_tokens` whitespace-separated tokens; otherwise the earlier cut is
+  kept. The cut's `"\n"` delimiter, which could never match, is gone.
+  **Behavior change**: such query text is shorter (`Run the tests! Then
+  deploy it. Done.` → `Run the tests!`, was `Run the tests! Then deploy it.`).
+  Extraction returns a query for exactly the same calls as before, and a call
+  the sensitive-query check refused before is still refused. What the shorter
+  text retrieves, and how the relevance gate's cooldown compares it with
+  recent queries, can differ.
+
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
   signalled shutdown that cancels the server's tasks (issue #1720). The
