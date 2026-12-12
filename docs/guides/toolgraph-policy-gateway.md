@@ -13,7 +13,9 @@ match the intended catalog.
 
 ## Prerequisites
 
-- A working STM upstream configuration (`mms doctor` should have no FAILs).
+- STM installed (see [Install](../getting-started.md#1-install)). On a fresh
+  setup there is no STM config yet, so do not run `mms doctor` until after
+  `mms init` or `mms add` below creates one.
 - A Toolgraph graph that crawled those same upstream MCP servers.
 - The same agent id and qualified `server::tool` names on both sides.
 
@@ -35,14 +37,20 @@ again:
 mms add policy-gateway \
   --command "/absolute/path/to/python" \
   --args '"/absolute/path/to/toolgraph-quickstart/policy_gateway_server.py"' \
-  --prefix demo \
+  --prefix policy-gw \
   --compression none \
   --validate
 ```
 
+Use `policy-gw` as the prefix, not `demo`: `mms init --demo` already
+creates an upstream named `demo`, and `mms add` refuses duplicates, so
+`demo` is not free on a fresh setup. After `mms add` has created the
+config, run `mms doctor` and check that it reports no FAILs before
+continuing.
+
 Toolgraph must crawl that upstream as `policy-gateway`; its qualified key is
 therefore `policy-gateway::read_note`. STM's public client-facing alias remains
-`demo__read_note`. If an existing STM connection key differs from the crawled
+`policy-gw__read_note`. If an existing STM connection key differs from the crawled
 name, set `toolgraph.server_name_map` explicitly before applying policy.
 
 ## 2. Publish a review bundle first
@@ -106,13 +114,18 @@ command sees a running server's live catalog. See the
 [gateway CLI reference](../reference/cli-gateway.md#toolgraph-policy-gateway)
 for the fields and the cases that still differ from startup.
 
-Restart the MCP client after applying the bundle. STM registers its advertised
+Before the first restart, register STM with your MCP client: restarting a
+client that has no STM registration will not start STM, so no proxied tools
+will appear. For a fresh setup, follow [Install](../getting-started.md#1-install)
+and [Register STM with a client](../getting-started.md#3-register-stm-with-a-client)
+in the Getting Started guide before restarting. Once STM is registered,
+restart the MCP client after applying the bundle. STM registers its advertised
 tool list when the MCP server starts, so the client should reconnect before
 you judge which tools are visible.
 
 ## 3. Verify review behavior
 
-In the Toolgraph fixture, both `demo__read_note` and `demo__publish_note` remain
+In the Toolgraph fixture, both `policy-gw__read_note` and `policy-gw__publish_note` remain
 visible under review. Calls are allowed, while `stm_admin(action="proxy_health")`
 reports the review would-block count when the MCP client registration sets
 `MEMTOMEM_STM_ADVERTISE_OBSERVABILITY_TOOLS=true`. Restart the client after
@@ -204,7 +217,7 @@ an entry keeps environment values it does not manage. Check that each entry
 points at its role's file, then restart each client and confirm in each role's
 session that the proxied tools listed are only that role's (STM's own `stm_*`
 tools appear alongside them). With the quickstart grants, the reviewer's call
-to `demo__publish_note` is refused and the implementer's succeeds.
+to `policy-gw__publish_note` is refused and the implementer's succeeds.
 `mms gateway status` sees the environment it runs in, not the one the client
 starts STM with, so it does not show an override that reaches STM only from
 the client's environment. The session checks verify behavior, not which file was loaded: two
