@@ -1705,6 +1705,10 @@ class SurfacingEngine:
     ) -> str:
         """Surface relevant memories and inject into response_text.
 
+        When memories are injected, the result is the formatter's
+        ``SurfacedText``, returned unchanged: it reports the memory block as a
+        part beside the joined text, which is where the proxy reads it from.
+
         Returns the original response_text unmodified if:
         - surfacing is disabled
         - circuit breaker is open

@@ -205,6 +205,7 @@ from memtomem_stm.proxy.toolgraph_provider import (
     ToolgraphUnreachableError,
     validate_toolgraph_identifier,
 )
+from memtomem_stm.surfacing.surfaced_text import SurfacedText
 from memtomem_stm.utils.anyio_shutdown import is_only_cancellation
 from memtomem_stm.utils.circuit_breaker import CircuitBreaker
 from memtomem_stm.utils.display import _disp
@@ -6212,18 +6213,11 @@ class ProxyManager:
                     {**(block_metadata or {}), "type": "text", "text": ""}
                 )
                 return mcp_types.CallToolResult(
-                    content=_text_blocks_for(
-                        template, surfaced, surfaced, cached, self._surfacing_injection_mode()
-                    ),
+                    content=_text_blocks_for(template, surfaced, surfaced, cached),
                     structured_content=structured_content,
                     _meta=result_meta,
                 )
-            return surfaced
-
-    def _surfacing_injection_mode(self) -> str | None:
-        """Where the surfacing engine puts its memory block, or ``None`` without one."""
-        mode = getattr(self._surfacing_engine, "injection_mode", None)
-        return mode if isinstance(mode, str) else None
+            return _plain_text(surfaced)
 
     async def call_tool(
         self,
@@ -9097,7 +9091,6 @@ class ProxyManager:
                 result_meta,
                 surfaced=surfaced,
                 base=comp.compressed,
-                mode=self._surfacing_injection_mode(),
             )
         from memtomem_stm.proxy._fastmcp_compat import to_call_tool_result
 
@@ -9221,44 +9214,37 @@ class ProxyManager:
 _STM_TEXT_JOINER = "\n\n"
 
 
-def _split_stm_text(
-    final: str, surfaced: str, base: str, mode: str | None
-) -> tuple[str, str, str] | None:
+def _plain_text(value: str) -> str:
+    """``value`` as the plain ``str`` the SDK and the wire received before #1669.
+
+    Only the surfacing carrier is converted: it is read here and goes no
+    further. A ``DeliveryText`` or ``CachedResponse`` passes through as before.
+    """
+    return str.__str__(value) if isinstance(value, SurfacedText) else value
+
+
+def _stm_text_parts(final: str, surfaced: str, base: str) -> tuple[str, str, str] | None:
     """``final`` as ``(before, middle, after)``: STM-added text around the upstream text.
 
-    Reads the two composition contracts and nothing else: the index stage puts
-    its notice in front of the surfaced text (``compose_index_footer``), and the
-    surfacing formatter puts the memory block before (``prepend``) or after
-    (``append``/``section``) the text it was given, leaving that text as it is
-    (``SurfacingFormatter.render``). Only the end that ``mode`` names is read:
-    a text such as ``"<"`` or ``""`` matches both ends of an injected block, so
-    accepting whichever end matches can cut inside the memory block. ``mode``
-    is ``None`` when there is no surfacing engine; it is needed only when
-    ``surfaced`` differs from ``base``.
-
-    When the memory text does not have the shape ``mode`` describes, the
-    notice is still split off and ``middle`` is the whole surfaced text. When
-    ``final`` does not end with ``surfaced``, nothing is recognised: ``None``.
-    The joiners between the parts are dropped.
+    The index stage puts its notice in front of the surfaced text
+    (``compose_index_footer``); that notice is the part of ``final`` before
+    ``surfaced``, with the joiner between them dropped. Where the surfacing
+    engine put the memory text is read from its result, never from the string:
+    a ``SurfacedText`` around ``base`` reports its ``before`` and ``after``
+    parts. Surfaced text that reports no boundary around ``base`` (a plain
+    ``str`` from a custom engine, or a ``SurfacedText`` around other text) is
+    the whole ``middle``. When ``final`` does not end with ``surfaced``,
+    nothing is recognised: ``None``.
     """
     if not final.endswith(surfaced):
         return None
     notice = final[: len(final) - len(surfaced)]
     if notice.endswith(_STM_TEXT_JOINER):
         notice = notice[: -len(_STM_TEXT_JOINER)]
-    before = after = ""
-    middle = surfaced
-    if surfaced != base:
-        if mode == "prepend" and surfaced.endswith(base):
-            before = surfaced[: len(surfaced) - len(base)]
-            if before.endswith(_STM_TEXT_JOINER):
-                before = before[: -len(_STM_TEXT_JOINER)]
-            middle = base
-        elif mode in ("append", "section") and surfaced.startswith(base):
-            after = surfaced[len(base) :]
-            if after.startswith(_STM_TEXT_JOINER):
-                after = after[len(_STM_TEXT_JOINER) :]
-            middle = base
+    if isinstance(surfaced, SurfacedText) and surfaced.response == base:
+        before, middle, after = surfaced.before, base, surfaced.after
+    else:
+        before, middle, after = "", _plain_text(surfaced), ""
     if notice and before:
         before = f"{notice}{_STM_TEXT_JOINER}{before}"
     else:
@@ -9266,19 +9252,29 @@ def _split_stm_text(
     return before, middle, after
 
 
-def _text_blocks_for(template: Any, final: str, surfaced: str, base: str, mode: str | None) -> list:
+def _text_blocks_for(
+    template: Any,
+    final: str,
+    surfaced: str,
+    base: str,
+    *,
+    whole_text: Callable[[], str] | None = None,
+) -> list:
     """The text blocks for ``final`` under the upstream text block ``template``.
 
     When the upstream block carries ``annotations`` or block ``_meta``, the
     text STM added — the index notice and surfaced memories — goes into plain
     blocks of its own, so the upstream ``audience``/``priority`` and ``_meta``
-    stay on the upstream text only (#1666).
+    stay on the upstream text only (#1666). Otherwise ``final`` goes into one
+    block as a plain ``str``, taken from ``whole_text`` when the caller
+    shares that conversion.
     """
-    split = _split_stm_text(final, surfaced, base, mode) if _text_block_metadata(template) else None
+    split = _stm_text_parts(final, surfaced, base) if _text_block_metadata(template) else None
     if split is None:
+        text = whole_text() if whole_text is not None else _plain_text(final)
         if template is not None and hasattr(template, "model_copy"):
-            return [template.model_copy(update={"text": final})]
-        return [mcp_types.TextContent(type="text", text=final)]
+            return [template.model_copy(update={"text": text})]
+        return [mcp_types.TextContent(type="text", text=text)]
     before, middle, after = split
     blocks: list = []
     if before:
@@ -9297,17 +9293,26 @@ def _assemble_result(
     *,
     surfaced: str | None = None,
     base: str | None = None,
-    mode: str | None = None,
 ) -> str | list | mcp_types.CallToolResult:
     non_text_content = shaped.non_text_content
     has_result_envelope = structured_content is not None or result_meta is not None
     template = shaped.first_text_content
+    # The joined text is converted from the surfacing carrier only when it is
+    # emitted whole, and at most once for the block and the bare return: a
+    # split emits the parts and never copies the whole response.
+    plain: list[str] = []
+
+    def plain_result() -> str:
+        if not plain:
+            plain.append(_plain_text(final_result))
+        return plain[0]
+
     text_blocks = _text_blocks_for(
         template,
         final_result,
         final_result if surfaced is None else surfaced,
         final_result if base is None else base,
-        mode,
+        whole_text=plain_result,
     )
     if non_text_content:
         k = shaped.non_text_before_first_text
@@ -9330,4 +9335,4 @@ def _assemble_result(
             structured_content=structured_content,
             _meta=result_meta,
         )
-    return final_result
+    return plain_result()

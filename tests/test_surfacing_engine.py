@@ -6314,3 +6314,41 @@ class TestProxiedQueryPrivacy:
             "fs", "search_files", {"path": "/srv/cfg/settings.json"}, LONG_RESPONSE
         )
         adapter.search.assert_awaited_once()
+
+
+class TestSurfaceCarriesTheBoundary:
+    """``surface()`` returns the formatter's ``SurfacedText`` unchanged (#1669)."""
+
+    @staticmethod
+    def _check(out: str) -> None:
+        from memtomem_stm.surfacing.surfaced_text import SurfacedText
+
+        assert isinstance(out, SurfacedText)
+        assert out.response == LONG_RESPONSE
+        assert out.before == ""
+        assert out.after.startswith("<surfaced-memories>\n")
+        assert str.__str__(out) == f"{LONG_RESPONSE}\n\n{out.after}"
+
+    @pytest.mark.parametrize("record_fails", [False, True], ids=["recorded", "record-fails"])
+    async def test_miss_and_hit_return_the_carrier(self, record_fails):
+        results = [FakeSearchResult(chunk=FakeChunk(id="m1", content="mem content"), score=0.7)]
+        adapter = _make_mcp_adapter(results)
+        tracker = MagicMock()
+        tracker.store = MagicMock()
+        tracker.store.mark_surfaced = MagicMock()
+        tracker.store.get_seen_ids = MagicMock(return_value=[])
+        if record_fails:
+            # The failed-event-write exits re-render without the feedback id.
+            tracker.record_surfacing = MagicMock(side_effect=RuntimeError("DB locked"))
+        engine = SurfacingEngine(
+            config=_make_config(cooldown_seconds=0),
+            mcp_adapter=adapter,
+            feedback_tracker=tracker,
+        )
+        miss = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        hit = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        assert adapter.search.await_count == 1  # the second call was a surfacing-cache hit
+        for out in (miss, hit):
+            self._check(out)
+            assert "mem content" in out
+            assert ("surfacing_id" in out) is not record_fails
