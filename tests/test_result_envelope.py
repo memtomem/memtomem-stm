@@ -14,6 +14,7 @@ Pins the envelope contract introduced with the ⑥ first-user fixes:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -1547,6 +1548,11 @@ _SDK_WRAPPER_SCHEMA = {
     "title": "toolOutput",
     "type": "object",
 }
+# The SDK's schema with a constraint on ``result``: the rewrite leaves it alone.
+_CONSTRAINED_SCHEMA = {
+    **_SDK_WRAPPER_SCHEMA,
+    "properties": {"result": {"title": "Result", "type": "string", "minLength": 1}},
+}
 _LONG_BODY = "\n\n".join(f"## Section {i}\n" + ("word " * 200) for i in range(30))
 _MEMORY_BLOCK = "<surfaced-memories>\n- remembered fact\n</surfaced-memories>"
 
@@ -1556,7 +1562,15 @@ def _wrapper_mgr(make_mgr, *, schema=_SDK_WRAPPER_SCHEMA, budget=2000, **kwargs)
     conn = mgr._connections["srv"]
     conn.config.max_result_chars = budget
     conn.tools = [SimpleNamespace(name="tool", annotations=None, output_schema=schema)]
+    mgr._note_tool_listing(conn.config.prefix, conn.tools)  # as connect does
     return mgr, store, cache
+
+
+def _listing(schema) -> SimpleNamespace:
+    """A ``list_tools`` result advertising ``tool`` under ``schema``."""
+    return SimpleNamespace(
+        tools=[SimpleNamespace(name="tool", annotations=None, output_schema=schema)]
+    )
 
 
 def _sdk_result(text: str = _LONG_BODY, *, structured=None, blocks=None):
@@ -1639,8 +1653,20 @@ class TestSdkTextWrapperMirror:
                 "properties": {**_SDK_WRAPPER_SCHEMA["properties"], "more": {"type": "string"}},
             },
             {**_SDK_WRAPPER_SCHEMA, "additionalProperties": False},
+            {**_SDK_WRAPPER_SCHEMA, "title": None},
+            {
+                **_SDK_WRAPPER_SCHEMA,
+                "properties": {"result": {"title": 5, "type": "string"}},
+            },
         ],
-        ids=["no-schema", "constrained-result", "extra-property", "extra-keyword"],
+        ids=[
+            "no-schema",
+            "constrained-result",
+            "extra-property",
+            "extra-keyword",
+            "non-string-title",
+            "non-string-result-title",
+        ],
     )
     async def test_a_schema_other_than_the_sdk_default_keeps_the_value(self, make_mgr, schema):
         mgr, _, _ = _wrapper_mgr(make_mgr, schema=schema)
@@ -1761,21 +1787,183 @@ class TestSdkTextWrapperMirror:
             assert len(res.content[0].text) < len(_LONG_BODY)
             assert res.structured_content == {"result": res.content[0].text}
 
-    async def test_a_kept_wrapper_is_still_cached(self, make_mgr):
-        # The control for the test above: the same call under a schema the
-        # rewrite leaves alone is stored and served as before.
+    async def test_a_kept_copy_of_a_shortened_text_is_not_cached(self, make_mgr):
+        # Under a schema the rewrite leaves alone the full copy is kept. A hit
+        # never re-checks the schema, so the copy is not stored either.
         mgr, _, cache = _wrapper_mgr(make_mgr, schema=None, budget=25_000, with_cache=True)
         assert cache is not None
         session = _set_upstream(mgr, _sdk_result())
+        for _ in range(2):
+            kept = await mgr.call_tool("srv", "tool", {"a": 1})
+            assert isinstance(kept, CallToolResult)
+            assert len(kept.content[0].text) < len(_LONG_BODY)
+            assert kept.structured_content == {"result": _LONG_BODY}
+        assert session.call_tool.await_count == 2
+        assert cache.stats()["total_entries"] == 0
+        summary = mgr.tracker.get_summary()
+        assert (summary["cache_misses"], summary["cache_unstorable"]) == (2, 2)
+
+    async def test_a_copy_of_an_unshortened_text_is_still_cached(self, make_mgr):
+        # The control for the test above: a wrapper response that fits the
+        # budget is not shortened, keeps its copy, and is stored as before.
+        short = "a short answer"
+        mgr, _, cache = _wrapper_mgr(make_mgr, budget=25_000, with_cache=True)
+        assert cache is not None
+        session = _set_upstream(mgr, _sdk_result(short))
         await mgr.call_tool("srv", "tool", {"a": 1})
         hit = await mgr.call_tool("srv", "tool", {"a": 1})
         assert session.call_tool.await_count == 1
         assert cache.stats()["total_entries"] == 1
-        summary = mgr.tracker.get_summary()
-        assert (summary["cache_misses"], summary["cache_unstorable"]) == (1, 0)
         assert isinstance(hit, CallToolResult)
-        assert len(hit.content[0].text) < len(_LONG_BODY)
-        assert hit.structured_content == {"result": _LONG_BODY}
+        assert hit.structured_content == {"result": short}
+
+    @pytest.mark.parametrize(
+        ("dispatched", "listings", "in_flight"),
+        [
+            (_CONSTRAINED_SCHEMA, [_SDK_WRAPPER_SCHEMA], False),
+            (None, [_SDK_WRAPPER_SCHEMA], False),
+            (_CONSTRAINED_SCHEMA, [_SDK_WRAPPER_SCHEMA], True),
+            (_SDK_WRAPPER_SCHEMA, [_CONSTRAINED_SCHEMA], True),
+            (_SDK_WRAPPER_SCHEMA, [_CONSTRAINED_SCHEMA, _SDK_WRAPPER_SCHEMA], False),
+            (_SDK_WRAPPER_SCHEMA, [_CONSTRAINED_SCHEMA, _SDK_WRAPPER_SCHEMA], True),
+        ],
+        ids=[
+            "gained-before-the-call",
+            "gained-from-no-schema",
+            "gained-in-flight",
+            "lost-in-flight",
+            "changed-and-restored",
+            "changed-and-restored-in-flight",
+        ],
+    )
+    async def test_a_tool_once_listed_under_another_schema_keeps_the_value(
+        self, make_mgr, dispatched, listings, in_flight
+    ):
+        # A client validates against whichever listing it holds, which may be
+        # any listing STM advertised, so a tool that any listing gave another
+        # schema keeps the upstream value: even once the SDK's schema is back,
+        # and whether the refreshes land before or during the call.
+        mgr, _, cache = _wrapper_mgr(make_mgr, schema=dispatched, budget=25_000, with_cache=True)
+        assert cache is not None
+        session = mgr._connections["srv"].session
+        session.list_tools = AsyncMock(side_effect=[_listing(s) for s in listings])
+
+        async def refresh_all() -> None:
+            for _ in listings:
+                await mgr._refresh_server_tools("srv")
+
+        async def answer(*_args, **_kwargs):
+            if in_flight:
+                await refresh_all()
+            return _sdk_result()
+
+        if not in_flight:
+            await refresh_all()
+        session.call_tool = AsyncMock(side_effect=answer)
+        res = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert session.list_tools.await_count == len(listings)
+        assert mgr._tool_output_schema("srv", "tool") == listings[-1]
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+        assert cache.stats()["total_entries"] == 0
+
+    async def test_a_refresh_that_keeps_the_sdk_schema_keeps_the_rewrite(self, make_mgr):
+        # The control for the test above: listings that only ever give the
+        # SDK's schema leave the rewrite on.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=25_000)
+        session = mgr._connections["srv"].session
+        session.list_tools = AsyncMock(return_value=_listing(_SDK_WRAPPER_SCHEMA))
+        await mgr._refresh_server_tools("srv")
+        session.call_tool = AsyncMock(return_value=_sdk_result())
+        res = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": res.content[0].text}
+
+    @pytest.mark.parametrize("path", ["connect", "reconnect"])
+    async def test_a_connect_or_reconnect_listing_is_recorded(self, make_mgr, path):
+        # The other two doors that install a listing: one that gives another
+        # schema keeps the value even after a refresh restores the SDK's.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=25_000)
+        cfg = mgr._connections["srv"].config
+        new_session = AsyncMock()
+        new_session.list_tools = AsyncMock(return_value=_listing(_SDK_WRAPPER_SCHEMA))
+
+        async def establish(_name, _cfg):
+            return new_session, None, _listing(_CONSTRAINED_SCHEMA).tools
+
+        mgr._establish_connection = establish  # type: ignore[method-assign]
+        async with contextlib.AsyncExitStack() as stack:
+            mgr._stack = stack
+            if path == "connect":
+                await mgr._connect_server("srv", cfg)
+            else:
+                await mgr._reconnect_server("srv", cfg)
+            assert mgr._connections["srv"].session is new_session
+            await mgr._refresh_server_tools("srv")
+            assert mgr._tool_output_schema("srv", "tool") == _SDK_WRAPPER_SCHEMA
+            new_session.call_tool = AsyncMock(return_value=_sdk_result())
+            res = await mgr.call_tool("srv", "tool", {"a": 1})
+            mgr._stack = None
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_the_record_outlives_stop(self, make_mgr):
+        # A client keeps the listing it was given across a stop()/start() of
+        # the manager, so the record does too.
+        mgr, _, _ = _wrapper_mgr(make_mgr, schema=_CONSTRAINED_SCHEMA, budget=25_000)
+        cfg = mgr._connections["srv"].config
+        await mgr.stop()
+        assert mgr._connections == {}
+        session = AsyncMock()
+        session.call_tool = AsyncMock(return_value=_sdk_result())
+        tools = _listing(_SDK_WRAPPER_SCHEMA).tools
+        mgr._connections["srv"] = UpstreamConnection(
+            name="srv", config=cfg, session=session, tools=tools
+        )
+        mgr._note_tool_listing(cfg.prefix, tools)
+        res = await mgr.call_tool("srv", "tool", {"a": 1})
+        assert isinstance(res, CallToolResult)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_the_record_follows_the_client_visible_name(self, make_mgr):
+        # ``test`` + ``a__b`` and ``test__a`` + ``b`` both reach the client as
+        # ``test__a__b``. A client holding the first tool's listing validates
+        # the second tool's result against it.
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=25_000)
+        cfg = mgr._connections["srv"].config
+        mgr._note_tool_listing(
+            cfg.prefix,
+            [SimpleNamespace(name="a__b", annotations=None, output_schema=_CONSTRAINED_SCHEMA)],
+        )
+        other_cfg = cfg.model_copy(update={"prefix": "test__a"})
+        session = AsyncMock()
+        session.call_tool = AsyncMock(return_value=_sdk_result())
+        tools = [SimpleNamespace(name="b", annotations=None, output_schema=_SDK_WRAPPER_SCHEMA)]
+        mgr._connections["other"] = UpstreamConnection(
+            name="other", config=other_cfg, session=session, tools=tools
+        )
+        mgr._note_tool_listing(other_cfg.prefix, tools)
+        assert not mgr._sdk_rewrite_allowed("other", "b")
+        assert mgr._sdk_rewrite_allowed("srv", "tool")
+
+    def test_past_the_cap_the_rewrite_is_off_for_every_tool(self, make_mgr, monkeypatch):
+        import memtomem_stm.proxy.manager as manager_mod
+
+        monkeypatch.setattr(manager_mod, "_SDK_SCHEMA_TAINT_CAP", 2)
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        prefix = mgr._connections["srv"].config.prefix
+        others = [SimpleNamespace(name=f"t{i}", output_schema=None) for i in range(2)]
+        mgr._note_tool_listing(prefix, others)
+        assert mgr._sdk_rewrite_allowed("srv", "tool")
+        # A name already recorded is not a new one, even at the cap.
+        mgr._note_tool_listing(prefix, others)
+        assert mgr._sdk_rewrite_allowed("srv", "tool")
+        mgr._note_tool_listing(prefix, [SimpleNamespace(name="t2", output_schema=None)])
+        assert mgr._sdk_schema_tainted == set()
+        assert not mgr._sdk_rewrite_allowed("srv", "tool")
 
     async def test_a_rewritten_response_drops_a_stale_row_when_cache_is_off(self, make_mgr):
         mgr, _, cache = _wrapper_mgr(make_mgr, with_cache=True)
