@@ -49,6 +49,65 @@ extension tokens such as `NaN`, `Infinity`, or `-Infinity`, STM maps those
 non-finite numeric values to `null` before any tier re-serializes the payload.
 Responses that already fit the budget still pass through unchanged.
 
+## The SDK's text copy in `structuredContent`
+
+The Python MCP SDK gives a tool annotated `-> str` an `outputSchema` that
+requires one string property, `result`, and sends
+`structuredContent: {"result": <the text>}` beside the text block. On `legacy`
+delivery, when a successful response meets the conditions below, STM puts the
+compressed text in that `result` too, so the client does not also receive the
+full body. STM keeps the wrapper and does not drop it, because a client that
+validates against the advertised `outputSchema` rejects a result with no
+`structuredContent`. The value is the compressed upstream text only. Surfaced
+memories and index notices stay in the text blocks.
+
+STM rewrites the value only when all of these hold:
+
+- the response has exactly one text block and no other blocks, and
+  `structuredContent` is exactly `{"result": <that text>}`, compared as the SDK
+  decoded them, before STM escapes lone surrogates;
+- the tool's `outputSchema` has the SDK's shape when STM assembles the
+  response: `type` `object`, `required` `["result"]`, `properties` holding
+  only `result`, which has `type` `string` and at most a `title`, and at most a
+  `title` beside those on the object (any string);
+- no tool listing that this STM proxy installed, at connect, reconnect or a
+  `tools/list_changed` refresh, gave a tool under the same client-visible name
+  (`<prefix>__<tool>`) a schema without that shape, or no schema. A client
+  validates against whichever listing it holds, which can be an older one, so
+  such a name keeps the upstream value for as long as the proxy runs (across
+  its internal stop and start, not across a new proxy), even after the SDK's
+  schema comes back or another upstream tool takes the name. Past 4,096 such
+  names the rewrite is off for every tool for as long as the proxy runs;
+- the compressed text is strictly shorter, in characters, than the text after
+  cleaning and `max_upstream_chars`. Equal or longer output keeps the upstream
+  value: a response compression returned whole, one that only cleaning or
+  `max_upstream_chars` shortened, or a progressive first chunk whose footer
+  makes it longer than the text. Fitting `max_result_chars` alone does not
+  decide it; a progressive response under the budget is still rewritten when
+  its first chunk is shorter than the text.
+
+STM cannot tell this copy apart from a tool that deliberately returns the same
+string in both fields under that schema. A per-tool `compression: none` turns
+this rewrite off for such a tool; cleaning and `max_upstream_chars` still apply
+to its text, and lone surrogates in `structuredContent` are still escaped.
+
+A response that carries this copy and whose text compression shortened is not
+stored in the response cache, whether its copy was rewritten or kept. A stored
+kept copy would hand the full body to a later call made after the tool gained
+the SDK's schema. A response that carries the copy but was not shortened is
+cached as before.
+
+The text is carried twice, in the text block and in `result`. The text budget
+applies to the text, and the size of the whole message on the wire is not
+bounded by it. Because the check counts characters, the serialized value can be
+larger in bytes than the original when the compressed text has more characters
+that JSON escapes or that take more bytes in UTF-8.
+
+Compression rewrites no other `structuredContent`; it still goes through the
+handling every response gets, such as escaping lone surrogates. On `structured`
+delivery a response that carries `structuredContent` takes the preservation
+path described under [Structured chunk delivery](#structured-chunk-delivery).
+
 ## Selective Compression (2-phase)
 
 **Phase 1** — STM parses the response into sections and returns a compact TOC:

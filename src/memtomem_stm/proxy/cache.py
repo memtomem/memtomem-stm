@@ -555,7 +555,10 @@ class CachedResponse(str):
 # keeping an empty text block when the cap is exactly full (#1541).
 # v10: text blocks that share annotations-only metadata are merged into one
 # annotated block and may be stored; they used to bypass the cache (#1120).
-_KEY_SCHEMA_VERSION = 10
+# v11: a response whose SDK text copy in ``structuredContent`` is rewritten to
+# the compressed text is no longer stored; a v10 row of such a response holds
+# the full upstream body in that copy and a hit would still serve it (#1756).
+_KEY_SCHEMA_VERSION = 11
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
 # sidecar key wrote the rows (see ``ProxyCache.initialize``).
