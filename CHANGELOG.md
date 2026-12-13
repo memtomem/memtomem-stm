@@ -11,6 +11,111 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-13
+
+### Upgrade notes
+
+- **Four retry and breaker fields no longer accept `inf`.** An upstream's
+  `reconnect_delay_seconds`, `max_reconnect_delay_seconds` and
+  `circuit_reset_seconds` must be finite, and a proxy config that sets one to
+  `inf` is handled like any other invalid config (a partial env override of
+  such an upstream can stop startup); an `inf` env value of any of
+  them, or of the environment-only `surfacing.circuit_reset_seconds`, stops
+  the MCP server from starting (#1736). The entry gives a finite replacement
+  for each use.
+- **The response cache is emptied once.** Its key schema moves from v9 to v11
+  (#1675, #1757), so the first successful open after the upgrade discards the
+  rows 0.8.0 cached; metrics and feedback are kept.
+- **Some responses reach the client in a different shape.** On `legacy`
+  delivery, a text-only response whose blocks are the SDK's own text blocks,
+  without retained extra fields, sharing the same annotations, with no block `_meta` and no
+  `structuredContent` or result-level `_meta`, now goes through the normal
+  pipeline as one annotated block (#1675, #1700). When compression shortens
+  the text of a tool using the Python MCP SDK's default string output,
+  `structuredContent.result` can now hold the compressed text instead of the
+  upstream text, and such a response is no longer cached; the entry lists the
+  conditions, and `compression: none` keeps the upstream text (#1757). A
+  custom surfacing engine that returns a plain `str` no longer has its memory
+  text split out of an annotated upstream block; return a `SurfacedText` to
+  keep the split (#1762).
+- **Surfacing queries built by heuristic extraction can differ.** A
+  free-text argument is cut at its earliest sentence end when that sentence
+  alone meets `min_query_tokens` (#1760), and a Windows path argument without
+  a space is split into its words (#1758); what a query retrieves, and for
+  some path arguments whether a query is made or flagged, can change; a
+  query the privacy check flags keeps its earlier form and is still skipped.
+- **More config paths are refused instead of being followed, created or
+  waited on.** In the `mms` commands that resolve the proxy config path
+  themselves, a path the OS cannot examine (#1707) or whose `..` it cannot
+  step through (#1738) now ends in `config_unreadable` with exit 1, where
+  `status`, `list` and `health` could exit 0 with `config_not_found` (`doctor`
+  fails its `config_file` check and `stats` reports the config as `invalid`;
+  `mms config validate` still reports a `..` after a missing component as a
+  missing file). Commands that write the proxy config refuse a path that is
+  one of the Claude Code config files STM can identify
+  (`config_path_is_claude_config`; #1724). Claude registration now checks
+  whether its target is the proxy config, and refuses when STM cannot tell
+  which file Claude Code reads; `eject --json` reports a target that is the
+  proxy config as a `plan` row `error`, dry runs included, and a malformed or
+  unresolvable `--to` as `invalid_target` with exit 2 (#1712). A fresh
+  `mms init` that finds, right before it saves, that `--config` now resolves
+  elsewhere or that a file has appeared there saves nothing and exits 1
+  (#1744). An interactive fresh `init` whose `--config` is `./.mcp.json` asks
+  for the client before it saves (#1732). `mms prune` lists a row whose writer
+  would edit the proxy config as `(manual)`; the entry says when a run with
+  only such rows now exits 0 (#1729). An MCP client entry whose `type` is a
+  truthy non-string is skipped with a note in the discovery of `init`,
+  `add --from-clients` and `prune`, and refused by `eject` (#1752).
+- **Non-regular files fail instead of blocking.** A FIFO at the prune backup
+  log (#1740), at the proxy config path in the CLI's reads (#1755), at an
+  `eject` target, or at a host target replaced after planning (#1721, #1725)
+  now fails the command or row, and a directory there reports the same
+  message text. At startup, a FIFO or
+  device at the config path contributes nothing to an env override's
+  completion, so fields the environment omits take their defaults or fail
+  validation (#1683). A lock file path that is not a regular file is refused
+  on every OS, including Linux, where a FIFO lock file used to work (#1694).
+- **Host sync and listing keep going where they aborted or deleted.**
+  `mms host sync --apply` keeps the entries of a host config it cannot read
+  or whose server collection is not an object, and `mms import` prints a
+  `not inspected` note for it; a Codex user config whose servers or
+  current-directory trust entry are malformed contributes no entries (#1697,
+  #1701). `mms host status` and `sync` skip an entry holding a lone surrogate
+  and report its registry match as `not_inspected` (#1677), and `mms list`
+  prints a config whose `origin.original` is nested very deeply (#1706).
+- **Shutdown and LTM waits are bounded.** When the LTM owner task is
+  cancelled before its first step, a waiting `start()` raises `LTM adapter
+  owner task stopped` and a search waiting on that start returns
+  `no_session` (#1754); `stop()` returns within 7s while a cancelled owner
+  still unwinds, and searches after it begins get `no_session` (#1708); a
+  caller of an upstream close or setup gets the owner's or unwind's outcome
+  instead of a stale `CancelledError` (#1737); a hot reload that finds the
+  file gone keeps the previous config (#1687). A timed-out or interrupted
+  `claude` / `codex` CLI call now also kills the CLI's process group on POSIX
+  where that is safe (#1710).
+- **Some stores and logs behave differently on edge cases.** With caching
+  disabled for a tool, a call whose index or extraction step failed now
+  removes the response-cache row an earlier positive TTL left (#1774). A
+  selection-log writer no longer rotates a log another writer just rotated
+  while it is still below `max_bytes` (#1690), and rotation leaves a non-regular file at the log path in place,
+  counting the event as a write error (#1682). A config change between the
+  startup load and the reload loader's start is now detected by the first
+  read (#1688), and a load whose opened file's state differs from the path's
+  is read again (#1711); settings read only at startup keep their values.
+- **Log, health and help output changes.** On the event loops STM runs,
+  reports that reach asyncio's exception handler move to the
+  `memtomem_stm.utils.loop_exceptions` logger, without the task `repr()`,
+  traceback or message (#1679). The feedback-store close at teardown runs on
+  a dedicated thread instead of the event loop, and its failures are logged
+  as summary lines without a traceback (#1705); a close failure that is not
+  an `Exception` no longer cuts the daemon's teardown short (#1734); failures
+  of abandoned feedback-store writes are logged without their message
+  (#1696). `stm_proxy_health` words its
+  startup-load warning as a fact about startup (#1709). `mms gateway status`
+  adds a provenance line and, under `--json`, `provenance_warnings` in enabled
+  bundle mode with a regular file at the bundle path (#1735); `mms add
+  --help` ends with examples (#1750).
+
 ### Added
 
 - `mms gateway status` now reports the Toolgraph bundle provenance advisory
@@ -35,7 +140,7 @@ changes inline only. See the deprecation policy in
   options and behavior are unchanged.
 - A response with two or more text blocks that all carry the same
   `annotations` and no block `_meta` is now joined and handled as one
-  annotated block (issue #1120), when the response is text-only, the tool is
+  annotated block (#1675, #1700, issue #1120), when the response is text-only, the tool is
   on `delivery_format: "legacy"`, and the result has no `structuredContent`
   or result-level `_meta`. Only `audience`, `priority` and `lastModified` may
   be present, equal in type and value after MCP SDK validation (the order of
@@ -55,8 +160,9 @@ changes inline only. See the deprecation policy in
   `stm_proxy_select_chunks` with `response_format: "structured"`) counts the
   annotations against the frame budget and can return `budget_exceeded`, as
   for a single annotated block; a legacy read returns the text. The response
-  cache key schema moves to v10, so rows cached by 0.8.0 (schema v9) are
-  purged once on the first successful open after the upgrade. See
+  cache key schema moved to v10 for this change, and the #1757 entry below
+  moves it to v11: rows cached by 0.8.0 (schema v9) are purged once on the
+  first successful open after the upgrade. See
   [Annotated text-block boundaries](docs/caching.md#annotated-text-block-boundaries).
 - An upstream's `reconnect_delay_seconds`, `max_reconnect_delay_seconds` and
   `circuit_reset_seconds`, and `surfacing.circuit_reset_seconds`, must now be
@@ -65,16 +171,23 @@ changes inline only. See the deprecation policy in
   `overall_deadline_seconds` without another attempt, a cap of `inf` retried
   as any cap at or above that deadline does, and a `circuit_reset_seconds` of
   `inf` kept a tripped breaker from ever probing again on a timer.
-  **Behavior change**: `inf` (in `stm_proxy.json`, `Infinity`) is refused for
-  these four fields and the config is handled like any other invalid one;
-  `nan` and `-inf` were already refused and now report `finite_number`.
-  `mms config validate` checks the file as written and fails on it. When the
+  **Behavior change**: `inf` is refused for these four fields and `nan` and
+  `-inf`, already refused, now report `finite_number`. The three upstream
+  fields live in `stm_proxy.json` (where `inf` is written `Infinity`) or its
+  `MEMTOMEM_STM_PROXY__*` overrides; `surfacing.circuit_reset_seconds` is set
+  only through the environment (a `surfacing` block in `stm_proxy.json` is
+  ignored). For an upstream field, the config is handled like any other
+  invalid one, and `mms config validate` checks the file as written and
+  fails on it. When the
   config with `MEMTOMEM_STM_PROXY__*` overrides applied still carries it, the
   file is not loaded: an upstream it alone defines is not started, while one
   that env overrides also name can still start, completed from its own file
-  entry when that entry is valid; a hot reload keeps the previous config, and
+  entry when that entry is valid (an entry carrying `inf` is not, so an
+  override that leaves a required field such as `prefix` to the file stops
+  startup); a hot reload keeps the previous config, and
   `mms tune` fails. A finite env override of the field makes the file load
-  again. An `inf` env value stops the MCP server from starting,
+  again. An `inf` env value of any of the four stops the MCP server from
+  starting,
   and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the daemon,
   while the hook passes tool output through unchanged. Replacements: for a cap
   of `inf`, keep `reconnect_delay_seconds` and set the cap to at least
@@ -85,12 +198,28 @@ changes inline only. See the deprecation policy in
   `surfacing.cooldown_seconds`, `cache_ttl_seconds` and `dedup_ttl_seconds`
   keep accepting `inf`, now documented as "no age limit" in
   [Surfacing configuration](docs/surfacing.md).
+- A proxy config path the OS cannot examine (a symlink loop, or a component
+  under a directory without search permission) is now reported as unreadable
+  by every `mms` command that resolves the path itself (#1707, issue #1654),
+  as the server's config load and `mms config validate` have done since 0.8.0
+  (#1647). These commands called `resolve()` and `exists()` on the path
+  outside any handler.
+  **Behavior change**: on Python 3.12 a symlink loop ended `status`, `list`,
+  `health`, `stats`, `tune`, `prune`, `eject`, `register` and `doctor` in a
+  `RuntimeError` traceback; on Python 3.13 and later these commands reported
+  the file as not found, and `add` went on to try to create it. They now exit
+  through the existing `config_unreadable` failure (the `--json` document for
+  `status`, `list`, `health`, `gateway status`, `gateway explain`, `tune`,
+  `prune`, `remove`, `eject` and `add`, and the setup document of `init` and
+  `register`; `project route` follows in the entry below); `doctor` fails its
+  `config_file` check and `stats` reports the config as `invalid`. A path the
+  OS can examine reads and writes the same file as before.
 - A config path with a `..` that the OS cannot step through is now
   unreadable in the `mms` commands that examine the proxy config file
-  themselves (issue #1719). Such a `..` follows a missing component or a
+  themselves (#1738, issue #1719). Such a `..` follows a missing component or a
   file, or sits in the target of a dangling symlink, as in
   `nope/../proxy.json` with `nope` absent. (A `..` after a directory without
-  search permission was already refused, since #1654.) The
+  search permission is refused by the entry above.) The
   server reads a `..` after a missing component as a missing file, while these
   commands dropped the `..` the way `resolve()` does and used the file next to
   it. **Behavior change**:
@@ -102,11 +231,15 @@ changes inline only. See the deprecation policy in
       `list`, `health`, `gateway status`, `gateway explain` and
       `project route` emit `config_unreadable` with that `path`. `init` and
       `register` emit it in their setup document's `config_path`.
-    - Before, the commands that write the config wrote that sibling, and
-      `init` created it when it was absent.
-  - `status`, `list`, `health`, `gateway status` and `gateway explain` report
-    the same failure, instead of the sibling's contents or, for `status` and
-    `list`, a `config_not_found` that named the sibling.
+    - Before, the commands that write the config, apart from `tune`, wrote
+      that sibling, and `init` created it when it was absent; `tune` read the
+      sibling and then stopped with `config_not_found` before applying
+      anything.
+  - `status`, `list` and `health` report the same failure and exit 1, instead
+    of output built from the sibling or a `config_not_found` that named the
+    sibling with exit 0. `gateway status` and `gateway explain` report it too, where
+    they checked the sibling but described the config read from the path as
+    given.
   - `doctor` fails its `config_file` check where it passed on the sibling,
     and `stats` reports the config as `invalid` where it reported `missing`
     because no sibling existed (with one, it already said `invalid`).
@@ -124,7 +257,7 @@ changes inline only. See the deprecation policy in
 - When the upstream text block carries metadata, the proxy now places the
   surfaced memories where the surfacing engine reports them with its result,
   instead of matching the response text at the end `injection_mode` names
-  (issue #1669). The built-in formatter returns a `SurfacedText`
+  (#1762, issue #1669). The built-in formatter returns a `SurfacedText`
   (`memtomem_stm.surfacing.surfaced_text`) whose value is the same text as
   before and whose `before` / `after` parts are the memory block; the built-in
   engine's output and block layout are unchanged.
@@ -139,22 +272,26 @@ changes inline only. See the deprecation policy in
 - With caching disabled for a tool (resolved cache TTL `0` or less), a call
   whose auto-index or extraction step failed, or whose background step had not
   finished, now deletes the response-cache row an earlier positive TTL left
-  for the same call (issue #1767). Before, that path skipped the delete that
+  for the same call (#1774, issue #1767). Before, that path skipped the delete that
   #541 added for responses the cache does not store, so the stale row could
   answer again once the TTL was made positive. Under a positive TTL nothing
   changes: such a response is still not stored and an existing row is kept.
+  **Behavior change**: with caching disabled for the tool, such a call removes
+  the earlier row, which then no longer answers once the TTL is made
+  positive.
 - On `legacy` delivery, when compression shortens the text of a tool using the
   Python MCP SDK's default string output, the response no longer carries the
   full upstream body in `structuredContent` beside the compressed text
-  (issue #1756). The SDK gives a tool annotated `-> str` a
+  (#1757, issue #1756). The SDK gives a tool annotated `-> str` a
   `structuredContent` of `{"result": <the text>}` and a matching
   `outputSchema`. STM now puts the compressed upstream text in that `result`,
   without surfaced memories or the index notice. The wrapper is kept because
   a client that validates against the advertised schema rejects a result
   without it. Only that exact shape and schema is rewritten, and only for a
   client-visible tool name that no listing the running proxy installed gave
-  another schema, because a client may validate against an older
-  listing; any other
+  another schema or no `outputSchema`, because a client may validate against
+  an older listing; once more than 4,096 tool names have been listed that
+  way, the rewrite is off for every tool until the proxy restarts. Any other
   `structuredContent` is forwarded as before
   ([rule](docs/compression.md#the-sdks-text-copy-in-structuredcontent)).
   Not changed: on `delivery_format: "structured"` such a response still takes
@@ -208,7 +345,7 @@ changes inline only. See the deprecation policy in
 
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
-  signalled shutdown that cancels the server's tasks (issue #1720). The
+  signalled shutdown that cancels the server's tasks (#1754, issue #1720). The
   requests queued for that owner now fail with `LTM adapter owner task
   stopped`, whether or not `stop()` or another request follows; a replacement
   owner no longer runs them. A lazy start failed this way does not use up the
@@ -222,17 +359,21 @@ changes inline only. See the deprecation policy in
 - Discovery of servers already registered in MCP clients (`mms init`,
   `mms add --from-clients`, `mms prune`) no longer crashes with an
   `AttributeError` traceback when a scanned entry has a truthy `type` that is
-  not a string, such as `"type": 1` or `"type": true` (issue #1267). That
+  not a string, such as `"type": 1` or `"type": true` (#1752, issue #1267). That
   entry is now skipped with a `Note:` on stderr naming it, and the other
   entries are scanned as usual. A `type` that is omitted, `null`, `0`,
   `false`, `""`, `[]` or `{}` still reads as no type, as before. `mms eject`
   crashed the same way when the server's saved `origin.original` or the
   target's same-name entry carried such a `type`; it now refuses that server,
   even with `--force`, and keeps it in the proxy config.
+  **Behavior change**: discovery prints a `Note:` on stderr for such an entry
+  where it ended in a traceback, and `mms eject` reports such a server as a
+  plan error, dry runs included; a dry run, a plan of only such errors, or a
+  completed run that contains one exits 1.
 
 - A fresh `mms init` now checks `--config` again right before it saves, after
-  the prompts and the validation probe that come before the save (issue
-  #1733). It used to check the path only at the start, so a `--config`
+  the prompts and the validation probe that come before the save (#1744,
+  issue #1733). It used to check the path only at the start, so a `--config`
   symlink retargeted while such a prompt was open had the save follow it, and
   a file created at the path in that time, an upstream probe's own included,
   was replaced with exit 0. With `--prune-originals`, the write that records
@@ -263,7 +404,7 @@ changes inline only. See the deprecation policy in
   `prune`, `mms tune`'s own read and `mms project route --apply`'s backup
   read) or `mms doctor`'s config JSON
   check, and a FIFO at `.mcp.json` no longer blocks the "Kept existing
-  registration" refresh hint (issue #1753). These three reads used a plain
+  registration" refresh hint (#1755, issue #1753). These three reads used a plain
   read, which waited for a writer that never came; they now refuse anything
   but a regular file, as the server's own config load does.
   **Behavior change**: a FIFO, device or directory that reaches the config
@@ -279,17 +420,23 @@ changes inline only. See the deprecation policy in
   which client to register before it saves the proxy config, and choosing
   "Generate .mcp.json" while that still holds is refused before `init` writes
   either file, so a plain rerun is not met by a config `init` itself saved
-  (issue #1714).
+  (#1732, issue #1714).
   The prompt comes after the validate confirm and the probe, so scripted
   answers are read in the same order as before; "Saving config anyway" after
   a failed probe is printed only once the choice lets the save go ahead. When
   `./.mcp.json` is not proven to be the proxy config (including an alias only
   a save could reveal), and under `--json`, nothing changes.
+  **Behavior change**: for an interactive fresh `init` with no preselected
+  client whose `--config` is proven to be `./.mcp.json`, the client prompt
+  now comes before the save, and choosing "Generate .mcp.json" (or stdin ending at that prompt)
+  leaves no proxy config where 0.8.0 had already saved one.
 - `mms prune` and import-time `--prune` no longer plan a row whose writer
-  would edit the proxy config (issue #1715). A Claude Desktop config or
-  project `.mcp.json` that is the file `--config` names was listed as a
-  removal by `--dry-run` and the confirm prompt, and the real run then refused
-  it as a failed row. Such a row, one for which STM cannot tell, and a project
+  would edit the proxy config (#1729, issue #1715). In 0.8.0 a Claude Desktop
+  config that is the file `--config` names was listed as a removal by
+  `--dry-run` and the confirm prompt, and the real run then refused it as a
+  failed row; a project `.mcp.json` that is that file had no such check, and
+  the run removed the entry from it with `claude mcp remove` (the #1712 entry
+  below refuses that write). Such a row, one for which STM cannot tell, and a project
   `.mcp.json` row with an unreadable current directory are now listed as
   `(manual)` (in `manual` under `--json`) with the step to take, decided once
   when the plan is made: a host config retargeted afterwards does not change
@@ -297,9 +444,10 @@ changes inline only. See the deprecation policy in
   planning is still refused, as a failed row. **Behavior change**: such a row
   is no longer in `planned` or `failed`, and the confirm prompt marks it
   `(manual, not removed)`. A standalone `prune` whose rows are all of this
-  kind exits 0 with `ok: true`, where it exited 1 after consent, and in text
+  kind exits 0 with `ok: true`, where a Claude Desktop row exited 1 after
+  consent, and in text
   mode asks no confirmation (`--json` still needs `--yes` or `--dry-run`); a
-  run mixing one with writable rows exits 0 when those succeed. The #1716
+  run mixing one with writable rows exits 0 when those succeed. The #1724
   exception below still applies. An import whose only prunable rows are of
   this kind prints the "still registered" note instead of the "could not
   remove" warning, and `add` and `init` exit codes do not change. The
@@ -307,11 +455,13 @@ changes inline only. See the deprecation policy in
   step for each:", a held row there is named with its server and source, and a
   run with nothing to remove says to follow the step for each `(manual)` row.
   When the proxy config is one of Claude Code's own config files, a real
-  `prune` with such a row is still refused as a whole (#1716), and `--dry-run`
-  now lists the row as manual instead of planned.
+  `prune` with such a row is now refused as a whole with
+  `config_path_is_claude_config` (the #1724 entry below; in 0.8.0 a Claude Code
+  row could reach `claude mcp remove`), and `--dry-run` lists the row as
+  manual instead of planned.
 
 - `mms eject` and `mms prune` no longer block forever when their host target
-  is replaced by a FIFO after planning (issue #1722). The `.mcp.json` and
+  is replaced by a FIFO after planning (#1725, issue #1722). The `.mcp.json` and
   Claude Desktop writer that `eject` uses, and the Claude Desktop remover
   that `prune` and `--prune` use, read the target with a plain read, which
   waits for a writer that never comes; a FIFO swapped in while the
@@ -322,29 +472,31 @@ changes inline only. See the deprecation policy in
   a regular file` instead of blocking, and a directory there reports that same
   text, where it was `read error: [Errno 21] Is a directory: '<path>'` on
   macOS; the failure row's manual hint still names the target file. A FIFO
-  already there during `eject` planning keeps the existing `cannot read
-  target config` refusal, and a Claude Desktop config that discovery cannot
+  already there during `eject` planning gets the `cannot read target config`
+  refusal of the #1721 entry below, and a Claude Desktop config that discovery cannot
   read produces no `prune` row.
 - A proxy-config write to a file Claude Code reads its config from is now
-  refused (issue #1716). `--config` could name Claude Code's
+  refused (#1724, issue #1716). `--config` could name Claude Code's
   `.claude.json`, `.claude-custom-oauth.json` or legacy `.config.json`;
   `mms init --client claude --config ~/.claude/.config.json` created the
-  file, which Claude Code then takes as its legacy config, and refused the
-  registration afterwards while saying "nothing was written", and `mms add`
-  wrote it with exit 0. Every command that writes the proxy config now
-  refuses such a path before that write and before any validation probe,
+  file, which Claude Code then takes as its legacy config, and went on to the
+  Claude registration, and `mms add` wrote it with exit 0. Every command
+  that writes the proxy config now refuses a path that is one of the Claude
+  Code config files STM can identify before that write and before any validation probe,
   host change in `prune` or `eject`, prune backup-log entry, or `tune
   --apply` / `project route --apply` backup slot (`--json` code
   `config_path_is_claude_config`). The comparison is the one the host-write
   refusals use, so symlinks and hard links count, and a case it cannot decide
-  is refused.
+  is refused. A candidate STM cannot identify, as with an unusable
+  `CLAUDE_CONFIG_DIR`, is not checked.
   **Behavior change**: a command that accepted such a `--config` now refuses
   to write it, including Claude Code's existing `~/.claude.json` used as the
-  proxy config; move the proxy config to another path. `init --client
-  claude --config ~/.claude.json` now reports `config_path_is_claude_config`
-  instead of the registration refusal.
+  proxy config; move the proxy config to another path. A fresh `init` whose
+  `--config` names such a file that does not exist yet now reports
+  `config_path_is_claude_config` before it writes anything; when the file
+  exists, `init` stops at its existing-config check, as in 0.8.0.
 - `mms eject` no longer blocks forever reading a target host config that is
-  a FIFO (issue #1703). The no-clobber pre-check and the verify after the
+  a FIFO (#1721, issue #1703). The no-clobber pre-check and the verify after the
   host write, which read Claude Code's config, the Claude Desktop config or
   the recorded `.mcp.json`, previously used a plain read, which waits for a
   writer that never comes. Both reads now refuse anything but a regular
@@ -355,7 +507,7 @@ changes inline only. See the deprecation policy in
   instead of waiting; a directory at the target is reported as `(OSError)`,
   where it was `(IsADirectoryError)` on macOS.
 - Stopping the LTM adapter no longer waits without limit for an owner task
-  that keeps unwinding after it is cancelled (issue #1612). `stop()` waited
+  that keeps unwinding after it is cancelled (#1708, issue #1612). `stop()` waited
   5s, cancelled the owner, and then waited for it to finish however long
   that took, so an MCP client exit that kept joining after the cancel held
   the shutdown, and the daemon's leaked-child sweep after it, until the
@@ -374,12 +526,12 @@ changes inline only. See the deprecation policy in
   warning that a search after `stop()` used to log; one already holding the
   session keeps it until the close.
 - The feedback store's close at teardown now runs at most once, and its
-  failure is reported (issue #1695). A close still running when
+  failure is reported (#1705, issue #1695). A close still running when
   teardown's wait ran out, or one that raised `TimeoutError` itself, was run a
   second time on a background thread. A teardown whose task was cancelled left
   a later close failure unretrieved, and on Python 3.14 a late failure reached
   the event loop's exception handler — also for an abandoned feedback-store
-  write, which the #1678 entry left open. Two overlapping teardowns could drop
+  write, which the #1696 entry left open. Two overlapping teardowns could drop
   each other's queued close and leave the store open, or retire a worker that a
   later write had started. The close now runs on one dedicated thread while it
   holds a slot on the worker: once that slot is reached, the close comes after
@@ -399,7 +551,7 @@ changes inline only. See the deprecation policy in
 - A feedback-store close at teardown that fails in time with a
   `BaseException` that is not an `Exception` — a group that mixes a
   cancellation with a real failure, for one — no longer cuts the teardown
-  short (issue #1713). It was raised to both teardown paths, which catch only
+  short (#1734, issue #1713). It was raised to both teardown paths, which catch only
   `Exception`: it escaped them unlogged as a summary, and the daemon skipped
   stopping its LTM adapter and removing its handshake file. It came from the
   close's own thread, not from a cancellation of the teardown, so it is now
@@ -407,9 +559,11 @@ changes inline only. See the deprecation policy in
   goes on. A close that fails in time with an `Exception` is still raised to
   the teardown, and a cancellation of the teardown while it waits for the
   close still propagates.
+  **Behavior change**: such a failure is logged as that summary line, and the
+  daemon goes on to stop its LTM adapter and remove its handshake file.
 - A host write the `claude` CLI makes is now refused when its file is the
-  proxy config, as the writes STM makes itself have been since 0.8.0 (issue
-  #1648). `prune` (also `add --from-clients --prune` and `init
+  proxy config, as the writes STM makes itself have been since 0.8.0 (#1712,
+  issue #1648). `prune` (also `add --from-clients --prune` and `init
   --prune-originals`) ran `claude mcp remove` on a Claude Code user, project
   or `.mcp.json` row whose file was the proxy config, and Claude registration
   (`init`, `init --resume` and `register` with `--client claude`) ran `claude
@@ -432,7 +586,7 @@ changes inline only. See the deprecation policy in
   a `.mcp.json` row whose file is the proxy config, or that STM cannot tell
   apart from it, says to give the two separate files and then prune instead
   of printing `claude mcp remove <name> -s project`, and rests on a single
-  lookup of the working directory (issue #1717).
+  lookup of the working directory (#1723, issue #1717).
   **Behavior change**: Claude registration now refuses, before it runs `claude
   mcp get`, `remove` or `add`, when STM cannot tell which file Claude Code
   reads its config from (`CLAUDE_CODE_CUSTOM_OAUTH_URL` set, a legacy
@@ -444,7 +598,7 @@ changes inline only. See the deprecation policy in
   is now a result document with `"error": "invalid_target"` and exit 2.
 - An upstream whose `origin.original` (the host entry an import recorded) is
   nested very deeply no longer ends `mms list` in a traceback, nor the
-  server's startup copy of its config for daemon discovery (issue #1621).
+  server's startup copy of its config for daemon discovery (#1706, issue #1621).
   `original` is free-form, so any depth validates.
   `mms list` and `mms list --json` dumped the validated entries for the table
   and failed with `ValueError: Maximum serialization depth exceeded` and an
@@ -461,9 +615,11 @@ changes inline only. See the deprecation policy in
   a very long variable name with an `_env_file=` argument, and its debug
   logging under `PYDANTIC_SETTINGS_DEBUG=1`, which no `mms` command or the
   server passes or sets.
+  **Behavior change**: `mms list` and `mms list --json` print the list for
+  such a config where they ended in a traceback with an empty stdout.
 - `stm_proxy_health` no longer says the server is "running env/default
   config" after the hot-reload loader has adopted a valid proxy config file
-  (issue #1691). The startup load error is still shown, now as a fact about
+  (#1709, issue #1691). The startup load error is still shown, now as a fact about
   startup: `proxy config file could not be loaded at startup, and no valid
   file has been loaded since: <error>`, or, once a reload has adopted a valid
   file, `...; a valid file has been loaded since, but settings read only at
@@ -472,21 +628,27 @@ changes inline only. See the deprecation policy in
   tool-graph status check already makes; with none, the state the last config
   read left. A file that breaks again after a valid reload is still not
   reported here.
+  **Behavior change**: the health warning about the startup load reads as
+  quoted above instead of `running env/default config`.
 - Two feedback-store failures that nobody awaits are now logged with the
-  summary other STM errors show instead of the exception's message (issue
-  #1678). A write the caller stopped waiting for logged its exception's
+  summary other STM errors show instead of the exception's message (#1696,
+  issue #1678). A write the caller stopped waiting for logged its exception's
   message at DEBUG, and a failure callback that raised an `Exception` logged
   its traceback; both are now summary lines on `memtomem_stm.surfacing.store_io`. A store
   close that teardown handed to a background thread, because the worker was
   still busy, let its failure escape to `threading.excepthook`, whose default
   prints the traceback with every message in it to stderr regardless of STM's
   log settings; it is now a WARNING with the summary. A message can quote what
-  the failing statement carried. Not covered: on Python 3.14, a write
-  abandoned on an event loop STM does not own can still be reported by that
-  loop's own exception handler.
+  the failing statement carried. On Python 3.14 a write abandoned on an
+  event loop STM does not own could still be reported by that loop's own
+  exception handler; the #1705 entry above closes that.
+  **Behavior change**: these failures are logged as summary lines on
+  `memtomem_stm.surfacing.store_io` without the exception's message or
+  traceback, and a background
+  close failure no longer reaches `threading.excepthook`.
 - A lock file path that holds something other than a regular file (a FIFO, a
   device, a directory) is refused when it is opened, instead of being locked
-  or read as held (#1673). On macOS `flock` fails on a FIFO, which every
+  or read as held (#1694, issue #1673). On macOS `flock` fails on a FIFO, which every
   caller except the existing-file daemon probe took for a lock someone else
   held: the selection-log writer deferred
   rotation forever without a word, the daemon reported "another daemon already
@@ -506,7 +668,9 @@ changes inline only. See the deprecation policy in
   stale decision could rotate the fresh log the other writer had left: with
   `max_backups: 0` that removed a record whose write had already been reported
   as succeeding, and with every backup slot full it evicted the oldest backup a
-  rotation early. The size is now read again under the lock (#1681).
+  rotation early. The size is now read again under the lock (#1690, issue #1681).
+  **Behavior change**: such a writer appends to the fresh log instead of
+  rotating it.
 - A config hot reload that finds the file gone while loading it no longer replaces the running
   config with env/default settings (issue #1653). If the file disappeared between the reload's
   change check and the load's own check that the file exists (a symlink briefly removed, a
@@ -516,7 +680,7 @@ changes inline only. See the deprecation policy in
   **Behavior change**: in that window the proxy keeps the previous config instead of switching
   to env/default settings.
 - `mms host sync --apply` no longer deletes the registry entries imported from a
-  Cursor, Codex or Claude Desktop config that exists but cannot be read (part of
+  Cursor, Codex or Claude Desktop config that exists but cannot be read (#1697, part of
   issue #1680). The scan read such a file as an empty one. It now reports the
   source as not inspected (new reason `host_config_unreadable`) and keeps the
   entry and its baseline, with or without `--force`. This covers a file that is
@@ -538,7 +702,7 @@ changes inline only. See the deprecation policy in
   Claude Code's global config (`~/.claude.json`, user scope or the current
   project's entry) or from `<cwd>/.mcp.json` when that source's `mcpServers` is
   present but not an object (`[]`, a number, `null`), or, for the project
-  entry, when `projects` or the entry itself is not one (issue #1698). The
+  entry, when `projects` or the entry itself is not one (#1701, issue #1698). The
   scan read such a section as empty. It now reports that one source as not
   inspected, with the existing reasons `unreadable` and `mcp_json_unreadable`,
   and keeps the entry and its baseline, with or without `--force`. An empty
@@ -548,14 +712,14 @@ changes inline only. See the deprecation policy in
   already did a directory, instead of waiting for a writer. Not covered: the
   `claude` CLI that some of these commands run (for example
   `claude plugin list --json`, or `claude mcp get` / `add` in `mms init`) reads
-  the same file; its call times out, and the timed-out `claude` process was
-  seen to stay alive, blocked on the FIFO.
+  the same file, and its call times out; the entry for #1710 below covers the
+  process that timeout used to leave behind.
   **Behavior change**: `mms import` prints a `not inspected` note for such a
   source, and the text of those two reasons now also names a malformed server
   section.
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
-  JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (part of
+  JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (#1677, part of
   issue #1349). They skip that entry with the same stderr note as `mms import`,
   which names the field and never the value. A registry entry the scan matches
   to it is reported `not_inspected` (reason `unencodable_entry`, or the skipped
@@ -563,6 +727,9 @@ changes inline only. See the deprecation policy in
   `sync --apply` neither removes it nor re-stamps or backfills its baseline from
   another host. An unregistered name whose first definition is skipped is not
   added from a later host.
+  **Behavior change**: such a host config no longer aborts the command; the
+  entry is skipped with a stderr note and a matching registry entry is
+  reported as `not_inspected` and kept.
 - Selection-log rotation checks the file at `selection_telemetry.path` under
   its lock, and moves nothing when it is not a regular file or cannot be
   checked. A FIFO that replaced the log after the size check was renamed into
@@ -572,11 +739,13 @@ changes inline only. See the deprecation policy in
   refused and counted as a write error. A symlink to a regular log still
   rotates; one to a missing file is no longer moved, and the append creates its
   target where it can. A file swapped in after the check may still be renamed or
-  unlinked (#1673).
+  unlinked (#1682, issue #1673).
+  **Behavior change**: a non-regular file at the log path is left in place and
+  the event is counted as a write error instead of written.
 - A change to the proxy config file after the server's startup load but before
   the hot-reload loader is built is now seen by the first read, as a change
   made after startup is, instead of being ignored until the file changes again
-  (#1652). The loader recorded the file's modification time and identity as
+  (#1688, issue #1652). The loader recorded the file's modification time and identity as
   they were when it was built, next to the config loaded earlier, so an edit, a
   symlink retargeted to a file with the same modification time, a file created
   after a start without one, or an invalid file rewritten in that window left
@@ -585,12 +754,15 @@ changes inline only. See the deprecation policy in
   before the load, or as not loaded when the two differ. Change detection is
   unchanged: a change that leaves both the modification time and the identity
   as they were is not seen; one made and undone within the load itself is
-  covered by the entry for #1692 below. A file whose own `config_path` names
+  covered by the entry for #1711 below. A file whose own `config_path` names
   another path keeps the old behavior.
+  **Behavior change**: the first config read after startup detects such a
+  change and reloads the file, instead of waiting for the next change; as
+  with any reload, settings read only at startup keep their startup values.
 - A proxy config file that changes while it is being loaded and is back as it
   was by the time the load returns — a symlink retargeted and retargeted back,
   or an edit already made when the file is opened and undone afterwards — no
-  longer leaves the server on the content that was read (#1692). Every check
+  longer leaves the server on the content that was read (#1711, issue #1692). Every check
   of the path around such a load described the original file, so the loaded
   config was recorded as current next to content read from the other one — at
   startup and on any hot reload — until the file changed again. The load now
@@ -602,9 +774,12 @@ changes inline only. See the deprecation policy in
   when they are taken — an edit that keeps the modification time, or one made
   after the opened file's state was taken and undone, modification time
   included, before the path is checked again.
+  **Behavior change**: when the opened file's state differs from the path's,
+  the next config read loads the file again instead of keeping the content
+  that was read.
 - A failure that reaches asyncio's exception handler is now logged without its
   text on the event loops STM runs: the stdio MCP server's, the daemon's and
-  the standalone hook's (issue #1663). asyncio's own handler put the `repr()` of
+  the standalone hook's (#1679, issue #1663). asyncio's own handler put the `repr()` of
   the failed task or future in the log message, and a task's repr ends in
   `exception=<the exception's repr>`. That is how an upstream error's text — a
   URL query, an argument, part of a header — could reach the log even though
@@ -629,7 +804,7 @@ changes inline only. See the deprecation policy in
 - With a `MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__<NAME>__*` variable set, a FIFO
   with no writer at the proxy config path no longer blocks startup. The settings
   parse reads the file once more on its own to complete that server, and 0.8.0
-  left that read as it was (issue #1651).
+  left that read as it was (#1683, issue #1651).
   **Behavior change**: that read now refuses a FIFO or device already at the
   path before opening it, and such a path contributes nothing to the override.
   Unless another settings source supplies them, fields the environment omits
@@ -638,6 +813,40 @@ changes inline only. See the deprecation policy in
   supply the omitted fields, when the combined entry validated, and is now
   refused: with no other source, a `COMMAND`-only override fails validation,
   and one that sets `PREFIX` gets defaults instead of the FIFO's values.
+- A `claude` or `codex` CLI call that `mms` makes (`claude mcp get`, `add`,
+  `add-json` and `remove`, `claude plugin list --json`, and `codex mcp get`,
+  `add`, `remove` and `list --json`) and that times out or is interrupted now
+  also kills the CLI's process group on POSIX where that is safe, so a
+  launcher's worker no longer stays running (#1710, issue #1704). The 5s timeout killed only the process
+  `mms` started; the `claude` that Volta installs is a launcher, and the
+  process doing the work stayed alive with PPID 1, still blocked on what
+  stopped it (a FIFO `~/.claude.json` in the report). On POSIX, with
+  `SIGCHLD` at its default disposition, the CLI now leads its own session and
+  a timeout or an interrupt sends `SIGKILL` to that process group while the
+  started process is still unreaped (so its pid cannot have been reused); if
+  the group cannot be signalled, only the started process is killed. A
+  descendant that left the group is not reached. With `SIGCHLD` ignored or
+  handled, and on Windows, only the started process is killed, as before.
+  **Behavior change**: on POSIX with `SIGCHLD` at its default, such a timeout
+  or interrupt also kills the processes in the CLI's group, as long as the
+  started process has not been reaped yet.
+- The documentation no longer claims more than the code does (Documentation
+  only):
+  - The README's opening states what the proxy combines and where its reach
+    ends: only servers registered with STM, one stdio process per client, and
+    a host's built-in tools bypass it. It no longer promises outcomes nothing
+    measures or a "substantial" reduction with no workload-wide estimate
+    behind it. The README is also the PyPI description (#1765).
+  - The configuration and environment-variable docs state when an env
+    override of one field of a file-declared upstream is completed from the
+    file, with two measured cases where it is not (#1726, issue #1603).
+  - The `--json` contract no longer says a `mms tune --json` preview can meet
+    a config lock failure; only the rejected `tune --json --apply` can, as a
+    plain `Error:` line with exit 1 (#1730, issue #1605).
+  - `docs/reference/cli-gateway.md` says that naming the publish target adds
+    no probe of its own, instead of saying that the bundle path is never
+    checked outside `strict`: Click checks an explicit `--bundle` while it
+    parses the command line (#1731, issue #1623).
 - The Toolgraph policy gateway guide's walkthrough follows the layout Toolgraph's
   quickstart creates: it registers the quickstart's own fixture and compiles with
   the installed `toolgraph` from `toolgraph-quickstart`, instead of assuming a
@@ -645,7 +854,7 @@ changes inline only. See the deprecation policy in
 - Closing an upstream connection, and the setup path whose transport cancels
   the connection's owner, now tell the caller's own cancellation from the
   owner's or unwind's by where it arrives, not by the caller's `cancelling()`
-  count (issue #1570). The wait no longer uses `asyncio.shield()`, whose
+  count (#1737, issue #1570). The wait no longer uses `asyncio.shield()`, whose
   `CancelledError` is the same in both cases. A count says how many
   cancellation requests are outstanding, and it misread two callers.
   **Behavior change**: a caller whose count is still set from a cancellation it
