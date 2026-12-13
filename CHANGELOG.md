@@ -136,6 +136,33 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- On `legacy` delivery, when compression shortens the text of a tool using the
+  Python MCP SDK's default string output, the response no longer carries the
+  full upstream body in `structuredContent` beside the compressed text
+  (issue #1756). The SDK gives a tool annotated `-> str` a
+  `structuredContent` of `{"result": <the text>}` and a matching
+  `outputSchema`. STM now puts the compressed upstream text in that `result`,
+  without surfaced memories or the index notice. The wrapper is kept because
+  a client that validates against the advertised schema rejects a result
+  without it. Only that exact shape and schema is rewritten, and only for a
+  client-visible tool name that no listing the running proxy installed gave
+  another schema, because a client may validate against an older
+  listing; any other
+  `structuredContent` is forwarded as before
+  ([rule](docs/compression.md#the-sdks-text-copy-in-structuredcontent)).
+  Not changed: on `delivery_format: "structured"` such a response still takes
+  the preservation path, with `structuredContent` changed only by the existing
+  lone-surrogate escaping.
+  **Behavior change**: for such a tool, `structuredContent.result` holds the
+  compressed text instead of the upstream text, and a response carrying the
+  SDK's copy of a text that compression shortened is not stored in the
+  response cache, whether the copy was rewritten or kept. The response cache
+  schema moves to v11,
+  so the first successful response-cache open after upgrading discards
+  response-cache rows (metrics and feedback are kept). A tool whose client needs the upstream text in
+  `result` keeps it with `compression: none`, which turns the rewrite off
+  (lone surrogates in `structuredContent` are still escaped, as before).
+
 - During heuristic query extraction (no template, no `_context_query`), the
   surfacing query now keeps the earliest sentence of a free-text argument or
   a native tool's `description` (#1760, issue #1749). The cut tried `. ` before
@@ -145,10 +172,32 @@ changes inline only. See the deprecation policy in
   kept. The cut's `"\n"` delimiter, which could never match, is gone.
   **Behavior change**: such query text is shorter (`Run the tests! Then
   deploy it. Done.` → `Run the tests!`, was `Run the tests! Then deploy it.`).
-  Extraction returns a query for exactly the same calls as before, and a call
+  The cut alone changes no call's eligibility: extraction returns a query for
+  exactly the same calls as with the earlier cut (the Windows path change
+  below does change eligibility for some path arguments), and a call
   the sensitive-query check refused before is still refused. What the shorter
   text retrieves, and how the relevance gate's cooldown compares it with
   recent queries, can differ.
+
+- The surfacing query built from a proxied tool's Windows path argument now
+  holds the path's words: `C:\src\auth\jwt_handler.py` gives
+  `src auth jwt handler py`, as `/src/auth/jwt_handler.py` always did, where
+  it used to give `C:\src\auth\jwt handler py` (#1758, issue #1748). The path
+  tokenizer now splits on `\` and drops a leading drive prefix followed by a
+  separator (`C:\`, `C:/`). A query that the privacy check flags today is
+  returned unchanged, so it is still skipped as `sensitive_query`, even where
+  the split form alone would not be flagged. Together with the earliest
+  sentence cut above, the query is also checked with the earlier cut, the
+  earlier path form, or both, so a call that either change alone would leave
+  refused is still refused.
+  **Behavior change**: the query for such an argument can differ, and with
+  it whether a query is made or flagged. With `read_file` and the default
+  `min_query_tokens`, `C:\a\b` no longer yields a query (single-character
+  segments are dropped); a split path can clear the floor without the
+  tool-name padding; `C:\BEGIN\RSA\PRIVATE\KEY.txt` is now flagged and
+  skipped. The path tokenizer also splits a POSIX filename on a literal `\`:
+  `/src/a\b` contributes only `src` to the query (a path with a space still
+  takes the free-text branch and keeps its `\`).
 
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a
