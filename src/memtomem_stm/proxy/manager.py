@@ -1407,6 +1407,18 @@ class ProxyManager:
         # are rebound only when this revision changes, avoiding O(catalog)
         # contract hashing on every tools/call hot path.
         self._tool_catalog_revision: int = 0
+        # Client-visible tool names (``<prefix>__<tool>``) that some listing
+        # this manager installed gave an ``outputSchema`` other than the SDK's
+        # ``-> str`` one (#1756). A client may validate against any listing it
+        # was given, for as long as it keeps it, and it knows a tool only by
+        # that name, so a name in this set never has its text copy rewritten
+        # again, whichever upstream tool later answers to it. Kept for this
+        # manager's lifetime, across its stop()/start() cycles: a client's
+        # cached listing outlives them. A new manager starts empty. Bounded: past the cap the rewrite is turned off for every
+        # tool instead (``_sdk_rewrite_disabled``), which keeps every recorded
+        # restriction in force without growing.
+        self._sdk_schema_tainted: set[str] = set()
+        self._sdk_rewrite_disabled = False
         self._toolgraph_bound_catalog_revision: int | None = None
         # The config values the current bind read (#1586): the catalog revision
         # alone missed a live ``server_name_map`` or ``risk_penalty_scale`` edit.
@@ -3048,6 +3060,7 @@ class ProxyManager:
             nonconforming_tools=nonconforming,
         )
         self._tool_catalog_revision += 1
+        self._note_tool_listing(cfg.prefix, tools)
         # A successful connect clears any prior startup-failure record (#580).
         self._failed_servers.pop(name, None)
         logger.info("Connected to '%s' (%s tools discovered)", name, len(tools))
@@ -3294,6 +3307,8 @@ class ProxyManager:
             conn.tools = tools
             conn.nonconforming_tools = nonconforming
             self._tool_catalog_revision += 1
+            # The connect-time prefix, which the swap below carries forward.
+            self._note_tool_listing(conn.config.prefix, tools)
             # ``prefix`` composes the client-visible tool name, which is the
             # handle registration ownership is keyed on (#891/#908) and which
             # the hot-reload contract promises is restart-only. Now that a
@@ -3468,6 +3483,7 @@ class ProxyManager:
         conn.tools = new_tools
         conn.nonconforming_tools = nonconforming
         self._tool_catalog_revision += 1
+        self._note_tool_listing(conn.config.prefix, new_tools)
         stale = [
             t
             for t in sorted(all_names)
@@ -8124,6 +8140,55 @@ class ProxyManager:
                 return getattr(t, "annotations", None)
         return None
 
+    def _note_tool_listing(self, prefix: str, tools: Iterable[Any]) -> None:
+        """Record each listed tool whose ``outputSchema`` is not the SDK's (#1756).
+
+        Called wherever ``conn.tools`` is replaced (connect, reconnect,
+        ``tools/list_changed``), in the same synchronous step, so no call can
+        read the new listing before its taint is recorded. ``prefix`` is the
+        connection's restart-only prefix, which composes the client's name.
+        """
+        if self._sdk_rewrite_disabled:
+            return
+        for t in tools:
+            name = getattr(t, "name", None)
+            if name is None or _is_sdk_text_wrapper_schema(getattr(t, "output_schema", None)):
+                continue
+            key = f"{prefix}__{name}"
+            if key in self._sdk_schema_tainted:
+                continue
+            if len(self._sdk_schema_tainted) >= _SDK_SCHEMA_TAINT_CAP:
+                self._sdk_rewrite_disabled = True
+                self._sdk_schema_tainted.clear()
+                logger.info(
+                    "More than %d proxied tools have advertised an outputSchema other "
+                    "than the SDK's text wrapper; the #1756 structuredContent rewrite "
+                    "is off until restart",
+                    _SDK_SCHEMA_TAINT_CAP,
+                )
+                return
+            self._sdk_schema_tainted.add(key)
+
+    def _sdk_rewrite_allowed(self, server: str, tool: str) -> bool:
+        """Whether ``tool``'s text copy may follow the compressed text (#1756)."""
+        conn = self._connections.get(server)
+        if conn is None or self._sdk_rewrite_disabled:
+            return False
+        if f"{conn.config.prefix}__{tool}" in self._sdk_schema_tainted:
+            return False
+        return _is_sdk_text_wrapper_schema(self._tool_output_schema(server, tool))
+
+    def _tool_output_schema(self, server: str, tool: str) -> Any:
+        """The upstream ``outputSchema`` of ``tool`` in the ``conn.tools`` snapshot
+        (``None`` for an unknown server or tool, or a tool that declares none)."""
+        conn = self._connections.get(server)
+        if conn is None:
+            return None
+        for t in conn.tools:
+            if getattr(t, "name", None) == tool:
+                return getattr(t, "output_schema", None)
+        return None
+
     def _resolve_cache_ttl(self, server: str, tool: str, *, cfg_snap: ProxyConfig) -> float | None:
         """Effective response-cache TTL (seconds) for a ``(server, tool)`` call.
 
@@ -8340,6 +8405,7 @@ class ProxyManager:
         text_block_metadata: dict[str, Any] | None,
         cache_miss_recorded: bool,
         postprocess_retry_required: bool = False,
+        sdk_text_copy_shortened: bool = False,
     ) -> Callable[[], None] | None:
         """Stage 5: best-effort cache store of the PRE-surfacing ``comp.compressed``
         (so memories stay fresh and surfacing re-runs on a hit).
@@ -8358,9 +8424,10 @@ class ProxyManager:
         unstorable outcome only when ``cache_miss_recorded`` says this call
         counted a miss at lookup (#1473). The completion-time ttl and
         eligibility checks are not used for that count, but they still come
-        before the four branches that follow them (credential refused,
-        progressive passthrough, selective store error, transient key): a
-        response they skip reaches none of those and counts nothing.
+        before the five branches that follow them (credential refused,
+        progressive passthrough, selective store error, transient key,
+        rewritten SDK text copy): a response they skip reaches none of those
+        and counts nothing.
 
         Successful text responses may include JSON-safe result-level
         ``structuredContent``/``_meta``; cache v6 stores and reconstructs that
@@ -8375,7 +8442,7 @@ class ProxyManager:
         (``_tool_cache_eligible``: a self-declared writer under the conservative/
         strict annotation policy, or an explicit ``cache: false`` override) is
         skipped too — the lookup path in ``_call_tool_guarded`` mirrors this so the
-        tool is neither stored nor served. Beyond that, two responses are
+        tool is neither stored nor served. Beyond that, these responses are
         deliberately NOT cached even for an eligible tool:
 
         - ``comp.progressive_passthrough_on_error`` — a transient-store-failure
@@ -8392,9 +8459,16 @@ class ProxyManager:
           (progressive 1800s / selective 300s) well before the cache TTL (3600s).
           A later cache hit would hand back a dead ``stm_proxy_read_more`` /
           ``stm_proxy_select_chunks`` key.
+        - ``sdk_text_copy_shortened`` — the response carries the SDK's
+          ``{"result": <text>}`` copy and compression shortened the text
+          (#1756), whether the copy was rewritten or kept. A rewritten row's
+          privacy scan would no longer see the upstream value; a kept row would
+          hand the full body beside the compressed text to a later call made
+          after the tool gained the SDK's schema. A hit re-checks neither, so
+          neither is stored.
 
-        Skipping the store makes the next identical call re-run the pipeline and
-        mint a fresh, live key. A progressive first chunk this manager produced is
+        Skipping the store makes the next identical call re-run the pipeline;
+        for a response that carried a transient key, that mints a fresh, live one. A progressive first chunk this manager produced is
         recognized by ``comp.progressive_key_issued``, set where the key is minted.
         Text from upstream is checked by ``response_carries_transient_key``, shared
         with the startup legacy purge in ``ProxyCache.initialize``: a progressive
@@ -8482,6 +8556,15 @@ class ProxyManager:
             logger.debug(
                 "Skipping cache store for %s/%s: response carries a transient "
                 "retrieval key (progressive/selective TOC)",
+                server,
+                tool,
+            )
+        elif sdk_text_copy_shortened:
+            # See ``sdk_text_copy_shortened`` above (#1756).
+            self._record_unstorable_response(server, tool, cache_miss_recorded=cache_miss_recorded)
+            logger.debug(
+                "Skipping cache store for %s/%s: the response carries the SDK's "
+                "text copy of a shortened text",
                 server,
                 tool,
             )
@@ -8667,9 +8750,12 @@ class ProxyManager:
         # consumers never go through it: the ``isError`` branch returns the
         # upstream object itself, non-text blocks pass through verbatim, the
         # first text block's ``_meta``/``annotations`` survive via
-        # ``model_copy``, and ``structuredContent``/``meta`` bypass shaping
-        # entirely on their way to the client and to the cache envelope
-        # (#761, #1101).
+        # ``model_copy``, and ``structuredContent``/``meta`` bypass shaping on
+        # their way to the client and to the cache envelope (#761, #1101) —
+        # except the SDK's text copy, which follows the compressed text (#1756).
+        # That match is read here, before the scrub, so the scrub cannot make
+        # two fields equal that the upstream sent different.
+        sdk_text_wrapper = _is_sdk_text_wrapper(result)
         _scrub_result_surrogates(result)
 
         # ── Stage 3: SHAPE (text/non-text split + max_upstream_chars guard) ──
@@ -8686,7 +8772,8 @@ class ProxyManager:
         # attribute, MagicMock fabricates a truthy non-dict) as well as
         # spec-noncompliant upstreams. When either field is present the
         # return shape below is a full ``CallToolResult`` so the fields reach
-        # the client verbatim. Cache v6 reproduces them for successful text-only
+        # the client verbatim, the SDK's text copy aside (#1756, after
+        # COMPRESS). Cache v6 reproduces them for successful text-only
         # results; mixed/non-text envelopes remain live-call-only.
         raw_structured = getattr(result, "structured_content", None)
         raw_meta = getattr(result, "meta", None)
@@ -9074,6 +9161,7 @@ class ProxyManager:
         extract_error = ext.error
 
         prepared_output: str | list | mcp_types.CallToolResult
+        sdk_text_copy_shortened = False
         if structured_delivery:
             assert isinstance(comp.compressed, DeliveryText)
             descriptor = dict(comp.compressed.descriptor)
@@ -9090,6 +9178,24 @@ class ProxyManager:
                     update={"text": delivery_json(descriptor)}
                 )
         else:
+            # The SDK's ``{"result": <text>}`` copy would hand the client the
+            # full body beside the compressed text (#1756). Dropping it fails a
+            # client that validates against the advertised outputSchema, so it
+            # carries the compressed upstream text instead — without STM's
+            # surfaced memories or index notice, which stay out of upstream
+            # fields (#1666). Only when compression made the cleaned text
+            # shorter: a response that fit, that cleaning or the SHAPE guard
+            # alone shortened, or that a tool's ``compression: none`` passed
+            # through keeps the upstream value, and so does a progressive first
+            # chunk whose footer makes it longer than the text. Only under the
+            # SDK's own unconstrained schema, and only for a tool every listing
+            # this process received gave that schema: the client validates
+            # against whichever listing it holds, which may be an older one.
+            compressed_text = str(comp.compressed)
+            if sdk_text_wrapper and len(compressed_text) < len(cleaned):
+                sdk_text_copy_shortened = True
+                if self._sdk_rewrite_allowed(server, tool):
+                    structured_content = {"result": compressed_text}
             prepared_output = _assemble_result(
                 final_result,
                 shaped,
@@ -9133,6 +9239,7 @@ class ProxyManager:
             comp=comp,
             non_text_content=non_text_content,
             structured_content=structured_content,
+            sdk_text_copy_shortened=sdk_text_copy_shortened,
             result_meta=result_meta,
             cfg_snap=cfg_snap,
             context_query=context_query,
@@ -9287,6 +9394,58 @@ def _text_blocks_for(template: Any, final: str, surfaced: str, base: str, mode: 
     if after:
         blocks.append(mcp_types.TextContent(type="text", text=after))
     return blocks
+
+
+def _is_sdk_text_wrapper(result: Any) -> bool:
+    """Whether ``result`` is one text block plus the SDK's copy of it (#1756).
+
+    The Python MCP SDK gives a tool annotated ``-> str`` a ``structuredContent``
+    of ``{"result": <the text>}`` beside the text block. This reads the fields
+    as the upstream sent them: the caller runs it before the ingest scrub, which
+    would otherwise make a lone surrogate in one field equal to its escaped
+    spelling written literally in the other.
+    """
+    structured = getattr(result, "structured_content", None)
+    if not isinstance(structured, dict) or list(structured) != ["result"]:
+        return False
+    value = structured["result"]
+    blocks = list(getattr(result, "content", None) or [])
+    if type(value) is not str or len(blocks) != 1:
+        return False
+    block = blocks[0]
+    text = getattr(block, "text", None)
+    return getattr(block, "type", None) == "text" and type(text) is str and text == value
+
+
+# How many client-visible names ``ProxyManager._sdk_schema_tainted`` holds
+# before the #1756 rewrite is turned off for every tool instead.
+_SDK_SCHEMA_TAINT_CAP = 4096
+
+
+def _is_sdk_text_wrapper_schema(schema: Any) -> bool:
+    """Whether ``schema`` is exactly the ``outputSchema`` the SDK writes for ``-> str``.
+
+    Any other keyword, on the object or on ``result``, may constrain the value
+    (``minLength``, ``pattern``, …) or say it is something other than a copy of
+    the text, so it keeps the upstream value as it is. A ``title``, where
+    present, must be a string, as JSON Schema defines it.
+    """
+    if not isinstance(schema, dict) or set(schema) - {"type", "properties", "required", "title"}:
+        return False
+    if not isinstance(schema.get("title", ""), str):
+        return False
+    if schema.get("type") != "object" or schema.get("required") != ["result"]:
+        return False
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or list(properties) != ["result"]:
+        return False
+    field_schema = properties["result"]
+    return (
+        isinstance(field_schema, dict)
+        and field_schema.get("type") == "string"
+        and not set(field_schema) - {"type", "title"}
+        and isinstance(field_schema.get("title", ""), str)
+    )
 
 
 def _assemble_result(

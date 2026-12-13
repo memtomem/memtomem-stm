@@ -124,6 +124,33 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- On `legacy` delivery, when compression shortens the text of a tool using the
+  Python MCP SDK's default string output, the response no longer carries the
+  full upstream body in `structuredContent` beside the compressed text
+  (issue #1756). The SDK gives a tool annotated `-> str` a
+  `structuredContent` of `{"result": <the text>}` and a matching
+  `outputSchema`. STM now puts the compressed upstream text in that `result`,
+  without surfaced memories or the index notice. The wrapper is kept because
+  a client that validates against the advertised schema rejects a result
+  without it. Only that exact shape and schema is rewritten, and only for a
+  client-visible tool name that no listing the running proxy installed gave
+  another schema, because a client may validate against an older
+  listing; any other
+  `structuredContent` is forwarded as before
+  ([rule](docs/compression.md#the-sdks-text-copy-in-structuredcontent)).
+  Not changed: on `delivery_format: "structured"` such a response still takes
+  the preservation path, with `structuredContent` changed only by the existing
+  lone-surrogate escaping.
+  **Behavior change**: for such a tool, `structuredContent.result` holds the
+  compressed text instead of the upstream text, and a response carrying the
+  SDK's copy of a text that compression shortened is not stored in the
+  response cache, whether the copy was rewritten or kept. The response cache
+  schema moves to v11,
+  so the first successful response-cache open after upgrading discards
+  response-cache rows (metrics and feedback are kept). A tool whose client needs the upstream text in
+  `result` keeps it with `compression: none`, which turns the rewrite off
+  (lone surrogates in `structuredContent` are still escaped, as before).
+
 - During heuristic query extraction (no template, no `_context_query`), the
   surfacing query now keeps the earliest sentence of a free-text argument or
   a native tool's `description` (#1760, issue #1749). The cut tried `. ` before
