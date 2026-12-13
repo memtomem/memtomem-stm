@@ -124,6 +124,13 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- With caching disabled for a tool (resolved cache TTL `0` or less), a call
+  whose auto-index or extraction step failed, or whose background step had not
+  finished, now deletes the response-cache row an earlier positive TTL left
+  for the same call (issue #1767). Before, that path skipped the delete that
+  #541 added for responses the cache does not store, so the stale row could
+  answer again once the TTL was made positive. Under a positive TTL nothing
+  changes: such a response is still not stored and an existing row is kept.
 - On `legacy` delivery, when compression shortens the text of a tool using the
   Python MCP SDK's default string output, the response no longer carries the
   full upstream body in `structuredContent` beside the compressed text
