@@ -2,7 +2,7 @@
 
 Each scenario loads a JSON fixture from ``tests/bench/fixtures/``, drives a
 live ``ProxyManager`` against an AsyncMock upstream, and asserts the gates
-defined in ``/Users/pdstudio/.claude/plans/mcp-snug-river.md``.
+below, with per-fixture thresholds such as ``qa_gate_min``.
 
 This P2 pass covers the non-fallback happy-path scenarios (S2–S4, S9):
 content fits the dynamic retention floor, so ``ratio_violation`` must stay
