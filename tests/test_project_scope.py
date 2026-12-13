@@ -58,13 +58,13 @@ class TestSlugify:
         ("path", "slug"),
         [
             (
-                "/Users/pdstudio/Work/agent-harness/memtomem-stm",
-                "-Users-pdstudio-Work-agent-harness-memtomem-stm",
+                "/Users/alice/Work/agent-harness/memtomem-stm",
+                "-Users-alice-Work-agent-harness-memtomem-stm",
             ),
             (
-                "/Users/pdstudio/Work/agent-harness/memtomem"
+                "/Users/alice/Work/agent-harness/memtomem"
                 "/.claude/worktrees/hermes-readme-disclosures",
-                "-Users-pdstudio-Work-agent-harness-memtomem"
+                "-Users-alice-Work-agent-harness-memtomem"
                 "--claude-worktrees-hermes-readme-disclosures",
             ),
             (
@@ -74,7 +74,8 @@ class TestSlugify:
         ],
     )
     def test_matches_real_claude_code_project_names(self, path: str, slug: str) -> None:
-        # Literals copied from directory names Claude Code created on macOS.
+        # Shapes copied from directory names Claude Code created on macOS, with the
+        # user name replaced.
         assert slugify(path) == slug
 
 
