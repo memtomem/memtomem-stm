@@ -192,8 +192,14 @@ when it meets the floor, so extraction yields a query for exactly the same
 calls as with the earlier rule alone. When the shorter cut changes the query
 and the query the earlier cuts give would be refused as sensitive (a
 credential label in one argument, its value in another), that query is
-returned instead, so the call is still refused. A raw input that matches on
+returned instead, so the call is still refused. For a proxied tool, the same
+holds for a path argument's split on `\`: the query is also built with the
+earlier cut, the earlier path form, or both, and the first of those that would
+be refused is returned (both earlier forms first). A raw input that matches on
 its own takes precedence: the raw inputs are returned, as described above.
+For a proxied tool, whether such a call yields a query at all is decided by
+the query both earlier forms give, so a split path that alone would clear the
+floor does not turn it into one.
 
 ### Native-tool hook calls (Bash, Read, …)
 
