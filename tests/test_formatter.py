@@ -938,3 +938,35 @@ class TestPreviewMaxCharsKnob:
         assert preview_line == "m" * 20, (
             f"tiny cap must yield chunk-only preview, got: {preview_line!r}"
         )
+
+
+class TestRenderCarriesTheBoundary:
+    """``render`` reports where it put the memory block (#1669)."""
+
+    @pytest.mark.parametrize("mode", ["prepend", "append", "section"])
+    @pytest.mark.parametrize("response", ["original response", ""])
+    def test_text_carries_the_block_and_keeps_its_bytes(self, mode, response):
+        from memtomem_stm.surfacing.surfaced_text import SurfacedText
+
+        fmt = SurfacingFormatter(SurfacingConfig(injection_mode=mode))
+        results = [FakeResult(FakeChunk(id="m1", content="remembered"), 0.5)]
+        manifest = fmt.render(response, results, "query", surfacing_id="sid")
+        text = manifest.text
+        assert isinstance(text, SurfacedText)
+        block = text.before or text.after
+        assert block.startswith("<surfaced-memories>\n")
+        assert block.endswith("\n</surfaced-memories>")
+        assert len(block) == manifest.block_chars
+        assert text.response == response
+        # The composition every release before #1669 produced, written out.
+        if mode == "prepend":
+            assert (text.before, text.after) == (block, "")
+            assert str.__str__(text) == f"{block}\n\n{response}"
+        else:
+            assert (text.before, text.after) == ("", block)
+            assert str.__str__(text) == f"{response}\n\n{block}"
+
+    def test_nothing_rendered_returns_the_input_object(self):
+        fmt = SurfacingFormatter(SurfacingConfig())
+        response = "original"
+        assert fmt.render(response, [], "query").text is response

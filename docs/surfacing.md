@@ -192,8 +192,14 @@ when it meets the floor, so extraction yields a query for exactly the same
 calls as with the earlier rule alone. When the shorter cut changes the query
 and the query the earlier cuts give would be refused as sensitive (a
 credential label in one argument, its value in another), that query is
-returned instead, so the call is still refused. A raw input that matches on
+returned instead, so the call is still refused. For a proxied tool, the same
+holds for a path argument's split on `\`: the query is also built with the
+earlier cut, the earlier path form, or both, and the first of those that would
+be refused is returned (both earlier forms first). A raw input that matches on
 its own takes precedence: the raw inputs are returned, as described above.
+For a proxied tool, whether such a call yields a query at all is decided by
+the query both earlier forms give, so a split path that alone would clear the
+floor does not turn it into one.
 
 ### Native-tool hook calls (Bash, Read, …)
 
@@ -287,7 +293,7 @@ Each bullet also carries its memory's id as a backticked token (e.g. `` `a1b2c3d
 
 The injection mode is configurable: `append` (default), `prepend`, or `section`. `prepend` is skipped on the progressive-delivery path because it would shift character offsets and break `stm_proxy_read_more` — the skip is counted as `progressive_mode_conflict` in `stm_admin(action="surfacing_stats")`.
 
-When the upstream text block carries `annotations` (such as `audience` or `priority`) or block `_meta` and the response is delivered as plain text (legacy delivery, or a structured-delivery tool whose response comes out as plain text), the memories are not put inside that block, because those values describe the upstream text, not STM's. The proxy returns them as a separate text block without metadata: `[upstream, memories]` for `append` and `section`, `[memories, upstream]` for `prepend`. An auto-index notice goes in a plain block before the upstream one — `[notice, upstream, memories]`, or `[notice and memories, upstream]` with `prepend`, where the two share the leading block. The `prepend` skip above applies when the call itself is delivered progressively; a response that fit in one chunk and is later served from the cache is surfaced like any other hit, so `prepend` does put its block first there. A progressive first chunk, with its `stm_proxy_read_more` footer, stays in the upstream block, so read the key and offset from that block. The split relies on the formatter leaving the response text unchanged at the end the mode names; when a surfacing result does not have that shape, its text stays in the upstream block, as before (#1666). Under structured delivery the memories and the notice are `stm.supplements` fields of the JSON envelope, and that one block keeps the upstream block's metadata.
+When the upstream text block carries `annotations` (such as `audience` or `priority`) or block `_meta` and the response is delivered as plain text (legacy delivery, or a structured-delivery tool whose response comes out as plain text), the memories are not put inside that block, because those values describe the upstream text, not STM's. The proxy returns them as a separate text block without metadata: `[upstream, memories]` for `append` and `section`, `[memories, upstream]` for `prepend`. An auto-index notice goes in a plain block before the upstream one — `[notice, upstream, memories]`, or `[notice and memories, upstream]` with `prepend`, where the two share the leading block. The `prepend` skip above applies when the call itself is delivered progressively; a response that fit in one chunk and is later served from the cache is surfaced like any other hit, so `prepend` does put its block first there. A progressive first chunk, with its `stm_proxy_read_more` footer, stays in the upstream block, so read the key and offset from that block. The proxy places the memory block where the surfacing engine reports it with its result, not by matching strings (#1669). A custom surfacing engine reports it by returning a `SurfacedText` (`memtomem_stm.surfacing.surfaced_text`) built around the response it was given; one that returns a plain `str` has its whole text kept in the upstream block, even when that text follows the built-in layout. The `prepend` skip reads the engine's `injection_mode`, not its result, so a custom engine that places text before the response must declare `prepend`, and on the legacy progressive path it must keep the chunk and its `stm_proxy_read_more` footer intact. Under structured delivery the memories and the notice are `stm.supplements` fields of the JSON envelope, and that one block keeps the upstream block's metadata.
 
 ## Surfacing Controls
 

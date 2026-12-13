@@ -121,9 +121,28 @@ changes inline only. See the deprecation policy in
     `project route` above, nothing changes on Windows, where Win32 steps
     through `..` lexically, as `resolve()` does; extended-length (`\\?\`)
     paths, which skip that step, are not examined.
+- When the upstream text block carries metadata, the proxy now places the
+  surfaced memories where the surfacing engine reports them with its result,
+  instead of matching the response text at the end `injection_mode` names
+  (issue #1669). The built-in formatter returns a `SurfacedText`
+  (`memtomem_stm.surfacing.surfaced_text`) whose value is the same text as
+  before and whose `before` / `after` parts are the memory block; the built-in
+  engine's output and block layout are unchanged.
+  **Behavior change**: a custom surfacing engine that returns a plain `str` no
+  longer has its memory text split out of an annotated upstream block, even
+  when the text follows the formatter's layout; the whole text stays in the
+  upstream block. Return a `SurfacedText` built around the response to keep
+  the split.
 
 ### Fixed
 
+- With caching disabled for a tool (resolved cache TTL `0` or less), a call
+  whose auto-index or extraction step failed, or whose background step had not
+  finished, now deletes the response-cache row an earlier positive TTL left
+  for the same call (issue #1767). Before, that path skipped the delete that
+  #541 added for responses the cache does not store, so the stale row could
+  answer again once the TTL was made positive. Under a positive TTL nothing
+  changes: such a response is still not stored and an existing row is kept.
 - On `legacy` delivery, when compression shortens the text of a tool using the
   Python MCP SDK's default string output, the response no longer carries the
   full upstream body in `structuredContent` beside the compressed text
@@ -160,10 +179,32 @@ changes inline only. See the deprecation policy in
   kept. The cut's `"\n"` delimiter, which could never match, is gone.
   **Behavior change**: such query text is shorter (`Run the tests! Then
   deploy it. Done.` → `Run the tests!`, was `Run the tests! Then deploy it.`).
-  Extraction returns a query for exactly the same calls as before, and a call
+  The cut alone changes no call's eligibility: extraction returns a query for
+  exactly the same calls as with the earlier cut (the Windows path change
+  below does change eligibility for some path arguments), and a call
   the sensitive-query check refused before is still refused. What the shorter
   text retrieves, and how the relevance gate's cooldown compares it with
   recent queries, can differ.
+
+- The surfacing query built from a proxied tool's Windows path argument now
+  holds the path's words: `C:\src\auth\jwt_handler.py` gives
+  `src auth jwt handler py`, as `/src/auth/jwt_handler.py` always did, where
+  it used to give `C:\src\auth\jwt handler py` (#1758, issue #1748). The path
+  tokenizer now splits on `\` and drops a leading drive prefix followed by a
+  separator (`C:\`, `C:/`). A query that the privacy check flags today is
+  returned unchanged, so it is still skipped as `sensitive_query`, even where
+  the split form alone would not be flagged. Together with the earliest
+  sentence cut above, the query is also checked with the earlier cut, the
+  earlier path form, or both, so a call that either change alone would leave
+  refused is still refused.
+  **Behavior change**: the query for such an argument can differ, and with
+  it whether a query is made or flagged. With `read_file` and the default
+  `min_query_tokens`, `C:\a\b` no longer yields a query (single-character
+  segments are dropped); a split path can clear the floor without the
+  tool-name padding; `C:\BEGIN\RSA\PRIVATE\KEY.txt` is now flagged and
+  skipped. The path tokenizer also splits a POSIX filename on a literal `\`:
+  `/src/a\b` contributes only `src` to the query (a path with a space still
+  takes the free-text branch and keeps its `\`).
 
 - A memory search or LTM start no longer waits indefinitely when the LTM
   adapter's owner task is cancelled before it first runs, for example by a

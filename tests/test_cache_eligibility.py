@@ -11,6 +11,7 @@ per-server ``cache`` overrides.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -871,6 +872,64 @@ class TestTtlZeroTextStoreSkipInvalidation:
         await mgr.call_tool("srv", "t", {"q": "a"})
 
         assert _get(mgr, cache, "t", {"q": "a"}) is None  # stale row invalidated
+
+
+def _fail_index_stage(mgr):
+    """Patch ``_run_index_stage`` so the call reports a failed INDEX step
+    (``index_ok=False``), which makes ``_store_cache`` take its
+    postprocess-retry branch."""
+    original = mgr._run_index_stage
+
+    async def failing(**kwargs):
+        result = await original(**kwargs)
+        return dataclasses.replace(result, index_ok=False, index_error="boom")
+
+    return patch.object(mgr, "_run_index_stage", side_effect=failing)
+
+
+@pytest.mark.asyncio
+class TestTtlZeroPostprocessRetryInvalidation:
+    """#1767: a text response whose INDEX/EXTRACT step must be retried is not
+    stored, but under a disabled (``ttl<=0``) cache it must still invalidate a
+    stale row left by an earlier positive TTL, like every other refusing branch
+    of ``_store_cache`` (#541)."""
+
+    async def test_failed_index_invalidates_prior_row_under_ttl_zero(self, build):
+        mgr, _, cache = build(tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        session.call_tool.return_value = _text_result("payload")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert _get(mgr, cache, "reader", {"q": "a"}) is not None
+
+        mgr._config.cache.default_ttl_seconds = 0
+        with _fail_index_stage(mgr) as stage:
+            await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert stage.await_count == 1
+
+        assert _get(mgr, cache, "reader", {"q": "a"}) is None
+
+    async def test_per_tool_ttl_zero_then_raise_does_not_resurface_stale_row(self, build):
+        # The issue's reproduction: cache under a positive TTL, set the tool's
+        # ``cache_ttl_seconds`` to 0, make an identical call whose indexing
+        # fails, then restore a positive TTL. The stale row must not answer.
+        mgr, _, cache = build(tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        overrides = mgr._connections["srv"].config.tool_overrides
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 1
+
+        overrides["reader"] = ToolOverrideConfig(cache_ttl_seconds=0)
+        with _fail_index_stage(mgr):
+            await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 2
+
+        del overrides["reader"]
+        session.call_tool.return_value = _text_result("fresh-text")
+        result = await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 3  # not served from the stale row
+        assert "fresh-text" in str(result)
 
 
 @pytest.mark.asyncio

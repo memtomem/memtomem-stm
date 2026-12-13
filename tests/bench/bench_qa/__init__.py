@@ -1,8 +1,8 @@
 """End-to-end bench_qa — drives ProxyManager.call_tool() through fixture
 scenarios and asserts compression efficiency + information loss gates.
 
-See ``/Users/pdstudio/.claude/plans/mcp-snug-river.md`` for the design
-(Context → Goals → Harness → Metrics → Integration).
+Scenarios live in ``tests/bench/fixtures/``; the gates are asserted by the
+``tests/bench/test_bench_qa_*.py`` modules that load them.
 """
 
 from .drift import classify_drift, format_drift_md

@@ -11,6 +11,7 @@ from memtomem_stm.surfacing.config import SurfacingConfig
 from memtomem_stm.surfacing.feedback import VALID_RATINGS
 from memtomem_stm.surfacing.mcp_client import KNOWN_SCORE_SCALES
 from memtomem_stm.surfacing.rrf_profile import RRF_BASELINE_CEILING, read_score_ceiling_hint
+from memtomem_stm.surfacing.surfaced_text import SurfacedText
 
 # Header for the optional scratch / working-memory section. Shared between the
 # render site and the truncation orphan-trim so the two cannot drift.
@@ -47,6 +48,10 @@ class RenderManifest:
     ``section_header``), empty when nothing was rendered. Both are reported so
     a caller can record what the agent was shown without re-parsing ``text``,
     whose response part may itself contain wrapper-shaped text.
+
+    When a block was rendered, ``text`` is a ``SurfacedText`` that reports the
+    block as its ``before`` (``prepend``) or ``after`` part around the
+    response; otherwise it is the response object passed in.
     """
 
     text: str
@@ -381,9 +386,9 @@ class SurfacingFormatter:
         block = f"<surfaced-memories>\n{memory_block}\n</surfaced-memories>"
         match self._config.injection_mode:
             case "prepend":
-                text = f"{block}\n\n{response_text}"
+                text = SurfacedText(response_text, before=block)
             case "append" | "section" | _:
-                text = f"{response_text}\n\n{block}"
+                text = SurfacedText(response_text, after=block)
         return RenderManifest(
             text,
             delivered,
