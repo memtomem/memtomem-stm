@@ -8488,8 +8488,12 @@ class ProxyManager:
         if postprocess_retry_required:
             # Cache hits bypass INDEX/EXTRACT. Keep failed sync work and
             # not-yet-resolved background work retryable on the next call.
+            # Under a disabled cache, still delete a stale row from an earlier
+            # positive TTL, like the other refusing branches (#541, #1767).
             self._record_unstorable_response(server, tool, cache_miss_recorded=cache_miss_recorded)
-            return None
+            return lambda: self._invalidate_disabled_cache(
+                server, tool, cache_args, cfg_snap=cfg_snap, context_query=context_query
+            )
         if non_text_content:
             # A non-text / mixed response is never stored because the cache row
             # contract cannot reproduce arbitrary content blocks and ordering.
