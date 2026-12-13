@@ -75,3 +75,42 @@ async def test_progressive_detects_large_json_content_type_once(tmp_path, monkey
     assert detect.call_count == (1 if format == "structured" else 0)
     if format == "structured":
         assert payload(result)["payload"]["source_format"] == "json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["append", "section", "prepend"])
+async def test_structured_supplement_is_the_formatter_text_around_an_empty_response(tmp_path, mode):
+    """The real formatter surfaces around ``""`` on the structured path; the
+    supplement keeps its exact text, joiner included, as a JSON string (#1669)."""
+    from memtomem_stm.surfacing.config import SurfacingConfig
+    from memtomem_stm.surfacing.formatter import SurfacingFormatter
+    from memtomem_stm.surfacing.surfaced_text import SurfacedText
+
+    formatter = SurfacingFormatter(SurfacingConfig(injection_mode=mode))
+    returned = []
+
+    async def surface(*, response_text, **_):
+        chunk = SimpleNamespace(
+            id="mem-1",
+            content="remembered fact",
+            metadata=SimpleNamespace(source_file="a.md", namespace="default"),
+        )
+        hit = SimpleNamespace(chunk=chunk, score=0.9, score_scale=None, score_ceiling=None)
+        out = formatter.inject(response_text, [hit], "query")
+        returned.append(out)
+        return out
+
+    proxy, session = manager(tmp_path)
+    proxy._config.upstream_servers["srv"].delivery_format = "structured"
+    source = "source words " * 800
+    session.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text=source)])
+    proxy._surfacing_engine = SimpleNamespace(
+        surface=surface, injection_mode=mode, observability=Mock()
+    )
+    desc = payload(to_call_tool_result(await proxy.call_tool("srv", "read", {})))
+    [out] = returned
+    assert isinstance(out, SurfacedText) and out.response == ""
+    block = out.before or out.after
+    assert block.startswith("<surfaced-memories>\n")
+    expected = f"{block}\n\n" if mode == "prepend" else f"\n\n{block}"
+    assert desc["supplements"]["surfacing"] == expected

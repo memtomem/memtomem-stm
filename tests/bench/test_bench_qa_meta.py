@@ -8,8 +8,7 @@ these tests act as load-bearing smoke for the harness itself.
 
 **Marker hygiene**: every test here carries ``@pytest.mark.bench_qa_meta``
 and **only** that marker. CI runs ``-m bench_qa``, which excludes this
-module by design (see ``/Users/pdstudio/.claude/plans/mcp-snug-river.md``
-§ Marker separation). Run locally via::
+module by design. Run locally via::
 
     uv run pytest -m bench_qa_meta
 
