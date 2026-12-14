@@ -11,6 +11,7 @@ per-server ``cache`` overrides.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from memtomem_stm.proxy.config import (
     ToolOverrideConfig,
     UpstreamServerConfig,
 )
-from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
+from memtomem_stm.proxy.manager import ManagerStoppingError, ProxyManager, UpstreamConnection
 from memtomem_stm.proxy.metrics import TokenTracker
 from memtomem_stm.proxy.metrics_store import MetricsStore
 
@@ -930,6 +931,160 @@ class TestTtlZeroPostprocessRetryInvalidation:
         result = await mgr.call_tool("srv", "reader", {"q": "a"})
         assert session.call_tool.await_count == 3  # not served from the stale row
         assert "fresh-text" in str(result)
+
+
+@pytest.mark.asyncio
+class TestTtlZeroCancelledCallInvalidation:
+    """#1772: ``asyncio.CancelledError`` is a ``BaseException``, so a call
+    cancelled while awaiting the upstream used to leave the disabled-cache
+    dispatch without the invalidation every ``Exception`` gets (#541). The
+    stale row from an earlier positive TTL then answered once the TTL was
+    raised back within its window."""
+
+    @staticmethod
+    async def _cancel_while_awaiting_upstream(mgr, session, args):
+        started = asyncio.Event()
+
+        async def hang(*_a, **_k):
+            started.set()
+            await asyncio.Event().wait()
+
+        session.call_tool.side_effect = hang
+        task = asyncio.create_task(mgr.call_tool("srv", "reader", args))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        session.call_tool.side_effect = None
+
+    async def test_cancelled_call_invalidates_prior_row(self, build):
+        mgr, _, cache = build(tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        session.call_tool.return_value = _text_result("payload")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert _get(mgr, cache, "reader", {"q": "a"}) is not None
+
+        mgr._config.cache.default_ttl_seconds = 0
+        await self._cancel_while_awaiting_upstream(mgr, session, {"q": "a"})
+
+        assert _get(mgr, cache, "reader", {"q": "a"}) is None
+
+    async def test_cancel_window_does_not_resurface_stale_row(self, build):
+        # The issue's reproduction: cache under a positive TTL, lower it to 0,
+        # cancel an identical call mid-upstream, raise the TTL back within the
+        # row's window. The stale row must not answer.
+        mgr, _, cache = build(global_ttl=3600.0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 1
+
+        mgr._config.cache.default_ttl_seconds = 0
+        await self._cancel_while_awaiting_upstream(mgr, session, {"q": "a"})
+        assert session.call_tool.await_count == 2
+
+        mgr._config.cache.default_ttl_seconds = 3600.0
+        session.call_tool.return_value = _text_result("fresh-text")
+        result = await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 3  # not served from the stale row
+        assert "fresh-text" in str(result)
+
+
+@pytest.mark.asyncio
+class TestDisabledCacheInvalidationAfterStop:
+    """#1773: under a disabled cache, the invalidation used to resolve the TTL
+    and the key fingerprint from ``_connections`` when it ran. A ``stop()``
+    that cleared the registry during the call made the TTL fall back to the
+    global one (skipping the delete under a per-tool ``0``) and the
+    fingerprint ``""`` (deleting a key no row is stored under). The call now
+    pins both before its first await."""
+
+    @staticmethod
+    def _stop_during_upstream(mgr, session, *, returns=None):
+        removed = {}
+
+        async def stop_then_finish(*_a, **_k):
+            removed.update(mgr._connections)
+            mgr._connections.clear()  # what ``stop()`` does to the registry
+            if returns is not None:
+                return returns
+            raise ManagerStoppingError("manager is stopping")
+
+        session.call_tool.side_effect = stop_then_finish
+        return removed
+
+    async def test_per_tool_ttl_zero_survives_registry_clear(self, build):
+        mgr, _, cache = build(global_ttl=3600.0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        overrides = mgr._connections["srv"].config.tool_overrides
+        fp = _fp(mgr, "reader")
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert cache.get("srv", "reader", {"q": "a"}, config_fingerprint=fp) is not None
+
+        overrides["reader"] = ToolOverrideConfig(cache_ttl_seconds=0)
+        removed = self._stop_during_upstream(mgr, session)
+        with pytest.raises(ManagerStoppingError):
+            await mgr.call_tool("srv", "reader", {"q": "a"})
+
+        assert cache.get("srv", "reader", {"q": "a"}, config_fingerprint=fp) is None
+
+        # The issue's reproduction: restart, restore a positive per-tool TTL
+        # within the row's window. The stale row must not answer.
+        mgr._connections.update(removed)
+        del overrides["reader"]
+        session.call_tool.side_effect = None
+        session.call_tool.return_value = _text_result("fresh-text")
+        result = await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 3
+        assert "fresh-text" in str(result)
+
+    async def test_global_ttl_zero_deletes_under_the_pinned_fingerprint(self, build):
+        mgr, _, cache = build(global_ttl=3600.0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        fp = _fp(mgr, "reader")
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert cache.get("srv", "reader", {"q": "a"}, config_fingerprint=fp) is not None
+
+        mgr._config.cache.default_ttl_seconds = 0
+        self._stop_during_upstream(mgr, session)
+        with pytest.raises(ManagerStoppingError):
+            await mgr.call_tool("srv", "reader", {"q": "a"})
+
+        assert cache.get("srv", "reader", {"q": "a"}, config_fingerprint=fp) is None
+
+    async def test_returned_response_after_registry_clear_deletes(self, build):
+        # The call can also finish its post-processing after the registry was
+        # cleared, returning instead of raising.
+        mgr, _, cache = build(global_ttl=3600.0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        overrides = mgr._connections["srv"].config.tool_overrides
+        fp = _fp(mgr, "reader")
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+
+        overrides["reader"] = ToolOverrideConfig(cache_ttl_seconds=0)
+        self._stop_during_upstream(mgr, session, returns=_text_result("late-text"))
+        try:
+            await mgr.call_tool("srv", "reader", {"q": "a"})
+        except ManagerStoppingError:
+            pass
+
+        assert cache.get("srv", "reader", {"q": "a"}, config_fingerprint=fp) is None
+
+    async def test_pin_does_not_outlive_the_call(self, build):
+        from memtomem_stm.proxy.manager import _DISABLED_CACHE_PIN
+
+        mgr, _, _ = build(global_ttl=0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        session.call_tool.return_value = _text_result("payload")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert _DISABLED_CACHE_PIN.get() is None
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ on the next restart.
 from __future__ import annotations
 
 import itertools
+import sys
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -2614,3 +2615,54 @@ class TestReadHookStatus:
         monkeypatch.setattr(metrics_store_module, "_read_hook_status", _write_then_read)
         summary = read_compression_summary(db_path, source="hook", with_hook_status=True)
         assert _status_calls(summary) == summary["total_calls"] == 5
+
+
+class TestReadersOnAnUnexaminableDbPath:
+    """A DB path the OS cannot resolve or examine is reported in ``error``,
+    not raised into ``mms stats`` (#1718). ``resolve()`` of a symlink loop
+    raises ``RuntimeError`` on Python 3.12 only, so that case is forced with a
+    patched ``resolve``; ``stat()`` fails with ``ELOOP`` on every version."""
+
+    READERS = [
+        pytest.param(read_compression_summary, id="compression"),
+        pytest.param(read_compression_all_time, id="compression-all-time"),
+        pytest.param(metrics_store_module.read_cache_summary, id="cache"),
+    ]
+
+    @pytest.mark.parametrize("reader", READERS)
+    def test_resolve_raising_is_reported(self, reader, tmp_path, monkeypatch):
+        db_path = tmp_path / "loop" / "proxy_metrics.db"
+        real_resolve = type(tmp_path).resolve
+
+        def resolve(self, *args, **kwargs):
+            if self == db_path:
+                raise RuntimeError(f"Symlink loop from {str(self)!r}")
+            return real_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(tmp_path), "resolve", resolve)
+        summary = reader(db_path)
+
+        assert summary["available"] is False
+        assert summary["error"] == "RuntimeError"
+        assert summary["path"] == str(db_path)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink layout")
+    @pytest.mark.parametrize("reader", READERS)
+    def test_symlink_loop_is_reported(self, reader, tmp_path):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+
+        summary = reader(loop / "proxy_metrics.db")
+
+        assert summary["available"] is False
+        assert summary["error"] in {"OSError", "RuntimeError"}
+
+    @pytest.mark.parametrize("reader", READERS)
+    def test_missing_file_is_not_an_error(self, reader, tmp_path):
+        db_path = tmp_path / "absent" / "proxy_metrics.db"
+
+        summary = reader(db_path)
+
+        assert summary["available"] is False
+        assert summary["error"] is None
+        assert summary["path"] == str(db_path.resolve())
