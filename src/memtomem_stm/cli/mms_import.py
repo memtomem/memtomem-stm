@@ -199,7 +199,7 @@ directory (such as .mcp.json) unless --allow-project-configs is given.
     type=click.Choice(_VALID_FROM_VALUES, case_sensitive=False),
     default="all",
     show_default=True,
-    help="Host config to scan (default: all).",
+    help="Host config to scan.",
 )
 @click.option(
     "--plan/--apply",
