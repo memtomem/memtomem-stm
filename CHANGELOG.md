@@ -13,6 +13,35 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms import --help` states the `--from` default once. The help text no
+  longer repeats `(default: all)` before Click's own `[default: all]`
+  (#1780, issue #1746).
+  **Behavior change**: `mms import --help` now prints `Host config to scan.
+  [default: all]` for `--from`; the option and its default are unchanged.
+- `mms stats` no longer ends in a traceback on Python 3.12 when the metrics
+  DB path cannot be resolved, for example when `~/.memtomem` is a symlink to
+  itself. The compression and cache readers report such a path in their
+  `error` field, as the progressive and surfacing readers already did
+  (#1781, issue #1718).
+  **Behavior change**: on every Python version, `mms stats --json` now sets
+  `compression.error` and `cache.error` for a metrics DB path the OS cannot
+  examine, where 3.13+ reported no error; the text output prints
+  `unreadable: <error>` under Proxy / Cache.
+- The Toolgraph policy gateway guide works from no STM setup: its
+  prerequisites no longer ask for a clean `mms doctor` before any config
+  exists (`mms add` in step 1 creates the file), step 1 uses the prefix
+  `policy` instead of `demo`, which `mms init --demo` already takes, and the
+  guide says to register STM with the MCP client before the first restart.
+  Documentation only. (#1782, issue #1684)
+- With caching disabled for a tool (resolved TTL `0` or less), a call
+  cancelled while it awaits the upstream or a pipeline stage now deletes the
+  response-cache row an earlier positive TTL left for the same call, as a
+  failed call already did (#1784, issue #1772). Before, cancellation skipped
+  that delete, so the stale row could answer again once the TTL was made
+  positive. The cancellation still propagates unchanged.
+  **Behavior change**: with caching disabled for the tool, a cancelled call
+  removes the earlier row, which then no longer answers once the TTL is made
+  positive. Positive-TTL behavior is unchanged.
 - With caching disabled for a tool (resolved TTL `0` or less), a call that
   `stop()` overtakes now still deletes the response-cache row an earlier
   positive TTL left for the same call (#1785, issue #1773). The call fixes the
@@ -198,12 +227,15 @@ changes inline only. See the deprecation policy in
   that env overrides also name can still start, completed from its own file
   entry when that entry is valid (an entry carrying `inf` is not, so an
   override that leaves a required field such as `prefix` to the file stops
-  startup); a hot reload keeps the previous config, and
+  startup) and when something other than the rejected file enables the
+  proxy, such as `MEMTOMEM_STM_PROXY__ENABLED=true` (an `enabled: true` that
+  only the file sets is not applied, so no upstream starts); a hot reload
+  keeps the previous config, and
   `mms tune` fails. A finite env override of the field makes the file load
   again. An `inf` env value of any of the four stops the MCP server from
-  starting,
-  and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the daemon,
-  while the hook passes tool output through unchanged. Replacements: for a cap
+  starting, and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the
+  daemon; with that variable at `inf`, the hook passes tool output through
+  unchanged. Replacements: for a cap
   of `inf`, keep `reconnect_delay_seconds` and set the cap to at least
   `max(reconnect_delay_seconds, overall_deadline_seconds)`; for both delays
   `inf`, set both to `overall_deadline_seconds`; `max_retries: 0` instead

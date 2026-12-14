@@ -257,6 +257,30 @@ def test_stats_labels_the_config_invalid(looping: Path) -> None:
     assert json.loads(result.stdout)["config_status"] == "invalid"
 
 
+def test_stats_reports_unexaminable_metrics_db_paths(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``~/.memtomem`` a symlink to itself: the DB readers behind ``stats``
+    report the path as unreadable instead of a traceback (#1718). ``resolve()``
+    raises for the loop on 3.12 only, so it is made to raise here too."""
+    data_dir = home / ".memtomem"
+    data_dir.symlink_to(data_dir)
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, *args, **kwargs):
+        if self.is_relative_to(data_dir):
+            raise RuntimeError(f"Symlink loop from {str(self)!r}")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    result = CliRunner().invoke(cli, ["stats", "--json"])
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["compression"]["error"] == "RuntimeError"
+    assert report["cache"]["error"] == "RuntimeError"
+
+
 def test_init_with_an_unresolvable_default_path_still_names_its_own_config(
     tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
