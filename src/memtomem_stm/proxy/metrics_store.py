@@ -789,6 +789,27 @@ def _cache_cell(value: object) -> int:
     return 0
 
 
+def _locate_readable_db(db_path: Path, summary: dict[str, object]) -> Path | None:
+    """The resolved DB path for a read-only reader, or ``None`` to return *summary* as is.
+
+    Sets ``summary["path"]`` to the resolved path once it resolves. A path the
+    OS cannot resolve or examine (``resolve()`` of a symlink loop raises on
+    Python 3.12; ``stat()`` raises ``ELOOP`` or ``PermissionError`` on every
+    version) is reported in ``summary["error"]``, like a DB that cannot be
+    opened, rather than escaping into ``mms stats`` as a traceback (#1718).
+    A missing file leaves ``error`` unset.
+    """
+    from memtomem_stm.surfacing.feedback_store import _locate_db
+
+    try:
+        resolved, exists = _locate_db(db_path)
+    except (OSError, RuntimeError) as exc:
+        summary["error"] = exception_summary(exc)
+        return None
+    summary["path"] = str(resolved)
+    return resolved if exists else None
+
+
 def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, object]:
     """Response-cache counts persisted since ``proxy_cache_daily`` was created.
 
@@ -808,9 +829,8 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
     rounded it: a bucket the UPSERT pushed past int64 is kept as REAL (adding 2
     to ``2**63 - 1`` stores ``2**63``).
     """
-    resolved = db_path.expanduser().resolve()
     summary: dict[str, object] = {
-        "path": str(resolved),
+        "path": str(db_path),
         "available": False,
         "installed_at": None,
         "hits": 0,
@@ -820,7 +840,8 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
         "storable_hit_rate": None,
         "error": None,
     }
-    if not resolved.exists():
+    resolved = _locate_readable_db(db_path, summary)
+    if resolved is None:
         return summary
     try:
         db = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
@@ -1151,9 +1172,8 @@ def _read_compression(
     all_time: bool,
     with_hook_status: bool = False,
 ) -> dict[str, object]:
-    resolved = db_path.expanduser().resolve()
     summary: dict[str, object] = {
-        "path": str(resolved),
+        "path": str(db_path),
         "available": False,
         "schema_outdated": False,
         "total_calls": 0,
@@ -1196,7 +1216,8 @@ def _read_compression(
     # the hook share under no filter. Under ``'mcp'`` there are none, so the
     # value stays ``None`` rather than describing rows the totals exclude.
     want_status = with_hook_status and source in (None, "hook")
-    if not resolved.exists():
+    resolved = _locate_readable_db(db_path, summary)
+    if resolved is None:
         return summary
 
     try:
