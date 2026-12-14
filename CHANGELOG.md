@@ -15,7 +15,7 @@ changes inline only. See the deprecation policy in
 
 - `mms import --help` states the `--from` default once. The help text no
   longer repeats `(default: all)` before Click's own `[default: all]`
-  (#PR, issue #1746).
+  (#1780, issue #1746).
   **Behavior change**: `mms import --help` now prints `Host config to scan.
   [default: all]` for `--from`; the option and its default are unchanged.
 
