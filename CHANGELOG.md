@@ -192,12 +192,15 @@ changes inline only. See the deprecation policy in
   that env overrides also name can still start, completed from its own file
   entry when that entry is valid (an entry carrying `inf` is not, so an
   override that leaves a required field such as `prefix` to the file stops
-  startup); a hot reload keeps the previous config, and
+  startup) and when something other than the rejected file enables the
+  proxy, such as `MEMTOMEM_STM_PROXY__ENABLED=true` (an `enabled: true` that
+  only the file sets is not applied, so no upstream starts); a hot reload
+  keeps the previous config, and
   `mms tune` fails. A finite env override of the field makes the file load
   again. An `inf` env value of any of the four stops the MCP server from
-  starting,
-  and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the daemon,
-  while the hook passes tool output through unchanged. Replacements: for a cap
+  starting, and in `MEMTOMEM_STM_SURFACING__CIRCUIT_RESET_SECONDS` also the
+  daemon; with that variable at `inf`, the hook passes tool output through
+  unchanged. Replacements: for a cap
   of `inf`, keep `reconnect_delay_seconds` and set the cap to at least
   `max(reconnect_delay_seconds, overall_deadline_seconds)`; for both delays
   `inf`, set both to `overall_deadline_seconds`; `max_retries: 0` instead
