@@ -17,7 +17,7 @@ changes inline only. See the deprecation policy in
   DB path cannot be resolved, for example when `~/.memtomem` is a symlink to
   itself. The compression and cache readers report such a path in their
   `error` field, as the progressive and surfacing readers already did
-  (#PR, issue #1718).
+  (#1781, issue #1718).
   **Behavior change**: on every Python version, `mms stats --json` now sets
   `compression.error` and `cache.error` for a metrics DB path the OS cannot
   examine, where 3.13+ reported no error; the text output prints
