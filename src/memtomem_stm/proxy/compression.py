@@ -3656,19 +3656,6 @@ def get_compressor(strategy: CompressionStrategy) -> Compressor:
             return TruncateCompressor()
 
 
-def _json_depth(data: object, _current: int = 0) -> int:
-    """Measure max nesting depth of a JSON structure."""
-    if isinstance(data, dict):
-        if not data:
-            return _current + 1
-        return max(_json_depth(v, _current + 1) for v in data.values())
-    if isinstance(data, list):
-        if not data:
-            return _current + 1
-        return max(_json_depth(v, _current + 1) for v in data[:5])  # sample first 5
-    return _current
-
-
 def auto_select_strategy(text: str, *, max_chars: int = 0) -> CompressionStrategy:
     """Detect content type and return the best compression strategy.
 
