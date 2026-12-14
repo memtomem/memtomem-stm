@@ -13,7 +13,10 @@ match the intended catalog.
 
 ## Prerequisites
 
-- A working STM upstream configuration (`mms doctor` should have no FAILs).
+- STM installed (see [Getting Started](../getting-started.md#1-install)). You
+  do not need an existing STM configuration: if there is none, `mms add` in
+  step 1 creates the config file. If you already have one, `mms doctor`
+  should report no FAILs before you start.
 - A Toolgraph graph that crawled those same upstream MCP servers.
 - The same agent id and qualified `server::tool` names on both sides.
 
@@ -35,14 +38,26 @@ again:
 mms add policy-gateway \
   --command "/absolute/path/to/python" \
   --args '"/absolute/path/to/toolgraph-quickstart/policy_gateway_server.py"' \
-  --prefix demo \
+  --prefix policy \
   --compression none \
   --validate
 ```
 
+Every upstream needs its own prefix, and `mms add` refuses one that is already
+in use. This guide uses `policy` rather than `demo`, which `mms init --demo`
+gives its demo upstream. If you choose another prefix, use it in place of
+`policy` in the tool names below.
+
+`mms add` saves the upstream; it does not register STM with an MCP client.
+If STM is not registered with your client yet, `mms doctor` warns that no host
+registration was detected. Register it now, as in
+[Register STM with a client](../getting-started.md#3-register-stm-with-a-client),
+for example with `mms register --client auto`, so the restarts below start
+STM with this config.
+
 Toolgraph must crawl that upstream as `policy-gateway`; its qualified key is
 therefore `policy-gateway::read_note`. STM's public client-facing alias remains
-`demo__read_note`. If an existing STM connection key differs from the crawled
+`policy__read_note`. If an existing STM connection key differs from the crawled
 name, set `toolgraph.server_name_map` explicitly before applying policy.
 
 ## 2. Publish a review bundle first
@@ -112,7 +127,7 @@ you judge which tools are visible.
 
 ## 3. Verify review behavior
 
-In the Toolgraph fixture, both `demo__read_note` and `demo__publish_note` remain
+In the Toolgraph fixture, both `policy__read_note` and `policy__publish_note` remain
 visible under review. Calls are allowed, while `stm_admin(action="proxy_health")`
 reports the review would-block count when the MCP client registration sets
 `MEMTOMEM_STM_ADVERTISE_OBSERVABILITY_TOOLS=true`. Restart the client after
@@ -204,7 +219,7 @@ an entry keeps environment values it does not manage. Check that each entry
 points at its role's file, then restart each client and confirm in each role's
 session that the proxied tools listed are only that role's (STM's own `stm_*`
 tools appear alongside them). With the quickstart grants, the reviewer's call
-to `demo__publish_note` is refused and the implementer's succeeds.
+to `policy__publish_note` is refused and the implementer's succeeds.
 `mms gateway status` sees the environment it runs in, not the one the client
 starts STM with, so it does not show an override that reaches STM only from
 the client's environment. The session checks verify behavior, not which file was loaded: two
