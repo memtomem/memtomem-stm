@@ -11,6 +11,7 @@ per-server ``cache`` overrides.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
@@ -926,6 +927,64 @@ class TestTtlZeroPostprocessRetryInvalidation:
         assert session.call_tool.await_count == 2
 
         del overrides["reader"]
+        session.call_tool.return_value = _text_result("fresh-text")
+        result = await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 3  # not served from the stale row
+        assert "fresh-text" in str(result)
+
+
+@pytest.mark.asyncio
+class TestTtlZeroCancelledCallInvalidation:
+    """#1772: ``asyncio.CancelledError`` is a ``BaseException``, so a call
+    cancelled while awaiting the upstream used to leave the disabled-cache
+    dispatch without the invalidation every ``Exception`` gets (#541). The
+    stale row from an earlier positive TTL then answered once the TTL was
+    raised back within its window."""
+
+    @staticmethod
+    async def _cancel_while_awaiting_upstream(mgr, session, args):
+        started = asyncio.Event()
+
+        async def hang(*_a, **_k):
+            started.set()
+            await asyncio.Event().wait()
+
+        session.call_tool.side_effect = hang
+        task = asyncio.create_task(mgr.call_tool("srv", "reader", args))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        session.call_tool.side_effect = None
+
+    async def test_cancelled_call_invalidates_prior_row(self, build):
+        mgr, _, cache = build(tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+        session.call_tool.return_value = _text_result("payload")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert _get(mgr, cache, "reader", {"q": "a"}) is not None
+
+        mgr._config.cache.default_ttl_seconds = 0
+        await self._cancel_while_awaiting_upstream(mgr, session, {"q": "a"})
+
+        assert _get(mgr, cache, "reader", {"q": "a"}) is None
+
+    async def test_cancel_window_does_not_resurface_stale_row(self, build):
+        # The issue's reproduction: cache under a positive TTL, lower it to 0,
+        # cancel an identical call mid-upstream, raise the TTL back within the
+        # row's window. The stale row must not answer.
+        mgr, _, cache = build(global_ttl=3600.0, tools=[_tool("reader", _ann(read_only=True))])
+        session = mgr._connections["srv"].session
+
+        session.call_tool.return_value = _text_result("stale-text")
+        await mgr.call_tool("srv", "reader", {"q": "a"})
+        assert session.call_tool.await_count == 1
+
+        mgr._config.cache.default_ttl_seconds = 0
+        await self._cancel_while_awaiting_upstream(mgr, session, {"q": "a"})
+        assert session.call_tool.await_count == 2
+
+        mgr._config.cache.default_ttl_seconds = 3600.0
         session.call_tool.return_value = _text_result("fresh-text")
         result = await mgr.call_tool("srv", "reader", {"q": "a"})
         assert session.call_tool.await_count == 3  # not served from the stale row
