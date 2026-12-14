@@ -18,6 +18,15 @@ changes inline only. See the deprecation policy in
   (#1780, issue #1746).
   **Behavior change**: `mms import --help` now prints `Host config to scan.
   [default: all]` for `--from`; the option and its default are unchanged.
+- `mms stats` no longer ends in a traceback on Python 3.12 when the metrics
+  DB path cannot be resolved, for example when `~/.memtomem` is a symlink to
+  itself. The compression and cache readers report such a path in their
+  `error` field, as the progressive and surfacing readers already did
+  (#1781, issue #1718).
+  **Behavior change**: on every Python version, `mms stats --json` now sets
+  `compression.error` and `cache.error` for a metrics DB path the OS cannot
+  examine, where 3.13+ reported no error; the text output prints
+  `unreadable: <error>` under Proxy / Cache.
 
 ## [0.8.1] — 2026-12-13
 
