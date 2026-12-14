@@ -42,6 +42,17 @@ changes inline only. See the deprecation policy in
   **Behavior change**: with caching disabled for the tool, a cancelled call
   removes the earlier row, which then no longer answers once the TTL is made
   positive. Positive-TTL behavior is unchanged.
+- With caching disabled for a tool (resolved TTL `0` or less), a call that
+  `stop()` overtakes now still deletes the response-cache row an earlier
+  positive TTL left for the same call (#1785, issue #1773). The call fixes the
+  disabled-cache decision and the cache key before it first waits; before,
+  the delete resolved them again after `stop()` had cleared the connections,
+  so a per-tool or per-server `cache_ttl_seconds: 0` fell back to a positive
+  global TTL and nothing was deleted, and under a global `0` the delete
+  targeted a key no row is stored under.
+  **Behavior change**: such a call removes the earlier row, which then no
+  longer answers after a restart once the TTL is made positive. Positive-TTL
+  behavior is unchanged.
 
 ## [0.8.1] — 2026-12-13
 
