@@ -11,6 +11,15 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Fixed
+
+- The Toolgraph policy gateway guide works from no STM setup: its
+  prerequisites no longer ask for a clean `mms doctor` before any config
+  exists (`mms add` in step 1 creates the file), step 1 uses the prefix
+  `policy` instead of `demo`, which `mms init --demo` already takes, and the
+  guide says to register STM with the MCP client before the first restart.
+  Documentation only. (#PR, issue #1684)
+
 ## [0.8.1] — 2026-12-13
 
 ### Upgrade notes
