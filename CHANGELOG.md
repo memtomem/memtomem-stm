@@ -15,7 +15,7 @@ changes inline only. See the deprecation policy in
 
 - With caching disabled for a tool (resolved TTL `0` or less), a call that
   `stop()` overtakes now still deletes the response-cache row an earlier
-  positive TTL left for the same call (#PR, issue #1773). The call fixes the
+  positive TTL left for the same call (#1785, issue #1773). The call fixes the
   disabled-cache decision and the cache key before it first waits; before,
   the delete resolved them again after `stop()` had cleared the connections,
   so a per-tool or per-server `cache_ttl_seconds: 0` fell back to a positive
