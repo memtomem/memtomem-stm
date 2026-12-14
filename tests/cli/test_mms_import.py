@@ -803,6 +803,18 @@ def test_import_help_shows_registry_workflow_examples(runner):
     ) in note
 
 
+def test_import_help_shows_from_default_once(runner):
+    """The `--from` help states its default only through Click's own
+    ``[default: all]`` suffix, not a second time in the text (#1746)."""
+    from memtomem_stm.cli.proxy import cli
+
+    result = runner.invoke(cli, ["import", "--help"])
+    assert result.exit_code == 0, result.output
+    normalized = " ".join(result.output.split())
+    assert "Host config to scan. [default: all]" in normalized
+    assert normalized.count("default: all") == 1
+
+
 class TestDisplayEscaping:
     """Host configs are plain ``json.loads`` with no character validation, so an
     imported or hand-edited one can carry anything in ``_disp_escapes``'s set
