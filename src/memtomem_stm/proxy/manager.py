@@ -6559,7 +6559,7 @@ class ProxyManager:
                     ),
                     False,
                 )
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 # A raise (upstream fetch failure or a pipeline-stage error)
                 # exits ``_call_tool_inner`` BEFORE any Stage-5 store, so under
                 # a disabled (``ttl<=0``) cache a row frozen at an earlier
@@ -6569,7 +6569,11 @@ class ProxyManager:
                 # (best-effort, gated on ttl<=0 inside the helper) so raised
                 # failures behave like returned ones. The ``isError`` branch
                 # already invalidated and marked its ToolError; skip its
-                # second DELETE.
+                # second DELETE. A cancellation (a ``BaseException``) while
+                # awaiting the upstream or a pipeline stage leaves the same
+                # row behind, so it takes the same backstop (#1772). The
+                # helper is synchronous: nothing here awaits before the
+                # re-raise, so the cancellation propagates unchanged.
                 if not getattr(exc, "_stm_cache_invalidated", False):
                     self._invalidate_disabled_cache(
                         server, tool, upstream_args, cfg_snap=cfg_snap, context_query=context_query

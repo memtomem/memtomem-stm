@@ -11,6 +11,18 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Fixed
+
+- With caching disabled for a tool (resolved TTL `0` or less), a call
+  cancelled while it awaits the upstream or a pipeline stage now deletes the
+  response-cache row an earlier positive TTL left for the same call, as a
+  failed call already did (#PR, issue #1772). Before, cancellation skipped
+  that delete, so the stale row could answer again once the TTL was made
+  positive. The cancellation still propagates unchanged.
+  **Behavior change**: with caching disabled for the tool, a cancelled call
+  removes the earlier row, which then no longer answers once the TTL is made
+  positive. Positive-TTL behavior is unchanged.
+
 ## [0.8.1] — 2026-12-13
 
 ### Upgrade notes
