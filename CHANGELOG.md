@@ -140,15 +140,20 @@ changes inline only. See the deprecation policy in
   options and behavior are unchanged.
 - A response with two or more text blocks that all carry the same
   `annotations` and no block `_meta` is now joined and handled as one
-  annotated block (#1675, #1700, issue #1120), when the response is text-only, the tool is
-  on `delivery_format: "legacy"`, and the result has no `structuredContent`
-  or result-level `_meta`. Only `audience`, `priority` and `lastModified` may
-  be present, equal in type and value after MCP SDK validation (the order of
-  `audience` entries counts; the order of keys does not). The
-  merged block keeps the shared annotations through compression and cache
+  annotated block (#1675, #1700, issue #1120), when the response is text-only
+  and not an error (an `isError` result keeps its envelope), the blocks are the
+  MCP SDK's own `TextContent` with its own `Annotations` (not a subclass, and
+  without retained extra fields), the tool is on `delivery_format: "legacy"`,
+  and the result has no `structuredContent` or result-level `_meta`. Only
+  `audience`, `priority` and `lastModified` may be present, equal in type and
+  value after MCP SDK validation (the order of `audience` entries counts; the
+  order of keys does not). The merged block
+  keeps the shared annotations through compression and cache
   replay, and continuations repeat them within the metadata size limit that
-  applies to a single annotated block; surfaced memories and the index notice
-  stay in plain blocks of their own, as for a single annotated block (#1666).
+  applies to a single annotated block; the index notice, and surfaced
+  memories from an engine that reports their boundaries (a `SurfacedText`, as
+  the built-in engine does; see the #1762 entry), stay in plain blocks of their
+  own, as for a single annotated block (#1666).
   **Behavior change**: such a response no longer takes the block-preserving
   path. It enters the normal pipeline under its existing rules (compression,
   surfacing, indexing, extraction and caching as configured and eligible; a
@@ -326,7 +331,10 @@ changes inline only. See the deprecation policy in
 - The surfacing query built from a proxied tool's Windows path argument now
   holds the path's words: `C:\src\auth\jwt_handler.py` gives
   `src auth jwt handler py`, as `/src/auth/jwt_handler.py` always did, where
-  it used to give `C:\src\auth\jwt handler py` (#1758, issue #1748). The path
+  it used to give `C:\src\auth\jwt handler py` (#1758, issue #1748). This
+  applies only to arguments the extractor reads as paths, those named `path`,
+  `file`, `filepath`, `file_path` or `filename`; a Windows path under any other
+  name, such as `location`, takes the free-text branch as before. The path
   tokenizer now splits on `\` and drops a leading drive prefix followed by a
   separator (`C:\`, `C:/`). A query that the privacy check flags today is
   returned unchanged, so it is still skipped as `sensitive_query`, even where
@@ -442,16 +450,19 @@ changes inline only. See the deprecation policy in
   when the plan is made: a host config retargeted afterwards does not change
   it. A file the writer's own checks find to be the proxy config after
   planning is still refused, as a failed row. **Behavior change**: such a row
-  is no longer in `planned` or `failed`, and the confirm prompt marks it
-  `(manual, not removed)`. A standalone `prune` whose rows are all of this
-  kind exits 0 with `ok: true`, where a Claude Desktop row exited 1 after
+  is no longer in `planned` or `failed`; standalone `prune` lists it as
+  `(manual)` above its plain "Remove from source(s)?" confirmation, and only
+  the post-import confirmation prompt marks it `(manual, not removed)`. A
+  standalone `prune` whose rows are all of this kind exits 0
+  with `ok: true`, where a Claude Desktop row exited 1 after
   consent, and in text
   mode asks no confirmation (`--json` still needs `--yes` or `--dry-run`); a
   run mixing one with writable rows exits 0 when those succeed. The #1724
   exception below still applies. An import whose only prunable rows are of
   this kind prints the "still registered" note instead of the "could not
-  remove" warning, and `add` and `init` exit codes do not change. The
-  `(manual)` heading now reads "mms leaves these registrations in place; the
+  remove" warning (an import under `--json` prints no such note), and `add`
+  and `init` exit codes do not change. The `(manual)` heading
+  now reads "mms leaves these registrations in place; the
   step for each:", a held row there is named with its server and source, and a
   run with nothing to remove says to follow the step for each `(manual)` row.
   When the proxy config is one of Claude Code's own config files, a real
@@ -595,7 +606,10 @@ changes inline only. See the deprecation policy in
   `eject --json` reports a target that is the proxy config at planning time as
   a `plan` row `error` (with the manual step in its text) instead of a
   `failed` row, and dry runs report it too; under `--json` an invalid `--to`
-  is now a result document with `"error": "invalid_target"` and exit 2.
+  is now a result document with `"error": "invalid_target"` and exit 2. A
+  fresh `init --client auto --json` that fails after the client is resolved
+  but before it registers now reports the resolved client in `client`, where
+  0.8.0 reported `"auto"`.
 - An upstream whose `origin.original` (the host entry an import recorded) is
   nested very deeply no longer ends `mms list` in a traceback, nor the
   server's startup copy of its config for daemon discovery (#1706, issue #1621).
@@ -655,9 +669,11 @@ changes inline only. See the deprecation policy in
   owns the lock" and exited, and `mms` writes waited out their timeout.
   **Behavior change**: on every OS, including Linux, where a FIFO lock file
   used to work, such a path now gives "could not open the lock file" for the
-  daemon, `WriteLockUnavailable` (`NotARegularFileError`) for `mms` writes,
-  and `lock_failed` for `mms selection feedback`; the daemon status and stop
-  probes report it as unknown. The selection-log writer keeps appending,
+  daemon and `lock_failed` for `mms selection feedback`, and an `mms` write
+  exits 1 with a message naming `NotARegularFileError` (under `--json`,
+  `config_lock_unavailable` or `mms_lock_unavailable`, depending on which lock
+  it is); the daemon status and stop probes report it as unknown.
+  The selection-log writer keeps appending,
   defers rotation and logs one warning, so the log grows past `max_bytes`
   until the path is replaced; `stm_admin selection_stats` reads without the
   lock, which an older build still rotating through a FIFO lock on Linux can
@@ -695,7 +711,8 @@ changes inline only. See the deprecation policy in
   `mms init` / `mms register` refuse to write it instead of blocking.
   `~/.claude.json` is covered by the next entry.
   **Behavior change**: `mms import` prints a `not inspected` note for each such
-  source, and a Codex user config that parses but whose servers or trust entry
+  source, as `mms host scan` does in text and in its JSON `not_inspected`
+  list, and a Codex user config that parses but whose servers or trust entry
   for the current directory are malformed no longer contributes the entries it
   holds (neither to the scan nor to the `codex mcp list` comparison).
 - `mms host sync --apply` no longer deletes the registry entries imported from
@@ -715,13 +732,16 @@ changes inline only. See the deprecation policy in
   the same file, and its call times out; the entry for #1710 below covers the
   process that timeout used to leave behind.
   **Behavior change**: `mms import` prints a `not inspected` note for such a
-  source, and the text of those two reasons now also names a malformed server
+  source, as `mms host scan` does in text and in its JSON `not_inspected`
+  list, and the text of those two reasons now also names a malformed server
   section.
 - `mms host status` and `mms host sync` no longer abort with an unhandled
   `UnicodeEncodeError` when a host config holds a lone surrogate (such as the
   JSON escape `\ud800`) in an entry's name, `command`, `args` or `env` (#1677, part of
   issue #1349). They skip that entry with the same stderr note as `mms import`,
-  which names the field and never the value. A registry entry the scan matches
+  which shows the entry's name escaped (so a surrogate in the name appears as
+  `\ud800`) and names the field, while command, argument and environment
+  values are withheld. A registry entry the scan matches
   to it is reported `not_inspected` (reason `unencodable_entry`, or the skipped
   source's reason when its baseline's own source was skipped) and kept:
   `sync --apply` neither removes it nor re-stamps or backfills its baseline from
