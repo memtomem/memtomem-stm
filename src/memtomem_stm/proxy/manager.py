@@ -266,6 +266,16 @@ def _upstream_error_row_text(result: Any) -> str:
 
 logger = logging.getLogger(__name__)
 
+#: ``(server, tool, resolved_ttl, config_fingerprint)`` that a call on the
+#: disabled-cache path (resolved TTL ``<= 0``) pinned before its first await,
+#: for ``ProxyManager._invalidate_disabled_cache`` (#1773). Both values read
+#: ``ProxyManager._connections``; once ``stop()`` clears it mid-call, resolving
+#: them again falls back to the global TTL and an empty fingerprint, so the
+#: delete would be skipped or would target a key no row is stored under.
+_DISABLED_CACHE_PIN: contextvars.ContextVar[tuple[str, str, float | None, str] | None] = (
+    contextvars.ContextVar("stm_disabled_cache_pin", default=None)
+)
+
 
 def _describe_llm_destination(llm: LLMCompressorConfig) -> str:
     """Human-readable provider + endpoint for the #610 startup warning."""
@@ -6552,6 +6562,23 @@ class ProxyManager:
         # tool exactly as the global ttl<=0 does (per-row TTL is frozen at write).
         cache_ttl = self._resolve_cache_ttl(server, tool, cfg_snap=cfg_snap)
         if self._cache is None or (cache_ttl is not None and cache_ttl <= 0):
+            # Pin the disabled-cache decision and the key fingerprint before the
+            # first await, while the connection is still registered: a ``stop()``
+            # during the call clears ``_connections``, and every invalidation
+            # this call makes must still target the row it would have read
+            # (#1773). Without a cache there is nothing to invalidate.
+            pin_token = (
+                _DISABLED_CACHE_PIN.set(
+                    (
+                        server,
+                        tool,
+                        cache_ttl,
+                        self._cache_key_fingerprint(server, tool, cfg_snap=cfg_snap),
+                    )
+                )
+                if self._cache is not None
+                else None
+            )
             try:
                 return (
                     await self._call_tool_inner(
@@ -6575,6 +6602,9 @@ class ProxyManager:
                         server, tool, upstream_args, cfg_snap=cfg_snap, context_query=context_query
                     )
                 raise
+            finally:
+                if pin_token is not None:
+                    _DISABLED_CACHE_PIN.reset(pin_token)
 
         # Cache-eligibility gate (MCP annotations / per-tool|server ``cache``
         # override): a tool the policy deems non-cacheable — e.g. a self-declared
@@ -8345,7 +8375,14 @@ class ProxyManager:
         """
         if self._cache is None:
             return
-        ttl = self._resolve_cache_ttl(server, tool, cfg_snap=cfg_snap)
+        # A call on the disabled-cache path pinned both values before its
+        # first await (#1773); anything else resolves them here, as before.
+        pin = _DISABLED_CACHE_PIN.get()
+        pinned_fp: str | None = None
+        if pin is not None and pin[0] == server and pin[1] == tool:
+            ttl, pinned_fp = pin[2], pin[3]
+        else:
+            ttl = self._resolve_cache_ttl(server, tool, cfg_snap=cfg_snap)
         if ttl is not None and ttl <= 0:
             try:
                 self._cache.invalidate(
@@ -8353,7 +8390,11 @@ class ProxyManager:
                     tool,
                     cache_args,
                     context_query=context_query,
-                    config_fingerprint=self._cache_key_fingerprint(server, tool, cfg_snap=cfg_snap),
+                    config_fingerprint=(
+                        pinned_fp
+                        if pinned_fp is not None
+                        else self._cache_key_fingerprint(server, tool, cfg_snap=cfg_snap)
+                    ),
                 )
             except Exception:
                 logger.warning(
