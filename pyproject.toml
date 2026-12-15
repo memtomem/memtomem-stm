@@ -104,7 +104,7 @@ memtomem-stm-proxy = "memtomem_stm.cli.proxy:cli"
 mms = "memtomem_stm.cli.proxy:cli"
 
 [project.urls]
-Homepage = "https://github.com/memtomem/memtomem-stm"
+Homepage = "https://memtomem.com/stm/"
 Repository = "https://github.com/memtomem/memtomem-stm"
 Issues = "https://github.com/memtomem/memtomem-stm/issues"
 Documentation = "https://memtomem.com/stm/overview/"
