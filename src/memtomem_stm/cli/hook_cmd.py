@@ -369,6 +369,12 @@ def _compression_candidate(
     if len(stdout) <= cfg.max_chars or _already_compressed(stdout):
         status = "already_compressed" if _already_compressed(stdout) else "below_threshold"
         return BuiltinCompressionOutcome(status, original_chars=len(stdout))
+    persisted_path = original.get("persistedOutputPath")
+    if isinstance(persisted_path, str) and persisted_path:
+        # Claude Code saved the full output to a file, and the model gets its
+        # preview and that path whatever the hook returns. A replacement would
+        # only change the preview's text and record a saving that never happened.
+        return BuiltinCompressionOutcome("host_persisted", original_chars=len(stdout))
     if cfg.max_chars <= len(_COMPRESS_PREFIX):
         # A budget that cannot even hold the sentinel cannot produce a
         # meaningful replacement — prepending anyway would EXPAND the
@@ -391,9 +397,9 @@ def compress_builtin(
 
     Gate (:func:`_compression_candidate`): ``cfg.enabled`` + PostToolUse +
     ``canonical_tool == "shell"`` + a safe result + ``stdout`` longer than
-    ``cfg.max_chars`` + not already compressed + a budget that holds the
-    sentinel. The strategy is fixed to :class:`TruncateCompressor`
-    (self-contained — no chunk-store callback,
+    ``cfg.max_chars`` + not already compressed + not saved to a file by the
+    host + a budget that holds the sentinel. The strategy is fixed to
+    :class:`TruncateCompressor` (self-contained — no chunk-store callback,
     unlike SELECTIVE/HYBRID/PROGRESSIVE, whose retrieval tools live in the
     separate ``mms`` server process). ``cfg.max_chars`` budgets the *whole*
     replacement stdout: the sentinel prefix is reserved out of the compressor's

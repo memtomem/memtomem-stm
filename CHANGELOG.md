@@ -13,6 +13,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms hook` no longer replaces Bash output that Claude Code has already saved
+  to a file (`persistedOutputPath` in the tool response). The model gets Claude
+  Code's preview and the file's path for such a result whatever the hook
+  returns, so `mms stats` counted a saving that never happened. It needs the
+  opt-in output replacement and a saved output STM would still have replaced,
+  for example with `bashOutputMaxChars` at 20,000.
+  **Behavior change**: such a call is recorded with the new status
+  `host_persisted` and no saving, and the preview no longer starts with STM's
+  `⟦stm-compressed⟧` marker. Saved output that `min_retention` already kept STM
+  from replacing is now counted as `host_persisted` instead of
+  `retention_guard`.
 - `mms import --help` states the `--from` default once. The help text no
   longer repeats `(default: all)` before Click's own `[default: all]`
   (#1780, issue #1746).
