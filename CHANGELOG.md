@@ -56,7 +56,7 @@ changes inline only. See the deprecation policy in
 - The native hooks guide points to Claude Code's `bashOutputMaxChars` setting
   before STM's opt-in Bash output replacement, because the setting keeps the
   full output in a file the model can read, and says how the two interact.
-  Documentation only.
+  Documentation only. (#1789)
 
 ## [0.8.1] — 2026-12-13
 
