@@ -16,11 +16,14 @@ changes inline only. See the deprecation policy in
 ### Upgrade notes
 
 - **`mms hook` leaves Bash output that Claude Code saved to a file alone.**
-  With the opt-in Bash output replacement on, such a call is recorded with the
-  new status `host_persisted` and no saving, and the model's preview no longer
-  starts with STM's `⟦stm-compressed⟧` marker; saved output STM had declined
-  as `retention_guard` or `budget_too_small` is now counted as
-  `host_persisted` too (#1790).
+  With the opt-in Bash output replacement on, saved output that STM would
+  otherwise have replaced (over `max_chars`, not already compressed, and not
+  an `unsafe_result`) is recorded with the new status `host_persisted` and no
+  saving, and the model's preview no longer starts with STM's
+  `⟦stm-compressed⟧` marker. Saved output that STM used to decline as
+  `retention_guard` or `budget_too_small` is now counted as `host_persisted`
+  too; saved output that is `below_threshold`, `already_compressed` or
+  `unsafe_result` keeps that status (#1790).
 - **A disabled cache deletes the earlier row in two more cases.** With a tool's
   resolved cache TTL at `0` or less, a call that is cancelled (#1784) or that
   `stop()` overtakes (#1785) now deletes the response-cache row an earlier
