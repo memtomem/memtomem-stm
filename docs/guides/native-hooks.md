@@ -170,6 +170,23 @@ export MEMTOMEM_STM_HOOK__COMPRESSION__ENABLED=true
 export MEMTOMEM_STM_HOOK__COMPRESSION__MIN_RETENTION=0.65
 ```
 
+Before you turn it on, consider Claude Code's own `bashOutputMaxChars` setting
+([settings reference](https://code.claude.com/docs/en/settings-reference#bashoutputmaxchars);
+Claude Code 2.1.261 or later). It saves larger successful Bash output to a file
+and gives the model a short preview and the file's path, so the model can read
+back what was left out. STM's replacement drops that text and has no way to
+return it.
+
+```json
+{ "bashOutputMaxChars": 12000 }
+```
+
+The two overlap. The hook receives at most `bashOutputMaxChars` characters of
+`stdout`, so at or below STM's `max_chars` (16,000 by default) STM has nothing
+to replace. Above it, output that Claude Code saved to a file still reaches the
+model as a preview and the path, so replacing it saves nothing. Checked with
+Claude Code 2.1.348.
+
 Replacement also requires the hook command to pass `--host claude`, which
 `mms hook install --host claude --apply` writes. A bare `mms hook`
 auto-detects the host, and auto-detection cannot tell Claude from Codex, so it
