@@ -194,8 +194,8 @@ never replaces output. On a call that auto-detection routes to the Claude
 adapter (its fallback; a payload with a non-empty Codex `turn_id` goes to the
 Codex adapter and gets no warning) and that compression would have attempted (a
 Bash result that passes every check made before the compressor runs: safe,
-structured, over `max_chars`, not already compressed, and a budget larger than
-the sentinel and its newline), the hook still passes the output through,
+structured, over `max_chars`, not already compressed, not saved to a file by
+Claude Code, and a budget larger than the sentinel and its newline), the hook still passes the output through,
 prints a warning to stderr, and returns it as `systemMessage`, which Claude Code
 and Codex document as a warning shown to the user. Claude Code does not show the stderr of a hook
 that exits 0 outside its debug log.

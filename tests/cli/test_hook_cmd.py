@@ -997,6 +997,9 @@ def test_daemon_turning_a_call_away_is_a_skip_not_an_outage(
 
 _BIG_STDOUT = "log line %d\n" % 0 + "".join(f"log line {i}\n" for i in range(1, 4000))  # ~50KB
 _CFG = HookCompressionConfig(enabled=True, max_chars=2000, min_retention=0.0)
+# What Claude Code adds to ``tool_response`` when it saved the output to a file.
+# ``persistedOutputSize`` comes with it; the path alone decides.
+_HOST_PERSISTED = {"persistedOutputPath": "/tmp/session/tool-results/b1.txt"}
 
 
 @pytest.fixture(autouse=True)
@@ -1079,6 +1082,24 @@ def test_compress_noop_when_small():
 def test_compress_noop_when_disabled():
     cfg = HookCompressionConfig(enabled=False, max_chars=2000)
     assert maybe_compress_builtin(_bash_call({"stdout": _BIG_STDOUT}), cfg) is None
+
+
+@pytest.mark.parametrize("path", [None, "", 0, 1])
+def test_compress_still_runs_without_a_persisted_path(path: Any):
+    outcome = compress_builtin(
+        _bash_call({"stdout": _BIG_STDOUT, "persistedOutputPath": path}), _CFG
+    )
+    assert outcome.status == "compressed"
+
+
+def test_compress_leaves_host_persisted_output_alone():
+    # Claude Code shows the model its own preview and path for this result, so a
+    # replacement would be recorded as a saving that never reached the model.
+    outcome = compress_builtin(_bash_call({"stdout": _BIG_STDOUT, **_HOST_PERSISTED}), _CFG)
+    assert outcome.status == "host_persisted"
+    assert outcome.replacement is None
+    assert outcome.original_chars == len(_BIG_STDOUT)
+    assert outcome.compressed_chars == 0
 
 
 def test_compress_retention_guard_passes_through_large_output():
@@ -1580,6 +1601,7 @@ def test_every_compression_status_is_a_recorded_status(monkeypatch: pytest.Monke
             "already_compressed",
         ),
         (_bash_call({"stdout": "ok"}), _CFG, "below_threshold"),
+        (_bash_call({**big, **_HOST_PERSISTED}), _CFG, "host_persisted"),
         (
             _bash_call(big),
             HookCompressionConfig(enabled=True, max_chars=1, min_retention=0.0),
@@ -2342,6 +2364,11 @@ def test_refused_notice_also_covers_output_the_retention_guard_would_keep(
         pytest.param({}, _bash_payload({"stdout": _BIG_STDOUT, "exitCode": 1}), id="unsafe_result"),
         pytest.param({}, _bash_payload({"stdout": _BIG_STDOUT}, tool="Read"), id="ineligible_tool"),
         pytest.param({}, _bash_payload(_BIG_STDOUT), id="unsupported_shape"),
+        pytest.param(
+            {},
+            _bash_payload({"stdout": _BIG_STDOUT, **_HOST_PERSISTED}),
+            id="host_persisted",
+        ),
         pytest.param(
             {},
             _bash_payload({"stdout": f"{_COMPRESS_SENTINEL}\n{_BIG_STDOUT}"}),
