@@ -118,6 +118,7 @@ HOOK_COMPRESSION_STATUSES = frozenset(
         # Not compressed, by gate:
         "below_threshold",
         "already_compressed",
+        "host_persisted",
         "retention_guard",
         "budget_too_small",
         "unsafe_result",
