@@ -11,6 +11,35 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.2] — 2026-12-16
+
+### Upgrade notes
+
+- **`mms hook` leaves Bash output that Claude Code saved to a file alone.**
+  With the opt-in Bash output replacement on, such a call is recorded with the
+  new status `host_persisted` and no saving, and the model's preview no longer
+  starts with STM's `⟦stm-compressed⟧` marker; saved output STM had declined
+  as `retention_guard` or `budget_too_small` is now counted as
+  `host_persisted` too (#1790).
+- **A disabled cache deletes the earlier row in two more cases.** With a tool's
+  resolved cache TTL at `0` or less, a call that is cancelled (#1784) or that
+  `stop()` overtakes (#1785) now deletes the response-cache row an earlier
+  positive TTL left for the same call, so that row no longer answers once the
+  TTL is made positive again. Positive-TTL behavior is unchanged.
+- **Two CLI outputs change.** `mms stats --json` sets `compression.error` and
+  `cache.error` for a metrics DB path the OS cannot examine, on every Python
+  version, and the text output prints `unreadable: <error>` under Proxy /
+  Cache (#1781). `mms import --help` prints the `--from` default once
+  (#1780).
+
+### Changed
+
+- The package's PyPI `Homepage` link now points to the STM product page
+  (`https://memtomem.com/stm/`) instead of the GitHub repository, and the
+  README, which is also the PyPI description, opens with links to the product
+  page, its Korean version, the interactive preview and the documentation.
+  Documentation only. (#1787)
+
 ### Fixed
 
 - `mms hook` no longer replaces Bash output that Claude Code has already saved
