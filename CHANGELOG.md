@@ -18,7 +18,7 @@ changes inline only. See the deprecation policy in
   Code's preview and the file's path for such a result whatever the hook
   returns, so `mms stats` counted a saving that never happened. It needs the
   opt-in output replacement and a saved output STM would still have replaced,
-  for example with `bashOutputMaxChars` at 20,000.
+  for example with `bashOutputMaxChars` at 20,000 (#1790).
   **Behavior change**: such a call is recorded with the new status
   `host_persisted` and no saving, and the preview no longer starts with STM's
   `⟦stm-compressed⟧` marker. Saved output that STM already declined to replace
