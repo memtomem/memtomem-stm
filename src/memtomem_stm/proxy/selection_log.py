@@ -114,6 +114,7 @@ from memtomem_stm.utils.fileio import (
     open_regular_file,
     open_regular_file_for_append,
 )
+from memtomem_stm.utils.json_equal import json_equal
 from memtomem_stm.utils.locking import (
     NotARegularFileError,
     open_lock_fd,
@@ -972,33 +973,6 @@ class SelectionLogUnreadable(OSError):
 _ORDER_KEY = "_order"
 
 
-def _json_equal(left: Any, right: Any) -> bool:
-    """Whether two parsed JSON values are the same VALUE.
-
-    Not Python's ``==``, which folds ``True`` into ``1`` and ``False`` into
-    ``0`` — JSON has no such identity, and two records that disagree about a
-    boolean field are two different records however Python compares them. Not
-    a comparison of serialized forms either, which would split ``1`` from
-    ``1.0``: JSON has one number type, and the writer's own round-trip can
-    change which side of that a value lands on.
-    """
-    if isinstance(left, bool) or isinstance(right, bool):
-        return left is right
-    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(
-            _json_equal(value, right[key]) for key, value in left.items()
-        )
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(
-            _json_equal(a, b) for a, b in zip(left, right, strict=True)
-        )
-    if type(left) is not type(right):
-        return False
-    return bool(left == right)
-
-
 def records_conflict(left: dict[str, Any], right: dict[str, Any]) -> bool:
     """Whether two copies of one ``selection_id`` DISAGREE.
 
@@ -1009,7 +983,7 @@ def records_conflict(left: dict[str, Any], right: dict[str, Any]) -> bool:
     ``selection_eval._observed_telemetry``, so the labelling command and the
     reader it writes for cannot disagree about what a duplicate is.
     """
-    return not _json_equal(
+    return not json_equal(
         {k: v for k, v in left.items() if k != _ORDER_KEY},
         {k: v for k, v in right.items() if k != _ORDER_KEY},
     )

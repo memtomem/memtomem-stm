@@ -89,6 +89,7 @@ from memtomem_stm.mms.secrets import REDACTED_DISPLAY
 from memtomem_stm.proxy import prefixes, tool_name_budget
 from memtomem_stm.proxy.staged_status import ProbeStage, StagedProbeResult
 from memtomem_stm.utils.fileio import atomic_write_text, read_regular_text
+from memtomem_stm.utils.json_equal import json_equal
 from memtomem_stm.utils.redact import (
     diagnostic_url as _diagnostic_url,
     exception_summary,
@@ -9986,7 +9987,11 @@ def _payload_secret_keys(payload: dict[str, Any]) -> list[str]:
 def _dict_diff_paths(
     expected: dict[str, Any], actual: dict[str, Any], prefix: str = ""
 ) -> list[str]:
-    """Dotted paths where ``actual`` deviates from ``expected`` (post-write verify)."""
+    """Dotted paths where ``actual`` deviates from ``expected`` (post-write verify).
+
+    Values compare as JSON (:func:`json_equal`): ``1`` and ``True`` differ,
+    ``1`` and ``1.0`` do not (#1796).
+    """
     paths: list[str] = []
     for key in expected.keys() | actual.keys():
         dotted = f"{prefix}{key}"
@@ -9996,7 +10001,7 @@ def _dict_diff_paths(
             paths.append(f"{dotted} (added)")
         elif isinstance(expected[key], dict) and isinstance(actual[key], dict):
             paths.extend(_dict_diff_paths(expected[key], actual[key], prefix=f"{dotted}."))
-        elif expected[key] != actual[key]:
+        elif not json_equal(expected[key], actual[key]):
             paths.append(f"{dotted} (changed)")
     return sorted(paths)
 
@@ -10385,8 +10390,8 @@ def _resolve_eject_plan(
     if isinstance(original, dict) and _has_unreadable_type(original):
         # STM's discovery never captures one (#1267). Refuse before anything
         # is written or removed, ``--force`` included: unnormalized, the
-        # original gets no drift check, and no-clobber falls back to raw
-        # equality, where ``True == 1`` calls two different entries the same.
+        # original gets no drift check, and restoring it would trade the STM
+        # registration for a host entry that discovery itself skips.
         return _EjectPlan(
             name=name,
             error=(
@@ -10470,7 +10475,7 @@ def _resolve_eject_plan(
                 )
         # A missing signature on either side is NEVER an idempotent match:
         # full structural equality is the only skip condition (#475 R1 M1).
-        elif existing == payload:
+        elif json_equal(existing, payload):
             skip_write = True
         elif force:
             overwrite = True
@@ -10628,7 +10633,7 @@ def _eject_verify(plan: _EjectPlan) -> list[str]:
     AND on the skipped-write path, where the no-clobber identity match
     normalizes (dangerous env keys dropped, header names folded) and
     ignores host-only fields. Only a host entry deep-equal to
-    the payload may release the STM entry.
+    the payload, compared as JSON values, may release the STM entry.
 
     Two outcomes are not mismatches and raise :class:`_HostConfigReadError`
     instead, because ``--accept-schema-loss`` accepts a mismatch: a host file
