@@ -9,11 +9,11 @@ def json_equal(left: Any, right: Any) -> bool:
     """Whether two parsed JSON values are the same VALUE.
 
     Not Python's ``==``, which folds ``True`` into ``1`` and ``False`` into
-    ``0`` — JSON has no such identity, and two records that disagree about a
-    boolean field are two different records however Python compares them. Not
-    a comparison of serialized forms either, which would split ``1`` from
-    ``1.0``: JSON has one number type, and the writer's own round-trip can
-    change which side of that a value lands on.
+    ``0`` — JSON has no such identity, and two objects that disagree about a
+    boolean field are different however Python compares them. Not a comparison
+    of serialized forms either, which would split ``1`` from ``1.0``: JSON has
+    one number type, and a round-trip through another writer can change which
+    side of that a value lands on.
     """
     if isinstance(left, bool) or isinstance(right, bool):
         return left is right

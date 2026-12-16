@@ -14,9 +14,9 @@ changes inline only. See the deprecation policy in
 ### Upgrade notes
 
 - **`mms eject` tells a boolean from a number.** A host entry that differs
-  from the captured original only by `true` where the original has `1`, or
-  `false` where it has `0`, no longer counts as identical, so an eject that
-  removed the STM entry now exits 1 and keeps it. When the two entries name
+  from the captured original only in holding `true` for `1`, `false` for `0`,
+  or the reverse, no longer counts as identical, so an eject that removed the
+  STM entry now exits 1 and keeps it. When the two entries name
   the same server, `--accept-schema-loss` removes the STM entry anyway. When
   either has no command or URL, `--force` writes the captured value.
 
