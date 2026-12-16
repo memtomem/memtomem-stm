@@ -998,10 +998,8 @@ def test_daemon_turning_a_call_away_is_a_skip_not_an_outage(
 _BIG_STDOUT = "log line %d\n" % 0 + "".join(f"log line {i}\n" for i in range(1, 4000))  # ~50KB
 _CFG = HookCompressionConfig(enabled=True, max_chars=2000, min_retention=0.0)
 # What Claude Code adds to ``tool_response`` when it saved the output to a file.
-_HOST_PERSISTED = {
-    "persistedOutputPath": "/tmp/session/tool-results/b1.txt",
-    "persistedOutputSize": 108_894,
-}
+# ``persistedOutputSize`` comes with it; the path alone decides.
+_HOST_PERSISTED = {"persistedOutputPath": "/tmp/session/tool-results/b1.txt"}
 
 
 @pytest.fixture(autouse=True)
@@ -1086,7 +1084,7 @@ def test_compress_noop_when_disabled():
     assert maybe_compress_builtin(_bash_call({"stdout": _BIG_STDOUT}), cfg) is None
 
 
-@pytest.mark.parametrize("path", [None, "", 0])
+@pytest.mark.parametrize("path", [None, "", 0, 1])
 def test_compress_still_runs_without_a_persisted_path(path: Any):
     outcome = compress_builtin(
         _bash_call({"stdout": _BIG_STDOUT, "persistedOutputPath": path}), _CFG

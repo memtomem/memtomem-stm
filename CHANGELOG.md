@@ -21,9 +21,9 @@ changes inline only. See the deprecation policy in
   for example with `bashOutputMaxChars` at 20,000.
   **Behavior change**: such a call is recorded with the new status
   `host_persisted` and no saving, and the preview no longer starts with STM's
-  `⟦stm-compressed⟧` marker. Saved output that `min_retention` already kept STM
-  from replacing is now counted as `host_persisted` instead of
-  `retention_guard`.
+  `⟦stm-compressed⟧` marker. Saved output that STM already declined to replace
+  as `retention_guard` or `budget_too_small` is now counted as
+  `host_persisted`.
 - `mms import --help` states the `--from` default once. The help text no
   longer repeats `(default: all)` before Click's own `[default: all]`
   (#1780, issue #1746).
