@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1425,7 +1425,10 @@ class ProxyManager:
         # that name, so a name in this set never has its text copy rewritten
         # again, whichever upstream tool later answers to it. Kept for this
         # manager's lifetime, across its stop()/start() cycles: a client's
-        # cached listing outlives them. A new manager starts empty. Bounded: past the cap the rewrite is turned off for every
+        # cached listing outlives them. A new manager starts empty. A call is
+        # checked under the name it was dispatched with, and keeps the value
+        # when its connection was replaced before assembly (#1766).
+        # Bounded: past the cap the rewrite is turned off for every
         # tool instead (``_sdk_rewrite_disabled``), which keeps every recorded
         # restriction in force without growing.
         self._sdk_schema_tainted: set[str] = set()
@@ -6303,7 +6306,12 @@ class ProxyManager:
         # selected tool against the advertised set verbatim. Connect-time
         # snapshot on purpose — ``prefix`` is restart-only, like the
         # advertisement it must match.
-        selected_tool = f"{self._connections[server].config.prefix}__{tool}"
+        # The same read pins the name and connection the #1756 rewrite checks
+        # at assembly (#1766): before the first await, since a restart can
+        # land while the call waits on the cache lock or a pipeline stage.
+        dispatch_conn = self._connections[server]
+        selected_tool = f"{dispatch_conn.config.prefix}__{tool}"
+        dispatch_pin = _SdkRewritePin(conn=dispatch_conn, name=selected_tool)
         candidate_features, ranker_version = self._rank_candidates(arguments, cfg_snap=cfg_snap)
         selection_id = self._log_selection(
             server, selected_tool, arguments, trace_id, candidate_features, ranker_version
@@ -6315,7 +6323,12 @@ class ProxyManager:
         ):
             try:
                 result, cache_hit = await self._call_tool_guarded(
-                    server, tool, arguments, trace_id=trace_id, cfg_snap=cfg_snap
+                    server,
+                    tool,
+                    arguments,
+                    trace_id=trace_id,
+                    cfg_snap=cfg_snap,
+                    dispatch_pin=dispatch_pin,
                 )
             except Exception as exc:
                 # Upstream/transport/timeout/protocol errors are already
@@ -6516,6 +6529,7 @@ class ProxyManager:
         *,
         trace_id: str,
         cfg_snap: ProxyConfig,
+        dispatch_pin: _SdkRewritePin | None = None,
     ) -> tuple[str | list | CallToolResult, bool]:
         """Cache stampede guard: serialize identical concurrent ``call_tool``
         invocations on a per-key lock, so a cold cache + duplicate requests
@@ -6582,7 +6596,12 @@ class ProxyManager:
             try:
                 return (
                     await self._call_tool_inner(
-                        server, tool, arguments, trace_id=trace_id, cfg_snap=cfg_snap
+                        server,
+                        tool,
+                        arguments,
+                        trace_id=trace_id,
+                        cfg_snap=cfg_snap,
+                        dispatch_pin=dispatch_pin,
                     ),
                     False,
                 )
@@ -6620,7 +6639,12 @@ class ProxyManager:
         if not self._tool_cache_eligible(server, tool, cfg_snap=cfg_snap):
             return (
                 await self._call_tool_inner(
-                    server, tool, arguments, trace_id=trace_id, cfg_snap=cfg_snap
+                    server,
+                    tool,
+                    arguments,
+                    trace_id=trace_id,
+                    cfg_snap=cfg_snap,
+                    dispatch_pin=dispatch_pin,
                 ),
                 False,
             )
@@ -6683,6 +6707,7 @@ class ProxyManager:
                 cfg_snap=cfg_snap,
                 config_fp=config_fp,
                 cache_miss_recorded=True,
+                dispatch_pin=dispatch_pin,
             ), False
 
     def _server_cfg(self, conn: UpstreamConnection, cfg_snap: ProxyConfig) -> UpstreamServerConfig:
@@ -8197,12 +8222,23 @@ class ProxyManager:
                 return
             self._sdk_schema_tainted.add(key)
 
-    def _sdk_rewrite_allowed(self, server: str, tool: str) -> bool:
-        """Whether ``tool``'s text copy may follow the compressed text (#1756)."""
+    def _sdk_rewrite_allowed(
+        self, server: str, tool: str, *, pinned: _SdkRewritePin | None = None
+    ) -> bool:
+        """Whether ``tool``'s text copy may follow the compressed text (#1756).
+
+        ``pinned`` is what the call was dispatched on (#1766). When the
+        connection it names is no longer the one registered for ``server``, the
+        client may know the tool by another name, so the value is kept; and the
+        name checked is the one the call was dispatched under.
+        """
         conn = self._connections.get(server)
         if conn is None or self._sdk_rewrite_disabled:
             return False
-        if f"{conn.config.prefix}__{tool}" in self._sdk_schema_tainted:
+        if pinned is not None and pinned.conn is not conn:
+            return False
+        name = pinned.name if pinned is not None else f"{conn.config.prefix}__{tool}"
+        if name in self._sdk_schema_tainted:
             return False
         return _is_sdk_text_wrapper_schema(self._tool_output_schema(server, tool))
 
@@ -8649,6 +8685,7 @@ class ProxyManager:
         cfg_snap: ProxyConfig,
         config_fp: str | None = None,
         cache_miss_recorded: bool = False,
+        dispatch_pin: _SdkRewritePin | None = None,
     ) -> str | list | CallToolResult:
         # Public entry point ``call_tool`` generates the trace_id and passes
         # it in so it can match the enclosing Langfuse span. Direct callers
@@ -8699,6 +8736,13 @@ class ProxyManager:
         cache_identity = _connection_cache_identity(
             self._server_cfg(self._connections[server], cfg_snap)
         )
+        # ``call_tool`` pins the #1756 rewrite's name and connection at
+        # dispatch (#1766); a direct caller is pinned here, before any await.
+        if dispatch_pin is None:
+            dispatch_conn = self._connections[server]
+            dispatch_pin = _SdkRewritePin(
+                conn=dispatch_conn, name=f"{dispatch_conn.config.prefix}__{tool}"
+            )
 
         # Snapshot the cache-key args BEFORE injecting ``_trace_id`` below.
         # The cache lookup at L771 used the original args (no ``_trace_id``);
@@ -8795,7 +8839,8 @@ class ProxyManager:
         # first text block's ``_meta``/``annotations`` survive via
         # ``model_copy``, and ``structuredContent``/``meta`` bypass shaping on
         # their way to the client and to the cache envelope (#761, #1101) —
-        # except the SDK's text copy, which follows the compressed text (#1756).
+        # except the SDK's text copy, which follows the compressed text when the
+        # rewrite is allowed (#1756).
         # That match is read here, before the scrub, so the scrub cannot make
         # two fields equal that the upstream sent different.
         sdk_text_wrapper = _is_sdk_text_wrapper(result)
@@ -9234,10 +9279,12 @@ class ProxyManager:
             # SDK's own unconstrained schema, and only for a tool every listing
             # this process received gave that schema: the client validates
             # against whichever listing it holds, which may be an older one.
+            # The name is the one the call was dispatched under, and a call
+            # whose connection was replaced meanwhile keeps the value (#1766).
             compressed_text = str(comp.compressed)
             if sdk_text_wrapper and len(compressed_text) < len(cleaned):
                 sdk_text_copy_shortened = True
-                if self._sdk_rewrite_allowed(server, tool):
+                if self._sdk_rewrite_allowed(server, tool, pinned=dispatch_pin):
                     structured_content = {"result": compressed_text}
             prepared_output = _assemble_result(
                 final_result,
@@ -9465,6 +9512,15 @@ def _is_sdk_text_wrapper(result: Any) -> bool:
 # How many client-visible names ``ProxyManager._sdk_schema_tainted`` holds
 # before the #1756 rewrite is turned off for every tool instead.
 _SDK_SCHEMA_TAINT_CAP = 4096
+
+
+class _SdkRewritePin(NamedTuple):
+    """The connection a call was dispatched on and the client-visible name it
+    had then (#1766). ``prefix`` is restart-only, so a stop()/start() can give
+    the same server key another name while a call is in flight."""
+
+    conn: UpstreamConnection
+    name: str
 
 
 def _is_sdk_text_wrapper_schema(schema: Any) -> bool:

@@ -22,6 +22,13 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
+  checked under the name and connection the call was dispatched on. A call in
+  flight across an internal stop and start that gave its server another
+  `prefix` was checked under the new name, so a client whose listing gave the
+  old name a constrained schema could receive the rewritten value. A call
+  whose connection was replaced before its response was assembled now keeps
+  the upstream value (issue #1766).
 - `mms eject` compares the host entry with the captured original as JSON
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way

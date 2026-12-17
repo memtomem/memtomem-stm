@@ -78,6 +78,10 @@ STM rewrites the value only when all of these hold:
   its internal stop and start, not across a new proxy), even after the SDK's
   schema comes back or another upstream tool takes the name. Past 4,096 such
   names the rewrite is off for every tool for as long as the proxy runs;
+- the connection the call was dispatched on is still the one STM holds when it
+  assembles the response, and the name checked above is the one the call was
+  dispatched under. A call in flight across an internal stop and start keeps
+  the upstream value;
 - the compressed text is strictly shorter, in characters, than the text after
   cleaning and `max_upstream_chars`. Equal or longer output keeps the upstream
   value: a response compression returned whole, one that only cleaning or
