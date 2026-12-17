@@ -26,7 +26,7 @@ changes inline only. See the deprecation policy in
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way
   passed as identical and the STM entry holding the original value was
-  removed (issue #1796).
+  removed (#1798, issue #1796).
   **Behavior change**: when the two entries name the same server, eject now
   exits 1, keeps the STM entry and lists the path as `(changed)`;
   `--accept-schema-loss` still removes the STM entry. When either entry has no
