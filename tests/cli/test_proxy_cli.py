@@ -13694,6 +13694,123 @@ class TestEjectCommand:
         assert fake_claude_host["calls"] == []
         assert "demo" not in self._stm_servers(config)
 
+    # ── JSON-value comparison: a boolean is not a number (#1796) ──
+
+    _SIGNATURES = pytest.mark.parametrize(
+        "base", [{"command": "npx"}, {}], ids=["with-command", "no-signature"]
+    )
+    _DIFFERENT_VALUES = pytest.mark.parametrize(
+        ("captured", "live", "changed"),
+        [
+            (1, 2, "hostOnly"),  # control: refused under Python equality too
+            (1, True, "hostOnly"),
+            (True, 1, "hostOnly"),
+            (0, False, "hostOnly"),
+            ({"n": 1}, {"n": True}, "hostOnly.n"),
+            ([1], [True], "hostOnly"),
+            ([{"n": 1}], [{"n": True}], "hostOnly"),
+        ],
+        ids=json.dumps,
+    )
+
+    def _seed_host_only(self, config: Path, tmp_path: Path, base: dict, captured, live) -> Path:
+        """A captured original and a live ``.mcp.json`` entry sharing ``base``."""
+        target = tmp_path / "proj" / ".mcp.json"
+        target.parent.mkdir()
+        target.write_text(
+            json.dumps({"mcpServers": {"demo": {**base, "hostOnly": live}}}), encoding="utf-8"
+        )
+        original = {**base, "hostOnly": captured}
+        self._seed_config(
+            config,
+            {"demo": _eject_entry(kind="mcp-json", path=str(target), original=original)},
+        )
+        return target
+
+    @_DIFFERENT_VALUES
+    def test_a_live_value_of_another_json_type_keeps_the_stm_entry(
+        self, runner, config, tmp_path, captured, live, changed
+    ):
+        target = self._seed_host_only(config, tmp_path, {"command": "npx"}, captured, live)
+        before = target.read_bytes()
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert f"does not match the captured original ({changed} (changed))" in result.output
+        assert target.read_bytes() == before
+        assert "demo" in self._stm_servers(config)
+
+    @_DIFFERENT_VALUES
+    def test_accept_schema_loss_names_a_value_of_another_json_type(
+        self, runner, config, tmp_path, captured, live, changed
+    ):
+        target = self._seed_host_only(config, tmp_path, {"command": "npx"}, captured, live)
+        before = target.read_bytes()
+
+        result = runner.invoke(
+            cli, ["eject", "demo", "--yes", "--accept-schema-loss", *_cfg_args(config)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert f"(schema loss accepted): {changed} (changed)\n" in result.output
+        assert target.read_bytes() == before
+        assert "demo" not in self._stm_servers(config)
+
+    @_DIFFERENT_VALUES
+    def test_no_signature_and_a_value_of_another_json_type_needs_force(
+        self, runner, config, tmp_path, captured, live, changed
+    ):
+        target = self._seed_host_only(config, tmp_path, {}, captured, live)
+        before = target.read_bytes()
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "its identity can't be compared" in result.output
+        assert target.read_bytes() == before
+        assert "demo" in self._stm_servers(config)
+
+    @_DIFFERENT_VALUES
+    def test_no_signature_force_writes_the_captured_value(
+        self, runner, config, tmp_path, captured, live, changed
+    ):
+        target = self._seed_host_only(config, tmp_path, {}, captured, live)
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--force", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        written = json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["demo"]
+        # Compared as text: ``==`` on the parsed values cannot tell 1 from True.
+        assert json.dumps(written) == json.dumps({"hostOnly": captured})
+        assert "demo" not in self._stm_servers(config)
+
+    @_SIGNATURES
+    @pytest.mark.parametrize(
+        ("captured", "live"),
+        [
+            (1, 1),
+            (True, True),
+            ([{"n": 1}, False], [{"n": 1}, False]),
+            (1, 1.0),
+            (1.0, 1),
+            ([{"n": 1}], [{"n": 1.0}]),
+        ],
+        ids=json.dumps,
+    )
+    def test_an_equal_json_value_releases_the_stm_entry_without_a_write(
+        self, runner, config, tmp_path, base, captured, live
+    ):
+        target = self._seed_host_only(config, tmp_path, base, captured, live)
+        before = target.read_bytes()
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert "schema loss" not in result.output
+        assert target.read_bytes() == before
+        assert "demo" not in self._stm_servers(config)
+
     # ── secret gate (§7) ──
 
     def test_secret_gate_non_tty_yes_does_not_bypass(self, runner, config, fake_claude_host):
@@ -14213,10 +14330,9 @@ class TestEjectCommand:
         """STM's discovery never captures such an original (#1267), and
         ``--force`` does not waive the refusal. Restoring it verbatim would remove a working
         STM registration for a host entry STM's own discovery skips. With no
-        live entry nothing stops the write; with a live one that differs only
-        by ``1`` vs ``true``, dict equality calls them the same server
-        (``True == 1``) and the write is skipped as already done. Refuse in
-        both cases and keep the entry."""
+        live entry nothing else stops the write. A live one that differs only
+        by ``1`` vs ``true`` gets the same refusal, not the ``--force`` hint of
+        the no-clobber check. Keep the entry in both cases."""
         original = {"type": bad_type, "command": "npx", "args": ["-y", "@demo"]}
         self._seed_config(config, {"demo": _eject_entry(original=original)})
         # The recorded origin is Claude Code (user), so that is the target.
