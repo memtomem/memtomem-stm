@@ -2313,6 +2313,90 @@ class TestSyncGuidanceIsFollowable:
         ) in " ".join(res.output.split())
 
 
+class TestHelpText:
+    """``--help`` names every drift state, and keeps its lists as lists (#1797).
+
+    Checked on whole output lines: a paragraph that Click re-wraps into running
+    text still contains every substring, so a substring check passes on it.
+    """
+
+    # (state, a phrase from that state's own definition)
+    STATE_DEFINITIONS = (
+        ("not_inspected", "unencodable_entry"),
+        ("no_baseline", "cannot be compared"),
+        ("removed_at_host", "no matching host entry"),
+        ("unchanged", "matches the baseline"),
+        ("changed", "differs from the baseline"),
+    )
+
+    @staticmethod
+    def _block(output: str, heading: str) -> list[str]:
+        """The lines from the whole line ``heading`` to the next blank line."""
+        lines = output.splitlines()
+        assert heading in lines, output
+        block = []
+        for line in lines[lines.index(heading) :]:
+            if not line.strip():
+                break
+            block.append(line)
+        return block
+
+    @staticmethod
+    def _bullet(block: list[str], opening: str) -> list[str]:
+        """One bullet of ``block`` (its opening line and continuation lines)."""
+        starts = [i for i, line in enumerate(block) if line.startswith(opening)]
+        assert len(starts) == 1, (opening, block)
+        out = [block[starts[0]]]
+        for line in block[starts[0] + 1 :]:
+            if line.lstrip().startswith("- "):
+                break
+            out.append(line)
+        return out
+
+    def test_status_help_defines_every_state_on_its_own_line(self, runner, sandbox):
+        res = _status(runner, "--help")
+        assert res.exit_code == 0, res.output
+        block = self._block(res.output, "  States (the first that applies wins):")
+        for name, phrase in self.STATE_DEFINITIONS:
+            bullet = self._bullet(block, f"    - ``{name}``: ")
+            assert phrase in " ".join(" ".join(bullet).split()), (name, bullet)
+            listed = [ln for ln in res.output.splitlines() if f"- ``{name}``" in ln]
+            assert listed == [bullet[0]], name
+
+    def test_sync_help_read_only_list_keeps_its_lines_and_has_not_inspected(self, runner, sandbox):
+        res = _sync(runner, "--help")
+        assert res.exit_code == 0, res.output
+        heading = "  Read-only buckets (see ``mms host status`` for definitions):"
+        block = self._block(res.output, heading)
+        assert len(block) > 1
+        for name in ("unchanged", "changed", "not_inspected"):
+            self._bullet(block, f"    - ``{name}``: ")
+        text = " ".join(" ".join(self._bullet(block, "    - ``not_inspected``: ")).split())
+        assert "kept as it is" in text and "re-keyed" in text, text
+
+    def test_sync_help_mutating_list_keeps_its_lines(self, runner, sandbox):
+        res = _sync(runner, "--help")
+        assert res.exit_code == 0, res.output
+        assert "    - ``new`` (host candidate not in registry) → ADD." in res.output.splitlines()
+        block = self._block(res.output, "  Mutating buckets:")
+        for opening in (
+            "    - ``new`` ",
+            "    - ``removed_at_host`` ",
+            "    - ``no_baseline`` with ",
+            "    - ``changed`` (with ``--force``) ",
+            "    - a kept baseline ",
+        ):
+            self._bullet(block, opening)
+
+    @pytest.mark.parametrize("command", ["status", "sync"])
+    def test_help_fits_80_columns_and_hides_internal_names(self, runner, sandbox, command):
+        res = runner.invoke(host_group, [command, "--help"])
+        assert res.exit_code == 0, res.output
+        assert max(len(line) for line in res.output.splitlines()) <= 80
+        assert "import_state.entries" not in res.output
+        assert "registry.servers" not in res.output
+
+
 class TestDisplayEscaping:
     """Host configs carry these values verbatim into four aligned or
     prompt-adjacent renders. First escaping coverage for this surface (#760).

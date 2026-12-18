@@ -39,6 +39,14 @@ changes inline only. See the deprecation policy in
   `--accept-schema-loss` still removes the STM entry. When either entry has no
   command or URL, eject refuses it unless `--force`, which now writes the
   captured value. `1` and `1.0` still count as equal.
+- `mms host status --help` now defines the five states (`unchanged`,
+  `changed`, `removed_at_host`, `no_baseline`, `not_inspected`), so the pointer
+  in `mms host sync --help` leads to a definition. The sync help lists
+  `not_inspected` under the read-only states, prints the read-only and mutating
+  lists as lists instead of running text, and no longer shows
+  `import_state.entries` and `registry.servers` (issue #1797).
+  **Behavior change**: only the text of these two `--help` outputs changes;
+  what either command does is unchanged.
 
 ## [0.8.2] — 2026-12-16
 
