@@ -193,7 +193,13 @@ class ContextExtractor:
             return sensitive_raw or rendered
 
         if server == _BUILTIN_SERVER:
-            result = self._extract_builtin(arguments, config, cwd)
+            # With a sensitive raw input the raw inputs are the query whenever
+            # the route yields one, so its dropped-label check is skipped: over
+            # its budget it would yield none, turning that refusal into a
+            # ``no_query`` skip.
+            result = self._extract_builtin(
+                arguments, config, cwd, check_dropped_label=sensitive_raw is None
+            )
             return sensitive_raw if sensitive_raw and result is not None else result
 
         # 3. Heuristic extraction — prioritize argument values over tool name.
@@ -407,9 +413,17 @@ class ContextExtractor:
         return parts
 
     def _extract_builtin(
-        self, arguments: dict[str, Any], config: SurfacingConfig, cwd: str | None
+        self,
+        arguments: dict[str, Any],
+        config: SurfacingConfig,
+        cwd: str | None,
+        *,
+        check_dropped_label: bool = True,
     ) -> str | None:
         """Query for a native-tool hook call (Bash, Read, Grep, …).
+
+        ``check_dropped_label=False`` skips ``_dropped_label_refusal``, for a
+        caller that already refuses the call whenever it yields a query.
 
         Sensitive input is checked on the raw values, not on what the lossy
         transforms below make of them: tokenizing ``?api_key=…`` into
@@ -521,6 +535,8 @@ class ContextExtractor:
             ).strip()
             query = self._keep_refusal(query, earlier)
         wholes = {**whole_lead, **{len(lead) + i: w for i, w in whole_parts.items()}}
+        if not check_dropped_label:
+            return query
         return self._dropped_label_refusal(query, [*lead, *parts], wholes)
 
     @staticmethod

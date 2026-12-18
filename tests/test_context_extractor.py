@@ -1811,3 +1811,20 @@ class TestDroppedLabelScanBudget:
         from memtomem_stm.proxy.privacy import contains_sensitive_content
 
         assert got is not None and contains_sensitive_content(got)
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_raw_input_refusal_survives_over_budget(
+        self, server: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import memtomem_stm.surfacing.context_extractor as ce
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        tool, args = self._shared(server, 100)
+        # Only the outer scan reads a nested value; the routes do not.
+        args = {**args, "metadata": {"note": "password=demo_secret_value"}}
+        got = _query(server, tool, args)
+        # The refusal without a budget is the raw inputs, as on the base.
+        monkeypatch.setattr(ce, "_BOUNDARY_SCAN_FACTOR", 10**9)
+        expected = _query(server, tool, args)
+        assert expected is not None and contains_sensitive_content(expected)
+        assert got == expected
