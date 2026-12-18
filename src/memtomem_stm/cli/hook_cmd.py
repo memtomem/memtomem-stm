@@ -911,6 +911,7 @@ def _record_hook_metrics(
                     compression_strategy="truncate" if updated is not None else None,
                     source="hook",
                     hook_compression_status=status,
+                    surfacing_added_chars=surfaced_chars,
                 )
             )
         finally:

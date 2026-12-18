@@ -31,6 +31,18 @@ changes inline only. See the deprecation policy in
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
   `~/.memtomem/stm_feedback.db`, so its path and counts can change.
 
+### Added
+
+- `mms stats` shows what surfacing added to native-tool (hook) calls beside
+  what hook compression saved on them: a `surfacing added` line under the hook
+  figure, with the net over the calls that recorded it. `mms hook` now stores
+  the size of the surfaced context it had on its own `proxy_metrics` row, in a
+  new `surfacing_added_chars` column, added the next time the MCP server,
+  `mms tune` or `mms hook` opens the metrics DB (`mms stats` only reads it, and
+  shows no line until then). Hook rows only,
+  retained rows only: the line is left out under `--all-time`. `--json`
+  carries it as `hook_surfacing` in each compression summary.
+
 ### Fixed
 
 - The surfacing query check sees a credential label that the first-sentence

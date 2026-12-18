@@ -1208,6 +1208,36 @@ def test_record_hook_metrics_writes_source_hook_row(tmp_path: Path):
     assert row["compressed_chars"] == len(f"{_COMPRESS_SENTINEL}\nshort")
 
 
+@pytest.mark.parametrize(
+    ("additional_context", "expected"),
+    [(_BLOCK, len(_BLOCK)), ("기억 — mémoire", 12), (None, 0), ("", 0)],
+    ids=["surfaced", "non-ascii-counts-characters", "nothing", "empty"],
+)
+def test_record_hook_metrics_stores_what_surfacing_added(
+    tmp_path: Path, additional_context, expected
+):
+    """The row carries the length of the surfaced context the hook had, and
+    ``0`` — not NULL — when it had none: NULL is kept for rows that did not
+    record the value at all."""
+    import sqlite3
+
+    _record_hook_metrics(
+        _canonical(_bash_payload({"stdout": _BIG_STDOUT})),
+        None,
+        additional_context,
+        _metrics_config(tmp_path),
+        "codex",
+        "unsupported_host",
+    )
+
+    db = sqlite3.connect(tmp_path / "metrics.db")
+    try:
+        rows = db.execute("SELECT source, surfacing_added_chars FROM proxy_metrics").fetchall()
+    finally:
+        db.close()
+    assert rows == [("hook", expected)]
+
+
 def test_record_hook_metrics_does_not_reconcile_foreign_sources(tmp_path: Path):
     """The hook's cap comes from an env-only STMConfig, not the proxy JSON —
     a hook invocation must never apply it to OTHER sources' retention

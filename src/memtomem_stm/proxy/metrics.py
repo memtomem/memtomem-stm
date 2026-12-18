@@ -388,6 +388,12 @@ class CallMetrics:
     # "no query".
     # Only the fact is kept; this row never holds the query's text.
     context_query_source: str | None = None
+    # ``source='hook'`` rows only: the length of the surfaced context the hook
+    # had when it wrote the row (``0`` when it had none). ``None`` on MCP rows
+    # and on any row written by a version without the column, which readers
+    # count as not recorded. Not ``surfaced_chars`` above: on MCP rows that is
+    # the whole post-surfacing text, not what surfacing added.
+    surfacing_added_chars: int | None = None
 
 
 class RPSTracker:

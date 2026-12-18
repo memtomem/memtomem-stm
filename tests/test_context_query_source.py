@@ -398,7 +398,9 @@ class TestSummary:
         """A row is written each time the reader starts a statement. Every row
         here is a stamped ``agent`` row, so a reader that takes the counts and
         the totals from one snapshot reports the same number three times,
-        however many rows landed first; one that reads them apart does not."""
+        however many rows landed first; one that reads them apart does not.
+        The retained read is one transaction, so rows written once its
+        snapshot is taken are in none of the three."""
         path = tmp_path / "m.db"
         store = MetricsStore(path)
         store.initialize()
@@ -430,9 +432,10 @@ class TestSummary:
         assert written == 3 + len(started)
         seen = summary["total_calls"]
         assert summary["context_query"] == {"observed": seen, "agent": seen}
-        # The reader's last statement is the one that reads the rows, and it
-        # saw every row written up to its own start.
-        assert seen == written
+        # The snapshot is taken at the transaction's first read, so the rows
+        # written while later statements started are not counted: without the
+        # transaction the last statement would see every row (``seen == written``).
+        assert 3 <= seen < written
 
     def test_a_db_without_the_column_reads_zero_and_is_left_alone(self, tmp_path):
         path = tmp_path / "legacy.db"

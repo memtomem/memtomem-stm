@@ -3736,6 +3736,39 @@ def _context_query_line(summary: dict[str, Any], indent: str) -> str | None:
     )
 
 
+def _hook_surfacing_line(value: Any, indent: str) -> str | None:
+    """What surfacing added on the hook calls of the summary *value* came from.
+
+    *value* is that summary's ``hook_surfacing``, read in the statement's
+    transaction, so the caller passes the one whose line this hangs under.
+    ``None`` when it was not read (all-time, a file without the column) or
+    there is no hook call to describe.
+    """
+    if not isinstance(value, dict):
+        return None
+    recorded = int(value.get("recorded_calls") or 0)
+    unrecorded = int(value.get("unrecorded_calls") or 0)
+    if recorded + unrecorded == 0:
+        return None
+    if recorded == 0:
+        return f"{indent}surfacing added: not recorded on {_hook_calls(unrecorded)}"
+    net = int(value.get("net_saved_chars") or 0)
+    outcome = f"net {net:,} saved" if net >= 0 else f"net {-net:,} added"
+    line = (
+        f"{indent}surfacing added {int(value.get('added_chars') or 0):,} chars on "
+        f"{int(value.get('adding_calls') or 0):,} of {recorded:,} recorded "
+        f"{'hook call' if recorded == 1 else 'hook calls'}; "
+        f"{outcome} on {'that call' if recorded == 1 else 'those calls'}"
+    )
+    if unrecorded:
+        line += f" ({_hook_calls(unrecorded)} did not record it)"
+    return line
+
+
+def _hook_calls(count: int) -> str:
+    return f"{count:,} hook call" if count == 1 else f"{count:,} hook calls"
+
+
 def _render_compression_block(
     summary: dict[str, Any],
     by_source: dict[str, dict[str, Any]] | None = None,
@@ -3809,6 +3842,8 @@ def _render_compression_block(
                     hook_by_host, "      ", hook_status, rollup is not None
                 ):
                     click.echo(host_line)
+                if surfacing_line := _hook_surfacing_line(s.get("hook_surfacing"), "      "):
+                    click.echo(surfacing_line)
             elif query_line := _context_query_line(s, "      "):
                 click.echo(query_line)
     else:
@@ -3820,6 +3855,8 @@ def _render_compression_block(
             click.echo(host_line)
         if query_line := _context_query_line(summary, "    "):
             click.echo(query_line)
+        if surfacing_line := _hook_surfacing_line(summary.get("hook_surfacing"), "    "):
+            click.echo(surfacing_line)
     click.echo("  MCP rows measure initial text before surfacing; follow-up reads are excluded.")
     if rollup is not None:
         for line in _all_time_coverage_lines(rollup):
@@ -4140,7 +4177,9 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "are this version's, its table has the columns the read uses, and its counts match the "
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
     "Progressive delivery and surfacing likewise count "
-    "purged rows since their rollups were installed; surfacing faults keep their 7-day window.",
+    "purged rows since their rollups were installed; surfacing faults keep their 7-day window. "
+    "The line on what surfacing added to hook calls is not kept for trimmed rows, so it is "
+    "left out.",
 )
 @click.option(
     "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."
