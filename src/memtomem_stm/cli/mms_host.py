@@ -551,6 +551,19 @@ def _render_json(rows: list[dict]) -> None:
 def status_cmd(json_output: bool) -> None:
     """Show drift state of every registry entry vs sidecar baseline.
 
+    \b
+    States (the first that applies wins):
+      - ``not_inspected``: the host config the baseline came from could not
+        be inspected, or the matching host entry's name, ``command``,
+        ``args`` or ``env`` is not valid UTF-8 (``unencodable_entry``).
+        The row carries a ``reason``.
+      - ``no_baseline``: the sidecar has no row for the entry, or one that
+        cannot be compared (unknown hash version, lost key).
+      - ``removed_at_host``: a comparable baseline, but the scan found no
+        matching host entry.
+      - ``unchanged``: the host entry's hash matches the baseline.
+      - ``changed``: the host entry's hash differs from the baseline.
+
     Does not write registry or sidecar state. Optional host CLI listings
     depend on cwd and may contact remote endpoints. Set MMS_NO_HOST_PROBE=1
     to skip those listings.
@@ -1207,12 +1220,16 @@ def sync_cmd(
       them would mask the "first import" vs "drift reconciliation"
       decision boundary.
 
+    \b
     Read-only buckets (see ``mms host status`` for definitions):
       - ``unchanged``: silent no-op (most common case).
       - ``changed``: non-mutating without ``--force``; user must
         acknowledge via ``--apply --force`` to adopt the host shape.
         Surfaces as footer note + ``summary.skipped_changed``.
+      - ``not_inspected``: kept as it is; its baseline is re-keyed at most
+        (a version 1 baseline, see REKEY below).
 
+    \b
     Mutating buckets:
       - ``new`` (host candidate not in registry) → ADD.
       - ``removed_at_host`` (registry entry absent from every host
@@ -1247,9 +1264,11 @@ def sync_cmd(
       ``--plan --force --json`` exits 0.
 
     Atomicity: registry write first, sidecar write second. The
-    sidecar is filtered to ``set(import_state.entries) ⊆
-    set(registry.servers)`` so a crash between writes self-heals on
-    the next run (orphan baselines drop; missing baselines BACKFILL).
+    sidecar keeps only entries that are still in the registry, so after
+    a crash between writes the next ``--apply`` drops orphan baselines
+    and BACKFILLs missing ones that have a matching host entry. An
+    interrupted RESTAMP shows as ``changed`` and needs ``--apply --force``
+    again.
 
     With ``--apply --json``, REMOVE and RESTAMP both require ``--yes`` —
     a TTY confirmation prompt cannot be answered programmatically by a

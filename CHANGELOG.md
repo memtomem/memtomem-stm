@@ -24,6 +24,12 @@ changes inline only. See the deprecation policy in
   STM entry now exits 1 and keeps it. When the two entries name
   the same server, `--accept-schema-loss` removes the STM entry anyway. When
   either has no command or URL, `--force` writes the captured value.
+- **`mms stats` counts the surfacing-feedback database the environment names
+  under a broken proxy environment.** With a rejected bare
+  `MEMTOMEM_STM_PROXY` block or another invalid `MEMTOMEM_STM_PROXY*`
+  variable, the Surfacing block now reads
+  `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
+  `~/.memtomem/stm_feedback.db`, so its path and counts can change.
 
 ### Fixed
 
@@ -58,6 +64,26 @@ changes inline only. See the deprecation policy in
   `--accept-schema-loss` still removes the STM entry. When either entry has no
   command or URL, eject refuses it unless `--force`, which now writes the
   captured value. `1` and `1.0` still count as equal.
+- `mms stats` reads the surfacing-feedback database that
+  `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` names when the settings build fails
+  on a `MEMTOMEM_STM_PROXY*` variable, a rejected bare `MEMTOMEM_STM_PROXY`
+  block included. It fell back to the default database, so a run reported as
+  `env_rejected` could count another database's surfacing rows (issue #1637).
+  **Behavior change**: under such an environment the Surfacing block's path
+  and counts come from the configured database. The default one is still read
+  when the settings cannot be built even without the proxy variables (an
+  invalid `MEMTOMEM_STM_SURFACING__*` value, for example).
+- `mms host status --help` now defines the five states (`unchanged`,
+  `changed`, `removed_at_host`, `no_baseline`, `not_inspected`), so the pointer
+  in `mms host sync --help` leads to a definition. The sync help lists
+  `not_inspected` under the read-only states, prints the read-only and mutating
+  lists as lists instead of running text, and no longer shows
+  `import_state.entries` and `registry.servers`. Its Atomicity paragraph says
+  what the next `--apply` repairs after a crash between the two writes: orphan
+  baselines and missing ones with a matching host entry, not an interrupted
+  RESTAMP, which needs `--apply --force` again (#1801, issue #1797).
+  **Behavior change**: only the text of these two `--help` outputs changes;
+  what either command does is unchanged.
 
 ## [0.8.2] — 2026-12-16
 
