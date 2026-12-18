@@ -95,10 +95,11 @@ def _mixed_metrics() -> list[CallMetrics]:
 def _comparable(summary: dict[str, Any]) -> dict[str, Any]:
     """The keys both readers share, with per-tool rows order-independent.
 
-    ``context_query`` is left out like ``tuner_calls`` below: it is counted
-    from the retained rows only and is not rolled up.
+    ``context_query`` and ``hook_surfacing`` are left out like ``tuner_calls``
+    below: they are counted from the retained rows only and are not rolled up.
     """
-    out = {k: v for k, v in summary.items() if k not in ("path", "rollup", "context_query")}
+    retained_only = ("path", "rollup", "context_query", "hook_surfacing")
+    out = {k: v for k, v in summary.items() if k not in retained_only}
     out["by_tool"] = sorted(
         ({k: v for k, v in row.items() if k != "tuner_calls"} for row in out["by_tool"]),
         key=lambda row: (row["server"], row["tool"]),

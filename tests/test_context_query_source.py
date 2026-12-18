@@ -398,7 +398,10 @@ class TestSummary:
         """A row is written each time the reader starts a statement. Every row
         here is a stamped ``agent`` row, so a reader that takes the counts and
         the totals from one snapshot reports the same number three times,
-        however many rows landed first; one that reads them apart does not."""
+        however many rows landed first; one that reads them apart does not.
+        The retained read is one transaction, so rows written once its
+        snapshot is taken are in none of the three. Only the ``source-mcp``
+        case can tell that from no transaction (see the last assertion)."""
         path = tmp_path / "m.db"
         store = MetricsStore(path)
         store.initialize()
@@ -430,9 +433,14 @@ class TestSummary:
         assert written == 3 + len(started)
         seen = summary["total_calls"]
         assert summary["context_query"] == {"observed": seen, "agent": seen}
-        # The reader's last statement is the one that reads the rows, and it
-        # saw every row written up to its own start.
-        assert seen == written
+        assert seen >= 3
+        if filters == {"source": "mcp"}:
+            # The totals are the last statement here, so without the
+            # transaction they would see every row written (``seen == written``).
+            # In the other cases the hook-surfacing statement runs after them
+            # and writes one more row either way; the transaction is pinned for
+            # that statement in ``tests/test_hook_surfacing_added.py``.
+            assert seen < written
 
     def test_a_db_without_the_column_reads_zero_and_is_left_alone(self, tmp_path):
         path = tmp_path / "legacy.db"

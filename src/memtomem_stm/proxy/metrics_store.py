@@ -136,6 +136,12 @@ _MIGRATIONS: dict[str, str] = {
     "context_query_source": (
         "ALTER TABLE proxy_metrics ADD COLUMN context_query_source TEXT DEFAULT NULL"
     ),
+    # ``CallMetrics.surfacing_added_chars``; written by ``mms hook`` only. NULL
+    # means not recorded (MCP rows, and rows from writers without the column),
+    # never zero.
+    "surfacing_added_chars": (
+        "ALTER TABLE proxy_metrics ADD COLUMN surfacing_added_chars INTEGER DEFAULT NULL"
+    ),
 }
 
 # Schema bookkeeping in a table of our own rather than in ``PRAGMA
@@ -333,6 +339,19 @@ def _decoded(value: object) -> object:
         return None
 
 
+def _structured_predicate(cols: Collection[str], prefix: str = "") -> str:
+    """SQL that is true for a row accounted as a structured delivery.
+
+    Every other row is a legacy text row: the rows whose sizes make up
+    ``saved_chars``. Shared by :func:`_row_terms` and the hook-surfacing read
+    in :func:`_read_compression`, so the two cannot disagree on which rows
+    those are.
+    """
+    if "compression_accounting" not in cols:
+        return "0"
+    return f"COALESCE({prefix}compression_accounting = 'initial_structured_v1', 0)"
+
+
 def _row_terms(cols: Collection[str], prefix: str = "") -> dict[str, str]:
     """SQL for what one ``proxy_metrics`` row contributes to each counter.
 
@@ -355,9 +374,7 @@ def _row_terms(cols: Collection[str], prefix: str = "") -> dict[str, str]:
     """
     p = prefix
     accounting = "compression_accounting" in cols
-    structured = (
-        f"COALESCE({p}compression_accounting = 'initial_structured_v1', 0)" if accounting else "0"
-    )
+    structured = _structured_predicate(cols, p)
     legacy = f"NOT ({structured})"
     known = f"COALESCE({p}compression_accounting = 'initial_response_v1', 0)" if accounting else "0"
     mcp = f"{p}source = 'mcp'" if "source" in cols else "1"
@@ -1164,6 +1181,71 @@ def _read_hook_status(
     return result
 
 
+def _read_hook_surfacing(
+    db: sqlite3.Connection,
+    cols: Collection[str],
+    where: str,
+    params: list[object],
+    *,
+    source: str | None,
+) -> dict[str, int]:
+    """What surfacing added on the hook text rows selected by ``where``.
+
+    A hook text row is a ``source='hook'`` row outside structured delivery —
+    the rows whose sizes ``saved_chars`` sums. It is *recorded* when its sizes
+    and ``surfacing_added_chars`` are stored as integers and the added value is
+    not negative; NULL (a writer without the column), text, a blob, a real or
+    a negative value leave it *unrecorded*. Only integers or NULL leave SQLite,
+    so no stored value can fail to decode, and a size goes through ``_finite``
+    exactly as the totals' does, so a recorded row's sizes are the ones
+    ``saved_chars`` counts. The rows are fetched, not summed in SQL, and added
+    up as Python integers: no int64 overflow, and no ``TOTAL`` fallback that
+    could make these values approximate.
+
+    Called inside the caller's read transaction, after its totals, so both
+    describe one snapshot. Under ``source='mcp'`` no row can match and nothing
+    is read. Requires both the ``source`` and ``surfacing_added_chars``
+    columns.
+    """
+    values = {
+        "recorded_calls": 0,
+        "unrecorded_calls": 0,
+        "adding_calls": 0,
+        "added_chars": 0,
+        "saved_chars": 0,
+        "net_saved_chars": 0,
+    }
+    if source == "mcp":
+        return values
+    structured = _structured_predicate(cols)
+    hook_rows = f"source = 'hook' AND NOT ({structured})"
+    condition = f"{where} AND {hook_rows}" if where else f" WHERE {hook_rows}"
+    original_total = compressed_total = 0
+
+    def integer(column: str, value: str) -> str:
+        return f"CASE WHEN typeof({column}) = 'integer' THEN {value} END"
+
+    added_column = "surfacing_added_chars"
+    for original, compressed, added in db.execute(
+        f"SELECT {integer('original_chars', _finite('original_chars'))}, "
+        f"{integer('compressed_chars', _finite('compressed_chars'))}, "
+        f"{integer(added_column, f'CASE WHEN {added_column} >= 0 THEN {added_column} END')} "
+        f"FROM proxy_metrics{condition}",
+        params,
+    ):
+        if original is not None and compressed is not None and added is not None:
+            values["recorded_calls"] += 1
+            values["adding_calls"] += added > 0
+            values["added_chars"] += added
+            original_total += original
+            compressed_total += compressed
+        else:
+            values["unrecorded_calls"] += 1
+    values["saved_chars"] = original_total - compressed_total
+    values["net_saved_chars"] = values["saved_chars"] - values["added_chars"]
+    return values
+
+
 def _read_compression(
     db_path: Path,
     *,
@@ -1199,6 +1281,10 @@ def _read_compression(
         # figure does not exist — all time (it is not rolled up) and a hook
         # summary — or was not read.
         "context_query": None,
+        # What surfacing added on the hook rows among these totals, read with
+        # them (see ``_read_hook_surfacing``). ``None`` unless a retained read
+        # of a file with the column completed.
+        "hook_surfacing": None,
     }
     rollup: dict[str, object] = {
         "installed": False,
@@ -1227,11 +1313,10 @@ def _read_compression(
         return summary
 
     try:
-        if want_status or all_time:
-            # One read transaction, so the status groups and the rollup's
-            # coverage below describe the same rows as the totals even while
-            # a writer appends, trims or rebuilds the rollup.
-            db.execute("BEGIN")
+        # One read transaction, so the status groups, the hook-surfacing rows
+        # and the rollup's coverage below describe the same rows as the totals
+        # even while a writer appends, trims or rebuilds the rollup.
+        db.execute("BEGIN")
         cols = {row[1] for row in db.execute("PRAGMA table_info(proxy_metrics)")}
         if "original_chars" not in cols:
             # Missing file would have returned above; an empty column set here
@@ -1374,6 +1459,11 @@ def _read_compression(
             if "integer overflow" not in str(exc):
                 raise
             rows = db.execute(statement.replace("{agg}", "TOTAL"), inner_params).fetchall()
+        hook_surfacing = (
+            _read_hook_surfacing(db, cols, where, params, source=source)
+            if not all_time and has_source and "surfacing_added_chars" in cols
+            else None
+        )
         hook_status = _read_hook_status(db, cols, tool, all_time=all_time) if want_status else None
     except sqlite3.Error as exc:
         summary["error"] = exception_summary(exc)
@@ -1455,6 +1545,7 @@ def _read_compression(
     summary["saved_chars"] = total_orig - total_comp
     summary["saved_ratio"] = _saved_ratio(total_orig, total_comp)
     summary["by_tool"] = by_tool
+    summary["hook_surfacing"] = hook_surfacing
     if not all_time and source != "hook":
         summary["context_query"] = {"observed": query_observed, "agent": query_agent}
     if with_hook_status:
@@ -1922,9 +2013,10 @@ class MetricsStore:
                     "extract_ok, extract_error, "
                     "surfacing_on_progressive_ok, surface_error, source, created_at, "
                     "compression_accounting, delivery_format, wire_bytes, "
-                    "hook_compression_status, context_query_source) "
+                    "hook_compression_status, context_query_source, "
+                    "surfacing_added_chars) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         metrics.server,
                         metrics.tool,
@@ -1970,6 +2062,7 @@ class MetricsStore:
                         metrics.wire_bytes,
                         metrics.hook_compression_status,
                         metrics.context_query_source,
+                        metrics.surfacing_added_chars,
                     ),
                 )
             except Exception:

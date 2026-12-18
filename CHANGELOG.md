@@ -49,6 +49,15 @@ changes inline only. See the deprecation policy in
   `cold` fallback) prints nothing below WARNING, so it logs nothing here. Skip
   labels, `stm_admin(action="surfacing_stats")` and the opportunity log are
   unchanged.
+- `mms stats` shows what surfacing added to native-tool (hook) calls beside
+  what hook compression saved on them: a `surfacing added` line under the hook
+  figure, with the net over the calls that recorded it. `mms hook` now stores
+  the size of the surfaced context it had on its own `proxy_metrics` row, in a
+  new `surfacing_added_chars` column, added the next time the MCP server,
+  `mms tune` or `mms hook` opens the metrics DB (`mms stats` only reads it, and
+  shows no line until then). Hook rows only,
+  retained rows only: the line is left out under `--all-time`. `--json`
+  carries it as `hook_surfacing` in each compression summary (#1809).
 
 ### Fixed
 
