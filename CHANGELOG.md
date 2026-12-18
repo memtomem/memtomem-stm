@@ -54,6 +54,17 @@ changes inline only. See the deprecation policy in
   and counts come from the configured database. The default one is still read
   when the settings cannot be built even without the proxy variables (an
   invalid `MEMTOMEM_STM_SURFACING__*` value, for example).
+- `mms host status --help` now defines the five states (`unchanged`,
+  `changed`, `removed_at_host`, `no_baseline`, `not_inspected`), so the pointer
+  in `mms host sync --help` leads to a definition. The sync help lists
+  `not_inspected` under the read-only states, prints the read-only and mutating
+  lists as lists instead of running text, and no longer shows
+  `import_state.entries` and `registry.servers`. Its Atomicity paragraph says
+  what the next `--apply` repairs after a crash between the two writes: orphan
+  baselines and missing ones with a matching host entry, not an interrupted
+  RESTAMP, which needs `--apply --force` again (#1801, issue #1797).
+  **Behavior change**: only the text of these two `--help` outputs changes;
+  what either command does is unchanged.
 
 ## [0.8.2] — 2026-12-16
 
