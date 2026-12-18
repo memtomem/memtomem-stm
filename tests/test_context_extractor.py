@@ -1836,3 +1836,228 @@ class TestDroppedLabelScanBudget:
         expected = _query(server, tool, args)
         assert expected is not None and contains_sensitive_content(expected)
         assert got == expected
+
+
+# --- A cut value with nothing sent after it is not scanned again (#1803) -----
+
+# At least one sample per ``DEFAULT_PATTERNS`` rule (asserted below), with the
+# whitespace-bearing forms written out so the variants put ``\n`` where a rule
+# reads whitespace. Token fillers are fake, as in ``test_privacy_ascii_boundary``.
+_RULE_SAMPLES: tuple[str, ...] = (
+    "API_KEY: abc123",
+    "api_key : abc123",
+    "secret-key\t= abc123",
+    "Password = hunter2",
+    "password : demo",
+    "password=demo",
+    '"password": "hunter2"',
+    '"password" : "hunter2"',
+    '"SessionToken": "FAKEFwoGZXIvYXdzFAKE"',
+    "secret_access_key = FAKE",
+    "aws_session_token: FAKE",
+    "x-amz-security-token: FAKEFwoGZXIvYXdzFAKE",
+    '"x-amz-security-token" : "FAKE"',
+    "sk-" + "a" * 30,
+    "github_pat_" + "x" * 30,
+    "sk_live_" + "a" * 25,
+    "npm_" + "a" * 30,
+    "AKIA" + "IOSFODNN7EXAMPLE",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIicm9vdA.SflKxwRJSMeK",
+    "BEGIN RSA PRIVATE KEY",
+    "-----BEGIN RSA " + "PRIVATE KEY-----",
+    "-----BEGIN ENCRYPTED " + "PRIVATE KEY-----",
+    "-----BEGIN " + "PRIVATE KEY-----",
+    "sk-proj-FAKE0aaaa1111bbbb2222cccc3333T3Blbk" + "FJEXAMPLE0dddd4444eeee5555ffff6666",
+    "sk-ant-api03-" + ("FAKEfake0123456789" * 6)[:93] + "AA",
+    "ghs" + "_FAKEfake0123456789FAKEfake0123456789",
+    "AIza" + "Sy0_-BcdSy0_-BcdSy0_-BcdSy0_-BcdSy0",
+    "glpat-" + ("FAKEfake0123456789" * 2)[:20],
+    "hf" + "_FAKEfake0123456789FAKEfake01234567",
+    "pypi-AgEIcHlwaS5vcmc" + "FAKEfake0123456789FAKEfake0123456789FAKEfake0123456789",
+    "user@example.com",
+)
+
+
+def _whole_variants(sample: str) -> list[str]:
+    """``sample`` with the differences ``ContextExtractor._whole`` removes: a
+    ``\\n`` in place of each whitespace character (one at a time and all at
+    once), a ``\\n`` inserted at every position, and whitespace padding."""
+    spaces = [i for i, c in enumerate(sample) if c.isspace()]
+    variants = [sample[:i] + "\n" + sample[i + 1 :] for i in spaces]
+    variants.append("".join("\n" if c.isspace() else c for c in sample))
+    variants += [sample[:i] + "\n" + sample[i:] for i in range(len(sample) + 1)]
+    for pad in (" ", "\n", " \n\t "):
+        variants += [pad + sample, sample + pad, pad + sample + pad]
+    return variants
+
+
+def _flagged_only_whole(samples: tuple[str, ...]) -> list[str]:
+    """Every variant the privacy scan flags after ``_whole`` but not raw: a
+    value ``_dropped_label_refusal`` skips (nothing sent after it) whose raw
+    scan would have missed what the skipped scan finds."""
+    from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+    return [
+        v
+        for s in samples
+        for v in _whole_variants(s)
+        if contains_sensitive_content(ContextExtractor._whole(v))
+        and not contains_sensitive_content(v)
+    ]
+
+
+class TestWholeValueSkipEquivalence:
+    """``_dropped_label_refusal`` does not scan a cut value with no sent text
+    after it: the raw scan has read every argument string, and a value it
+    passes stays unflagged after ``_whole``. These tests pin that for the
+    rules as they are, so a rule or normalization change that breaks it
+    fails here instead of dropping a refusal silently (#1803)."""
+
+    def test_every_rule_has_a_sample(self) -> None:
+        import re
+
+        from memtomem_stm.proxy import privacy
+
+        unsampled = [
+            p for p in privacy.DEFAULT_PATTERNS if not any(re.search(p, s) for s in _RULE_SAMPLES)
+        ]
+        assert unsampled == []
+
+    def test_every_sample_is_flagged(self) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        assert [s for s in _RULE_SAMPLES if not contains_sensitive_content(s)] == []
+
+    def test_whole_flags_nothing_the_raw_scan_passes(self) -> None:
+        assert _flagged_only_whole(_RULE_SAMPLES) == []
+
+    @pytest.mark.parametrize(
+        "planted",
+        [
+            # A literal space where ``_whole`` turns a ``\n`` into one.
+            r"(?i)password :",
+            # An anchor at the start ``_whole`` strips to.
+            r"(?i)^password=",
+        ],
+    )
+    def test_a_rule_that_breaks_it_is_caught(
+        self, planted: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem_stm.proxy import privacy
+
+        monkeypatch.setattr(privacy, "DEFAULT_PATTERNS", [planted])
+        assert _flagged_only_whole(_RULE_SAMPLES) != []
+
+
+class TestLoneWholeValueIsNotRescanned:
+    """A value the cut shortened, with nothing sent after it, is scanned raw
+    and not again whole (#1803)."""
+
+    @pytest.mark.parametrize(("server", "tool"), [("srv", "do"), ("builtin", "WebSearch")])
+    def test_the_whole_value_is_not_scanned(
+        self, server: str, tool: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import memtomem_stm.surfacing.context_extractor as ce
+
+        value = "Check the database now.\nThen look at the notes."
+        whole = ContextExtractor._whole(value)
+        assert whole != value
+        scanned: list[str] = []
+        real = ce.contains_sensitive_content
+
+        def spy(text: str, *args: Any) -> bool:
+            scanned.append(text)
+            return real(text, *args)
+
+        monkeypatch.setattr(ce, "contains_sensitive_content", spy)
+        assert _query(server, tool, {"query": value}) == "Check the database now."
+        assert value in scanned
+        assert whole not in scanned
+
+    @pytest.mark.parametrize(("server", "tool"), [("srv", "do"), ("builtin", "WebSearch")])
+    def test_a_label_split_by_a_newline_is_still_refused(self, server: str, tool: str) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        value = "Check the database now. Then the password\n=demo_value"
+        got = _query(server, tool, {"query": value})
+        assert got is not None
+        assert contains_sensitive_content(got)
+
+
+class TestLoneWholeValueBudget:
+    """The scan budget's cost counts only the boundary texts that are
+    scanned: a lone cut value no longer adds to it, though its characters still
+    count in what the budget allows (#1803)."""
+
+    @staticmethod
+    def _call(server: str, pair: bool) -> tuple[str, dict[str, Any]]:
+        blanks = {f"a{i:04d}": _BLANK + "ordinary" for i in range(10)}
+        if server == "srv":
+            tool, shared = "read_file", {"path": "/" + "/".join(["seg"] * 50)}
+        else:
+            tool, shared = "Grep", {"pattern": "seg " * 50}
+        # Sorted after the shared part, so the blanks still share it.
+        flagged = {"q0": _DROPPED, "q1": _SECRET} if pair else {}
+        lone = {"zz": "Check the database now. " + "word " * 240}
+        return tool, {**blanks, **shared, **flagged, **lone}
+
+    @staticmethod
+    def _costs(
+        monkeypatch: pytest.MonkeyPatch, server: str, tool: str, args: dict[str, Any]
+    ) -> tuple[int, int, int]:
+        """``(old cost, new cost, read)`` of the call, from the parts and whole
+        values ``_dropped_label_refusal`` is given."""
+        seen: list[tuple[list[str], dict[int, str]]] = []
+        real = ContextExtractor._dropped_label_refusal
+
+        def spy(query: str, sent: list[str], wholes: dict[int, str]) -> str | None:
+            seen.append((list(sent), dict(wholes)))
+            return real(query, sent, wholes)
+
+        with monkeypatch.context() as m:
+            m.setattr(ContextExtractor, "_dropped_label_refusal", staticmethod(spy))
+            _query(server, tool, args)
+        ((sent, wholes),) = seen
+        following: dict[int, str] = {}
+        after = ""
+        for i in range(len(sent) - 1, -1, -1):
+            if i in wholes:
+                following[i] = after
+            if sent[i].strip():
+                after = sent[i]
+        old = sum(
+            len(w) + (1 + len(following[i]) if following[i] else 0) for i, w in wholes.items()
+        )
+        new = sum(len(wholes[i]) + 1 + len(f) for i, f in following.items() if f)
+        read = sum(map(len, wholes.values())) + sum(map(len, sent)) + len(wholes)
+        return old, new, read
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    @pytest.mark.parametrize("pair", [False, True])
+    def test_the_call_is_inside_the_window(
+        self, server: str, pair: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import memtomem_stm.surfacing.context_extractor as ce
+
+        tool, args = self._call(server, pair)
+        old, new, read = self._costs(monkeypatch, server, tool, args)
+        assert new <= ce._BOUNDARY_SCAN_FACTOR * read < old
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_lone_value_does_not_push_a_clean_call_over(
+        self, server: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import memtomem_stm.surfacing.context_extractor as ce
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        tool, args = self._call(server, pair=False)
+        got = _query(server, tool, args)
+        monkeypatch.setattr(ce, "_BOUNDARY_SCAN_FACTOR", 10**9)
+        unbudgeted = _query(server, tool, args)
+        assert unbudgeted is not None and not contains_sensitive_content(unbudgeted)
+        assert got == unbudgeted
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_flagged_pair_in_such_a_call_is_refused(self, server: str) -> None:
+        tool, args = self._call(server, pair=True)
+        assert _query(server, tool, args) == f"{_DROPPED} {_SECRET}"
