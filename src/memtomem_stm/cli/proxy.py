@@ -4171,7 +4171,7 @@ def stats(
     here reflect only what has been written to disk. An explicit
     ``--config`` also steers the STMConfig-backed feedback-DB location (#839).
     """
-    from memtomem_stm.config import STMConfig, stm_config_for_cli
+    from memtomem_stm.config import STMConfig, load_env_stm_config, stm_config_for_cli
     from memtomem_stm.proxy.config import (
         ProxyConfig,
         _rejected_env_error,
@@ -4220,11 +4220,6 @@ def stats(
         stm_config: STMConfig | None = stm_config_for_cli(_explicit_config_path(config_path))
     except Exception:
         stm_config = None
-    feedback_path = (
-        stm_config.surfacing.feedback_db_path
-        if stm_config is not None
-        else Path("~/.memtomem/stm_feedback.db")
-    )
 
     loaded = ProxyConfig.load_from_file(path, env_overrides=overlay, missing_ok=False)
     if _rejected_env_error(overlay) is not None:
@@ -4266,6 +4261,20 @@ def stats(
 
         show_week(proxy_cfg, tool_filter, source_filter, config_status, as_json)
         return
+
+    # The feedback path comes from the environment alone (the file only
+    # completes upstream servers), so a build that failed on the proxy
+    # variables — a rejected bare block among them — still has a surfacing
+    # subtree to read: rebuild it without them rather than count the default
+    # database (#1637). ``stm_config`` stays ``None``, so the proxy fallbacks
+    # above keep their defaults; ``--week`` returned before this point.
+    if stm_config is not None:
+        feedback_path = stm_config.surfacing.feedback_db_path
+    else:
+        try:
+            feedback_path = load_env_stm_config().config.surfacing.feedback_db_path
+        except Exception:
+            feedback_path = Path("~/.memtomem/stm_feedback.db")
 
     read_compression = read_compression_all_time if all_time else read_compression_summary
     compression = read_compression(
