@@ -209,14 +209,20 @@ class ContextExtractor:
         # the same string, with the same skip reason, digest and token count.
         # With a sensitive raw input, whether a query exists is decided by the
         # query both earlier rules give.
-        variants = self._heuristic_parts(arguments, config.min_query_tokens)
+        # Either cut can also drop a label whose value is the next argument
+        # (``… Then use the password`` and ``=…``) from every query above. A
+        # query none of the checks above flags is therefore returned only
+        # after ``_dropped_label_refusal`` has checked each cut value, whole,
+        # against the sent text right after it.
+        wholes: dict[int, str] = {}
+        variants = self._heuristic_parts(arguments, config.min_query_tokens, wholes)
         earlier_parts = variants[(False, False)]
         legacy = self._assemble(earlier_parts, tool, config)
         if sensitive_raw is not None:
             return sensitive_raw if legacy is not None else None
         parts = variants[(True, True)]
         if parts == earlier_parts:
-            return legacy
+            return self._unless_dropped_label(legacy, parts, wholes, tool, config)
         if legacy is not None and contains_sensitive_content(legacy):
             return legacy
         # One rule at its earlier form: only when both rules changed the parts.
@@ -227,17 +233,77 @@ class ContextExtractor:
             mixed = self._assemble(mixed_parts, tool, config)
             if mixed is not None and contains_sensitive_content(mixed):
                 return mixed
-        return self._assemble(parts, tool, config)
+        query = self._assemble(parts, tool, config)
+        return self._unless_dropped_label(query, parts, wholes, tool, config)
+
+    def _unless_dropped_label(
+        self,
+        query: str | None,
+        parts: list[str],
+        wholes: dict[int, str],
+        tool: str,
+        config: SurfacingConfig,
+    ) -> str | None:
+        """``query``, or the flagged boundary text ``_dropped_label_refusal``
+        builds from ``parts`` and the whole values the cut shortened. ``query``
+        decides whether there is a query at all: ``None`` stays ``None``, and a
+        flagged ``query`` is returned as it is."""
+        if query is None or not wholes or contains_sensitive_content(query):
+            return query
+        return self._dropped_label_refusal(self._padded(parts, tool, config), wholes) or query
+
+    @staticmethod
+    def _dropped_label_refusal(sent: list[str], wholes: dict[int, str]) -> str | None:
+        """The first flagged boundary text, or ``None``.
+
+        ``sent`` is the query's parts as they are sent, in order; ``wholes``
+        maps the index of each part the first-sentence cut shortened to the
+        whole value. A part's boundary text is its whole value, a space, and
+        the next sent part with text in it: a label the cut dropped next to
+        the value that is sent after it. Nothing before the whole value is in
+        it, so this check never pairs a value the cut dropped with a label
+        before it. The engine refuses a flagged text, recording only its
+        digest and token count, so it is never sent.
+
+        Each part's next one is found in a single backward pass. A run of
+        parts whose cut is empty shares the same next part, which is then
+        scanned once for each of them.
+        """
+        following: dict[int, str] = {}
+        after = ""
+        for i in range(len(sent) - 1, -1, -1):
+            if i in wholes:
+                following[i] = after
+            if sent[i].strip():
+                after = sent[i]
+        for i in sorted(wholes):
+            boundary = f"{wholes[i]} {following[i]}" if following[i] else wholes[i]
+            if contains_sensitive_content(boundary):
+                return boundary
+        return None
+
+    @staticmethod
+    def _whole(value: str) -> str:
+        """``value`` as both first-sentence cuts read it, without their length
+        cap: each cut is a prefix of it."""
+        return value.replace("\n", " ").strip()
 
     def _heuristic_parts(
-        self, arguments: dict[str, Any], min_words: int
+        self,
+        arguments: dict[str, Any],
+        min_words: int,
+        wholes: dict[int, str] | None = None,
     ) -> dict[tuple[bool, bool], list[str]]:
         """The query parts of the heuristic route, keyed by which rules are at
         their current form: ``(split_paths, earliest_cut)``. ``(False, False)``
         is the earlier route and ``(True, True)`` today's. The lists differ
         only where a path argument holds ``\\`` or a drive prefix, or where
         the earliest sentence cut replaces the earlier cut of free text;
-        every other part is the same string in all four."""
+        every other part is the same string in all four.
+
+        When ``wholes`` is given, it is filled with the index of each part
+        whose earliest cut shortened its value, mapped to the whole value
+        (``_whole``). The index is the same in all four lists."""
         # Iterate in sorted key order so two identical calls whose arguments
         # were built in a different order produce the same query string (the
         # surfacing cache is keyed on that string, and a stable query keeps the
@@ -264,6 +330,8 @@ class ContextExtractor:
                     part = self._tokenize_pattern(value)
                 else:
                     cut, earlier = self._first_sentence(value, max_chars=200, min_words=min_words)
+                    if wholes is not None and (whole := self._whole(value)) != cut:
+                        wholes[len(rows)] = whole
                     rows.append(("cut", earlier, cut))
                     continue
             elif (
@@ -307,13 +375,18 @@ class ContextExtractor:
         # Not strictly free: a marginal query now consumes a rate-limit /
         # cooldown slot, and a large ``min_query_tokens`` widens how often the
         # tool name dilutes the args — tune it there if this gets noisy.
-        if len(" ".join(parts).split()) < config.min_query_tokens:
-            parts = [*parts, tool.replace("_", " ")]
-
-        query = " ".join(parts).strip()
+        query = " ".join(ContextExtractor._padded(parts, tool, config)).strip()
         if len(query.split()) < config.min_query_tokens:
             return None
         return query
+
+    @staticmethod
+    def _padded(parts: list[str], tool: str, config: SurfacingConfig) -> list[str]:
+        """``parts`` as ``_assemble`` joins them: with the tool name appended
+        when they alone are below ``min_query_tokens``."""
+        if len(" ".join(parts).split()) < config.min_query_tokens:
+            return [*parts, tool.replace("_", " ")]
+        return parts
 
     def _extract_builtin(
         self, arguments: dict[str, Any], config: SurfacingConfig, cwd: str | None
@@ -345,6 +418,9 @@ class ContextExtractor:
         # Index in ``lead`` / ``parts`` → the longer cut ``_first_sentence`` gave up.
         legacy_lead: dict[int, str] = {}
         legacy_parts: dict[int, str] = {}
+        # Index in ``lead`` / ``parts`` → the whole value a cut shortened.
+        whole_lead: dict[int, str] = {}
+        whole_parts: dict[int, str] = {}
         saw_command = False
         command_contributed = False
         # Whether anything other than a path argument added tokens.
@@ -365,6 +441,8 @@ class ContextExtractor:
                     )
                     if cut != earlier:
                         legacy_lead[len(lead)] = earlier
+                    if (whole := self._whole(value)) != cut:
+                        whole_lead[len(lead)] = whole
                     lead.append(cut)
                 continue
             if key in _PATH_KEYS and isinstance(value, str):
@@ -382,6 +460,8 @@ class ContextExtractor:
                     )
                     if cut != earlier:
                         legacy_parts[len(parts)] = earlier
+                    if (whole := self._whole(value)) != cut:
+                        whole_parts[len(parts)] = whole
                     parts.append(cut)
             elif (
                 key in _SEMANTIC_KEYS
@@ -416,7 +496,10 @@ class ContextExtractor:
             earlier = " ".join(
                 [*self._swap_in(lead, legacy_lead), *self._swap_in(parts, legacy_parts)]
             ).strip()
-            return self._keep_refusal(query, earlier)
+            query = self._keep_refusal(query, earlier)
+        wholes = {**whole_lead, **{len(lead) + i: w for i, w in whole_parts.items()}}
+        if wholes and not contains_sensitive_content(query):
+            return self._dropped_label_refusal([*lead, *parts], wholes) or query
         return query
 
     @staticmethod
@@ -434,7 +517,8 @@ class ContextExtractor:
         ``=…``), and the per-value raw scan does not see the pair. Returning
         the earlier query keeps the engine's refusal of such a call. It clears
         the token floor whenever ``query`` does: each longer cut has at least
-        the tokens of the cut it replaced.
+        the tokens of the cut it replaced. A label that the earlier cut drops
+        too is ``_dropped_label_refusal``'s, which runs after this.
         """
         return earlier if contains_sensitive_content(earlier) else query
 

@@ -22,6 +22,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The surfacing query check sees a credential label that the first-sentence
+  cut drops from a free-text argument when the next argument's value is sent
+  right after it (`… Then use the password` and `=…`). Each argument is
+  scanned alone and the query only after the cut, so neither saw the pair, and
+  the value was sent to the LTM. Each value the cut shortens is now also
+  scanned whole together with the next part of the query that has text in it
+  (issue #1763).
+  **Behavior change**: such a call is refused with the `sensitive_query` skip,
+  recording the digest and token count of that scanned text. A value the cut
+  drops is never joined to a label before it: this check reads only the text
+  after each value.
 - The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
   checked under the name and connection the call was dispatched on. A call in
   flight across an internal stop and start that gave its server another

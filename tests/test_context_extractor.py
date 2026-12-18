@@ -1534,3 +1534,209 @@ class TestEarlierRuleMixes:
     def test_no_flagged_mix_returns_todays_query(self) -> None:
         args = {"a": _LABEL, "path": "C:\\docs\\notes"}
         assert _srv("read_file", args) == ". Check the database. docs notes"
+
+
+# --- A label the cut dropped, next to the text the query sends (#1763) ---------
+
+# Both cuts end this text at its first sentence, so the label is never sent.
+_DROPPED = "Check the database now. Then use the password"
+_SECRET = "=demo_secret_value"
+# The label starts past the first 400 characters, which ``_first_sentence``
+# never reads.
+_FAR = "y " * 210 + "password"
+_BLANK = " " * 400
+
+
+class TestDroppedLabelNextToSentText:
+    """A credential label in the text the first-sentence cut drops, followed in
+    the query by another argument's value, is the pair the engine's check would
+    flag if the label were sent. The query is then the value whole plus the next
+    sent part, which is flagged, so the engine refuses the call. A value the cut
+    dropped is never paired with a label before it: nothing is sent for it.
+    The template route has
+    no cut (the rendered query holds the adjacency), and ``_context_query`` uses
+    no arguments."""
+
+    @pytest.mark.parametrize(
+        ("server", "tool", "arguments", "expected"),
+        [
+            ("srv", "do", {"a": _DROPPED, "b": _SECRET}, f"{_DROPPED} {_SECRET}"),
+            # The label sits past the 200-character cut.
+            (
+                "srv",
+                "do",
+                {"a": "x" * 195 + " password", "b": _SECRET},
+                "x" * 195 + f" password {_SECRET}",
+            ),
+            # ``b``'s cut is empty, so ``a`` and ``c`` are next to each other.
+            (
+                "srv",
+                "do",
+                {"a": _DROPPED, "b": _BLANK + "ordinary", "c": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            # A whitespace-only part is sent but separates nothing.
+            ("srv", "do", {"a": _DROPPED, "name": " ", "z": _SECRET}, f"{_DROPPED} {_SECRET}"),
+            ("srv", "do", {"a": _DROPPED, "name": "\t", "z": _SECRET}, f"{_DROPPED} {_SECRET}"),
+            # An identifier between them is not part of the query.
+            ("srv", "do", {"a": _DROPPED, "b": "true", "c": _SECRET}, f"{_DROPPED} {_SECRET}"),
+            # The sent path form is what follows the label.
+            (
+                "srv",
+                "read_file",
+                {"a": _DROPPED, "path": "C:\\=demovalue\\notes"},
+                f"{_DROPPED} =demovalue notes",
+            ),
+            ("srv", "do", {"a": _FAR, "b": _SECRET}, f"{_FAR.strip()} {_SECRET}"),
+            (
+                "srv",
+                "do",
+                {"a": "Check the database now.\nThen use the password", "b": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            ("srv", "do", {"a": _DROPPED + "\n", "b": _SECRET}, f"{_DROPPED} {_SECRET}"),
+            (
+                "builtin",
+                "Edit",
+                {
+                    "file_path": f"{_REPO}/deploy/app.env",
+                    "new_string": _DROPPED,
+                    "old_string": _SECRET,
+                },
+                f"{_DROPPED} {_SECRET}",
+            ),
+            # The description (lead) is followed by the first sorted part.
+            (
+                "builtin",
+                "Bash",
+                {"a": _SECRET, "command": "git status", "description": _DROPPED},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            # A shortened part after a non-empty lead.
+            (
+                "builtin",
+                "Edit",
+                {
+                    "description": "Review deployment settings",
+                    "new_string": _DROPPED,
+                    "old_string": _SECRET,
+                },
+                f"{_DROPPED} {_SECRET}",
+            ),
+            (
+                "builtin",
+                "WebSearch",
+                {"query": _DROPPED, "value": _BLANK + "ordinary", "z": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            (
+                "builtin",
+                "WebSearch",
+                {"a": _DROPPED, "name": " ", "z": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            (
+                "builtin",
+                "WebSearch",
+                {"a": _DROPPED, "name": "\t", "z": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            ("builtin", "WebSearch", {"query": _FAR, "z": _SECRET}, f"{_FAR.strip()} {_SECRET}"),
+            (
+                "builtin",
+                "WebSearch",
+                {"query": "Check the database now.\nThen use the password", "z": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+            (
+                "builtin",
+                "WebSearch",
+                {"query": _DROPPED + "\n", "z": _SECRET},
+                f"{_DROPPED} {_SECRET}",
+            ),
+        ],
+    )
+    def test_the_dropped_label_is_refused(
+        self, server: str, tool: str, arguments: dict[str, Any], expected: str
+    ) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        got = _query(server, tool, arguments)
+        assert got == expected
+        assert contains_sensitive_content(got)
+
+    def test_the_tool_name_padding_is_sent_text(self) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        cfg = SurfacingConfig()
+        args = {"a": "Check. Then use the password"}
+        # Without the dropped label: the padded query, unflagged.
+        sent = ContextExtractor()._assemble(["Check."], "=demo_value", cfg)
+        assert sent == "Check. =demo value"
+        assert not contains_sensitive_content(sent)
+        got = _query("srv", "=demo_value", args)
+        assert got == "Check. Then use the password =demo value"
+        assert contains_sensitive_content(got)
+
+    def test_the_template_route_scans_the_rendered_adjacency(self) -> None:
+        cfg = SurfacingConfig(
+            context_tools={"do": ToolSurfacingConfig(query_template="{arg.a} {arg.b}")}
+        )
+        got = ContextExtractor().extract_query("srv", "do", {"a": _DROPPED, "b": _SECRET}, cfg)
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        assert got == f"{_DROPPED} {_SECRET}"
+        assert contains_sensitive_content(got)
+
+    @pytest.mark.parametrize(("server", "tool"), [("srv", "do"), ("builtin", "WebSearch")])
+    def test_the_first_flagged_boundary_in_query_order_wins(self, server: str, tool: str) -> None:
+        later = "Look again now. Then the passwd"
+        args = {"a": _DROPPED, "b": _SECRET, "c": later, "d": "=other_value"}
+        assert _query(server, tool, args) == f"{_DROPPED} {_SECRET}"
+
+    def test_a_query_flagged_today_is_returned_as_it_is(self) -> None:
+        args = {"a": _DROPPED, "b": _SECRET, "c": "the password", "d": _SECRET}
+        assert _query("srv", "do", args) == (
+            f"Check the database now. {_SECRET} the password {_SECRET}"
+        )
+
+    def test_a_call_with_no_query_still_has_none(self) -> None:
+        args = {"a": _SECRET, "command": "cd /srv", "description": _DROPPED}
+        assert _query("builtin", "Bash", args) is None
+
+    @pytest.mark.parametrize(
+        ("server", "tool", "label", "value", "expected"),
+        [
+            # The label is dropped, and so is the value.
+            ("srv", "do", "a", "b", "Check the database now."),
+            ("builtin", "WebSearch", "query", "value", "Check the database now."),
+        ],
+    )
+    def test_a_dropped_value_is_not_refused(
+        self, server: str, tool: str, label: str, value: str, expected: str
+    ) -> None:
+        args = {label: _DROPPED, value: _BLANK + _SECRET}
+        assert _query(server, tool, args) == expected
+
+    @pytest.mark.parametrize(("server", "tool"), [("srv", "do"), ("builtin", "WebSearch")])
+    def test_a_dropped_value_after_a_sent_label_is_not_refused(
+        self, server: str, tool: str
+    ) -> None:
+        keys = ("a", "b") if server == "srv" else ("query", "value")
+        args = {keys[0]: "Check the database password", keys[1]: _BLANK + _SECRET}
+        assert _query(server, tool, args) == "Check the database password"
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [
+            ({"a": _DROPPED, "b": "deploy notes"}, "Check the database now. deploy notes"),
+            (
+                {"query": "Find the deploy notes. They are in the wiki.", "topic": "release"},
+                "Find the deploy notes. release",
+            ),
+        ],
+    )
+    def test_clean_sent_text_keeps_todays_query(
+        self, arguments: dict[str, Any], expected: str
+    ) -> None:
+        assert _query("srv", "do", arguments) == expected
