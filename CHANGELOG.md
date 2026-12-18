@@ -33,7 +33,7 @@ changes inline only. See the deprecation policy in
 - **A surfacing call over the dropped-label check's budget is logged at
   DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
   daemon log one more line for such a call; an in-process hook call does not.
-  It is still counted as `no_query`.
+  It is still counted as `no_query` (#1808).
 
 ### Added
 
