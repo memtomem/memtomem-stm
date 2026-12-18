@@ -2392,6 +2392,18 @@ class TestHelpText:
         ):
             self._bullet(block, opening)
 
+    def test_sync_help_atomicity_limits_what_the_next_apply_repairs(self, runner, sandbox):
+        res = _sync(runner, "--help")
+        assert res.exit_code == 0, res.output
+        text = " ".join(res.output.split())
+        assert "the next ``--apply`` drops orphan baselines" in text
+        assert "BACKFILLs missing ones that have a matching host entry" in text
+        interrupted = (
+            "An interrupted RESTAMP shows as ``changed`` and needs ``--apply --force`` again."
+        )
+        assert interrupted in text
+        assert "self-heals" not in text
+
     @pytest.mark.parametrize("command", ["status", "sync"])
     def test_help_fits_80_columns_and_hides_internal_names(self, runner, sandbox, command):
         res = runner.invoke(host_group, [command, "--help"])

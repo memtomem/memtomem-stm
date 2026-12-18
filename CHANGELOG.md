@@ -44,7 +44,10 @@ changes inline only. See the deprecation policy in
   in `mms host sync --help` leads to a definition. The sync help lists
   `not_inspected` under the read-only states, prints the read-only and mutating
   lists as lists instead of running text, and no longer shows
-  `import_state.entries` and `registry.servers` (issue #1797).
+  `import_state.entries` and `registry.servers`. Its Atomicity paragraph says
+  what the next `--apply` repairs after a crash between the two writes: orphan
+  baselines and missing ones with a matching host entry, not an interrupted
+  RESTAMP, which needs `--apply --force` again (#1801, issue #1797).
   **Behavior change**: only the text of these two `--help` outputs changes;
   what either command does is unchanged.
 

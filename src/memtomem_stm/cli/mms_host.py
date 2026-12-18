@@ -1264,9 +1264,11 @@ def sync_cmd(
       ``--plan --force --json`` exits 0.
 
     Atomicity: registry write first, sidecar write second. The
-    sidecar keeps only entries that are still in the registry, so a
-    crash between writes self-heals on the next ``--apply`` (orphan
-    baselines drop; missing baselines BACKFILL).
+    sidecar keeps only entries that are still in the registry, so after
+    a crash between writes the next ``--apply`` drops orphan baselines
+    and BACKFILLs missing ones that have a matching host entry. An
+    interrupted RESTAMP shows as ``changed`` and needs ``--apply --force``
+    again.
 
     With ``--apply --json``, REMOVE and RESTAMP both require ``--yes`` —
     a TTY confirmation prompt cannot be answered programmatically by a
