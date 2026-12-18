@@ -41,7 +41,7 @@ changes inline only. See the deprecation policy in
   `mms tune` or `mms hook` opens the metrics DB (`mms stats` only reads it, and
   shows no line until then). Hook rows only,
   retained rows only: the line is left out under `--all-time`. `--json`
-  carries it as `hook_surfacing` in each compression summary.
+  carries it as `hook_surfacing` in each compression summary (#1809).
 
 ### Fixed
 
