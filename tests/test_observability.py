@@ -23,6 +23,7 @@ from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
 from memtomem_stm.proxy.metrics import CallMetrics, RPSTracker, TokenTracker
 from memtomem_stm.proxy.metrics_store import MetricsStore
 from memtomem_stm.proxy.progressive import ProgressiveChunker
+from memtomem_stm.utils.trace_meta import TRACE_META_KEY
 
 
 # ── RPSTracker ───────────────────────────────────────────────────────────
@@ -611,10 +612,12 @@ class TestSurfacingToolSpans:
 
 
 class TestTraceIdUpstreamPropagation:
-    """Verify _trace_id is included in upstream MCP call arguments."""
+    """STM's trace id reaches the upstream and the LTM in the request ``_meta``,
+    never in the tool's arguments (#1813; it used to be a ``_trace_id`` argument,
+    which strict upstreams reject)."""
 
-    async def test_trace_id_propagated_to_upstream_args(self):
-        """call_tool passes _trace_id to upstream session.call_tool args."""
+    async def test_trace_id_propagated_to_upstream_meta(self):
+        """call_tool sends the trace id in session.call_tool's ``meta``."""
         mgr = _make_manager()
         session = mgr._connections["srv"].session
         session.call_tool.return_value = SimpleNamespace(
@@ -625,11 +628,11 @@ class TestTraceIdUpstreamPropagation:
 
         call_args = session.call_tool.call_args
         upstream_args = call_args.args[1]  # second positional arg is the dict
-        assert "_trace_id" in upstream_args
-        assert len(upstream_args["_trace_id"]) == 16
+        assert "_trace_id" not in upstream_args
+        assert len(call_args.kwargs["meta"][TRACE_META_KEY]) == 16
 
     async def test_mcp_client_search_includes_trace_id(self):
-        """McpClientSearchAdapter.search() passes _trace_id when provided."""
+        """McpClientSearchAdapter.search() sends the trace id in ``meta``."""
         from memtomem_stm.surfacing.mcp_client import McpClientSearchAdapter
         from memtomem_stm.surfacing.config import SurfacingConfig
 
@@ -643,10 +646,11 @@ class TestTraceIdUpstreamPropagation:
         await adapter.search("test query", trace_id="abc123")
 
         call_args = mock_session.call_tool.call_args
-        assert call_args.args[1]["_trace_id"] == "abc123"
+        assert "_trace_id" not in call_args.args[1]
+        assert call_args.kwargs["meta"] == {TRACE_META_KEY: "abc123"}
 
     async def test_mcp_client_search_no_trace_id(self):
-        """Without trace_id, _trace_id is not included in args."""
+        """Without trace_id, neither args nor ``meta`` carry one."""
         from memtomem_stm.surfacing.mcp_client import McpClientSearchAdapter
         from memtomem_stm.surfacing.config import SurfacingConfig
 
@@ -661,9 +665,10 @@ class TestTraceIdUpstreamPropagation:
 
         call_args = mock_session.call_tool.call_args
         assert "_trace_id" not in call_args.args[1]
+        assert "meta" not in call_args.kwargs
 
     async def test_mcp_client_increment_access_includes_trace_id(self):
-        """increment_access passes _trace_id when provided."""
+        """increment_access sends the trace id in ``meta``."""
         from memtomem_stm.surfacing.mcp_client import McpClientSearchAdapter
         from memtomem_stm.surfacing.config import SurfacingConfig
 
@@ -674,10 +679,11 @@ class TestTraceIdUpstreamPropagation:
         await adapter.increment_access(["chunk1"], trace_id="xyz789")
 
         call_args = mock_session.call_tool.call_args
-        assert call_args.args[1]["_trace_id"] == "xyz789"
+        assert "_trace_id" not in call_args.args[1]
+        assert call_args.kwargs["meta"] == {TRACE_META_KEY: "xyz789"}
 
     async def test_mcp_client_scratch_list_includes_trace_id(self):
-        """scratch_list passes _trace_id when provided."""
+        """scratch_list sends the trace id in ``meta``."""
         from memtomem_stm.surfacing.mcp_client import McpClientSearchAdapter
         from memtomem_stm.surfacing.config import SurfacingConfig
 
@@ -691,4 +697,5 @@ class TestTraceIdUpstreamPropagation:
         await adapter.scratch_list(trace_id="trace456")
 
         call_args = mock_session.call_tool.call_args
-        assert call_args.args[1]["_trace_id"] == "trace456"
+        assert "_trace_id" not in call_args.args[1]
+        assert call_args.kwargs["meta"] == {TRACE_META_KEY: "trace456"}

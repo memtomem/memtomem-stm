@@ -143,7 +143,7 @@ class TestConcurrentCalls:
         mgr = _make_manager(compression=CompressionStrategy.NONE)
         session = _get_session(mgr)
 
-        async def mock_call_tool(tool, args):
+        async def mock_call_tool(tool, args, meta=None):
             await asyncio.sleep(0.01)  # simulate latency
             return _make_result(f"response for {tool}")
 
@@ -166,7 +166,7 @@ class TestConcurrentCalls:
         )
         session = _get_session(mgr)
 
-        async def mock_call_tool(tool, args):
+        async def mock_call_tool(tool, args, meta=None):
             await asyncio.sleep(0.005)
             return _make_result("data " * 1000)
 
@@ -358,7 +358,7 @@ class TestMetricsUnderLoad:
         mgr = _make_manager(compression=CompressionStrategy.NONE)
         session = _get_session(mgr)
 
-        async def slow_response(tool, args):
+        async def slow_response(tool, args, meta=None):
             await asyncio.sleep(0.005)
             return _make_result("x" * 100)
 

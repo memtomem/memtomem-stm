@@ -1000,7 +1000,7 @@ class TestContextQuerySanitization:
         assert captured["context_query"] is None
         upstream_args = session.call_tool.call_args.args[1]
         assert "_context_query" not in upstream_args
-        assert upstream_args["q"] == 1  # real args still forwarded (plus _trace_id, #204)
+        assert upstream_args["q"] == 1  # real args still forwarded (trace id in _meta, #1813)
 
 
 # ── _extract_and_store ────────────────────────────────────────────────────

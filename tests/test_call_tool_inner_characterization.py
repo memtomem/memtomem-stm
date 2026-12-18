@@ -19,9 +19,10 @@ exercise end-to-end:
   NOTHING; it now records so ``total_invocations = total_calls + cache_hits +
   total_errors`` reconciles for eligible empty responses whose miss/unstorable
   were counted.)
-- **R10** every downstream consumer (upstream, surfacing, auto-index, extract)
-  receives the mutated ``upstream_args`` (with ``_trace_id``); only ``cache.set``
-  receives the unmutated ``cache_args``.
+- **R10** every internal consumer (surfacing, auto-index, extract) receives the
+  mutated ``upstream_args`` (with ``_trace_id``); ``cache.set`` and the upstream
+  call receive the unmutated ``cache_args``. (Amended by #1813 — the upstream used
+  to receive ``_trace_id`` as an argument; it now gets the id in ``_meta``.)
 - ``scorer_fallback`` reflects a relevance-scorer fallback during compression.
 
 These contracts originally protected PR1-PR4b from behavior changes. Subsequent
@@ -47,6 +48,7 @@ from memtomem_stm.proxy.config import (
 )
 from memtomem_stm.proxy.manager import ProxyManager
 from memtomem_stm.proxy.metrics_store import MetricsStore
+from memtomem_stm.utils.trace_meta import TRACE_META_KEY
 from helpers import FakeSurfacingEngine, fake_tool_result, wire_proxy_manager
 
 
@@ -229,7 +231,7 @@ class TestCacheStoresPreSurfacing:
 
 @pytest.mark.asyncio
 class TestArgsRouting:
-    async def test_upstream_and_surfacing_get_mutated_args_cache_gets_snapshot(self, make_mgr):
+    async def test_surfacing_gets_mutated_args_upstream_and_cache_get_snapshot(self, make_mgr):
         mgr, store, cache = make_mgr(with_cache=True)
         session = mgr._connections["srv"].session
         session.call_tool.return_value = fake_tool_result("data")
@@ -247,8 +249,10 @@ class TestArgsRouting:
         cache.set = spy_set
         await mgr.call_tool("srv", "tool", {"q": "x"})
 
-        # upstream call + surfacing receive the MUTATED upstream_args
-        assert "_trace_id" in session.call_tool.await_args.args[1]
+        # The upstream call receives the trace-free args and the id in ``_meta``
+        # (#1813); surfacing receives the MUTATED upstream_args.
+        assert session.call_tool.await_args.args[1] == {"q": "x"}
+        assert TRACE_META_KEY in session.call_tool.await_args.kwargs["meta"]
         assert "_trace_id" in surf_spy.await_args.args[2]  # arguments is positional #3
         # cache.set receives the UNMUTATED snapshot
         assert "_trace_id" not in captured["args"]

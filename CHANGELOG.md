@@ -13,6 +13,10 @@ changes inline only. See the deprecation policy in
 
 ### Upgrade notes
 
+- **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
+  as a `_trace_id` argument.** Read it from `_meta["com.memtomem/trace_id"]`.
+  A `_trace_id` argument the client sends now reaches the upstream unchanged,
+  and the response cache is emptied once on its first open after the upgrade.
 - **A credential label the surfacing query's first-sentence cut drops is
   checked against the next argument.** A call whose free-text argument has a
   label such as `password` in the text the cut leaves out, right before the
@@ -61,6 +65,22 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Every call to an upstream that rejects arguments its tool schema does not
+  declare failed behind STM, because the proxy added a `_trace_id` argument to
+  each upstream `tools/call` (FastMCP 2.x servers reply `Unexpected keyword
+  argument`). The trace id now travels in the request `_meta`, under
+  `com.memtomem/trace_id`, on upstream calls and on the surfacing client's LTM
+  calls alike; STM adds no trace metadata to a call that has no trace id
+  (issue #1813).
+  **Behavior change**: an upstream or LTM server that read the `_trace_id`
+  argument no longer receives it and must read the `_meta` key instead. A
+  `_trace_id` argument the client sends is forwarded as sent; before, STM
+  replaced it with its own id. On a call that reaches the upstream, the
+  internal consumers of its arguments (surfacing, auto-index, extraction) still
+  see STM's id as `_trace_id`, as before. The
+  response-cache key schema moves to v12, so the cache is emptied once on its
+  first successful open after the upgrade: a row could hold an upstream's reply
+  to the argument this version no longer sends.
 - The surfacing query check sees a credential label that the first-sentence
   cut drops from a free-text argument when the next argument's value is sent
   right after it (`… Then use the password` and `=…`). Each argument is

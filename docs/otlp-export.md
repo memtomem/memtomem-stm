@@ -118,7 +118,9 @@ first is exportable.
 
 `error.type` — the exception class name — is added to any span whose body
 raised. `stm.trace_id` is STM's application correlation id, **not** a W3C
-trace id.
+trace id. Upstream servers receive the same id in each `tools/call`
+request's `_meta`, under `com.memtomem/trace_id`; a surfacing call that has a
+trace id sends it to the LTM the same way.
 
 Every other span STM emits — the spans of STM's own control tools and
 `stm_admin` actions (`stm_surfacing_feedback`, `stm_surfacing_stats`,

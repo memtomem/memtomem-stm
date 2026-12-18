@@ -213,6 +213,7 @@ from memtomem_stm.utils.local_key import LocalKeyError
 from memtomem_stm.utils.json_out import escape_lone_surrogates, scrub_lone_surrogates
 from memtomem_stm.utils.json_size import json_utf8_size, json_utf8_size_async
 from memtomem_stm.utils.keyed_locks import KeyedLocks
+from memtomem_stm.utils.trace_meta import trace_request_meta
 from memtomem_stm.utils.mcp_transport import (
     SSE_READ_TIMEOUT_SECONDS,
     BoundedReadStream,
@@ -6779,8 +6780,11 @@ class ProxyManager:
         upstream result with its actual connection identity. On failure it records the error
         metric, marks the exception via ``_mark_recorded`` (so the outer
         ``call_tool`` does not double-record), best-effort reconnects, and re-raises.
-        ``upstream_args`` must already carry ``_trace_id`` — the caller injects it
-        before this call so the cache-key snapshot stays trace-free.
+        ``upstream_args`` are sent as the tool's arguments, exactly as given; the
+        caller passes the trace-free ones. ``trace_id`` travels in the request
+        ``_meta`` (``utils/trace_meta.py``), never as an argument: an upstream that
+        validates arguments strictly rejects any key its schema does not declare
+        (#1813).
 
         ``cfg_snap`` is the caller's per-request config snapshot, used by the
         timeout-replay guard (#578) and the per-server knobs below.
@@ -7009,8 +7013,12 @@ class ProxyManager:
                 # while this RPC is still returning from the retired session.
                 connection_identity = _connection_cache_identity(conn.config)
                 try:
+                    # An untraced call keeps the two-argument shape it always had.
+                    meta = trace_request_meta(trace_id)
                     result = await asyncio.wait_for(
-                        session.call_tool(tool, upstream_args),
+                        session.call_tool(tool, upstream_args)
+                        if meta is None
+                        else session.call_tool(tool, upstream_args, meta=meta),
                         timeout=per_attempt_timeout,
                     )
                 finally:
@@ -8552,8 +8560,9 @@ class ProxyManager:
         from another STM proxy upstream is not (#1046). A false positive only costs
         one un-cached response, never correctness.
 
-        The key uses ``cache_args`` — the pre-``_trace_id`` snapshot — never the
-        trace-mutated upstream args; otherwise every entry is keyed on a per-request
+        The key uses ``cache_args`` — the call's arguments as the client sent them,
+        taken before STM injects its own ``_trace_id`` for the internal consumers —
+        never that injected copy; otherwise every entry is keyed on a per-request
         hex and is unreachable by any future lookup (hit rate structurally 0%).
         """
         cache = self._cache
@@ -8744,15 +8753,19 @@ class ProxyManager:
                 conn=dispatch_conn, name=f"{dispatch_conn.config.prefix}__{tool}"
             )
 
-        # Snapshot the cache-key args BEFORE injecting ``_trace_id`` below.
-        # The cache lookup at L771 used the original args (no ``_trace_id``);
-        # if cache.set uses the mutated args, every stored entry is keyed on
-        # a per-request random hex and is unreachable by any future lookup
-        # (hit rate structurally 0%). Keep upstream args mutated for trace
-        # propagation, but persist under the original key.
+        # Snapshot the args BEFORE STM injects its ``_trace_id`` below. This
+        # snapshot is both what the upstream receives and the cache key: the
+        # client's arguments as sent, a ``_trace_id`` of the client's own
+        # included. The cache lookup used those same args; if cache.set used the
+        # injected copy, every stored entry would be keyed on a per-request
+        # random hex and unreachable by any future lookup (hit rate structurally
+        # 0%). The upstream gets STM's trace id in the request ``_meta`` instead
+        # (``_fetch_upstream``), never as an argument (#1813).
         cache_args = {**upstream_args}
 
-        # Propagate trace context to upstream server for end-to-end correlation.
+        # The internal stage-4 consumers (surfacing, auto-index, extraction)
+        # receive STM's trace id in their argument dict, replacing a client's
+        # own ``_trace_id`` there; this copy does not go on the wire.
         if trace_id is not None:
             upstream_args["_trace_id"] = trace_id
 
@@ -8774,7 +8787,7 @@ class ProxyManager:
             # wrapped, which is what keeps the measurement below alive there.
             with measured_response() as response_size:
                 fetched = await self._fetch_upstream(
-                    server, tool, upstream_args, trace_id=trace_id, cfg_snap=cfg_snap
+                    server, tool, cache_args, trace_id=trace_id, cfg_snap=cfg_snap
                 )
                 result = fetched.result
 
