@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -1828,3 +1829,55 @@ class TestDroppedLabelScanBudget:
         expected = _query(server, tool, args)
         assert expected is not None and contains_sensitive_content(expected)
         assert got == expected
+
+    _LOGGER = "memtomem_stm.surfacing.context_extractor"
+
+    @classmethod
+    def _budget_records(cls, caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+        return [
+            r
+            for r in caplog.records
+            if r.name == cls._LOGGER
+            and r.getMessage().startswith("Surfacing: dropped-label check over its scan budget")
+        ]
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_call_over_budget_is_logged_at_debug(
+        self, server: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # ``no_query`` also counts calls whose arguments give no query, so
+        # this DEBUG line is what tells a budget refusal apart (#1805).
+        tool, args = self._shared(server, 100)
+        with caplog.at_level(logging.DEBUG, logger=self._LOGGER):
+            assert _query(server, tool, args) is None
+        records = self._budget_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.DEBUG
+        # Numbers only: nothing of the arguments, keys included.
+        message = records[0].getMessage()
+        for text in ("ordinary", "seg", "a0000", "path", "pattern", tool):
+            assert text not in message
+
+    @pytest.mark.parametrize(
+        ("server", "tool", "args", "has_query"),
+        [
+            # Within the budget: the call has a query.
+            ("srv", *_shared("srv", 1), True),
+            ("builtin", *_shared("builtin", 1), True),
+            # No query for another reason: below ``min_query_tokens``.
+            ("srv", "do", {"query": "x"}, False),
+            ("builtin", "Grep", {"pattern": "x"}, False),
+        ],
+    )
+    def test_no_budget_line_without_a_budget_refusal(
+        self,
+        server: str,
+        tool: str,
+        args: dict[str, Any],
+        has_query: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.DEBUG, logger=self._LOGGER):
+            got = _query(server, tool, args)
+        assert (got is not None) == has_query
+        assert self._budget_records(caplog) == []

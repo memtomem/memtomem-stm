@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 from pathlib import PurePosixPath
@@ -10,6 +11,7 @@ from typing import Any
 from memtomem_stm.proxy.privacy import contains_sensitive_content
 from memtomem_stm.surfacing.config import SurfacingConfig
 
+logger = logging.getLogger(__name__)
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _HEX_RE = re.compile(r"^[0-9a-f]{24,}$", re.I)
@@ -283,7 +285,8 @@ class ContextExtractor:
         sent parts they come from (every part counted once, as it is when no
         next part is shared). Over that, the call yields no query (the engine
         skips it as ``no_query``): nothing is sent, and no boundary text is
-        scanned.
+        scanned. ``no_query`` also counts calls whose arguments give no query,
+        so this case is logged at DEBUG, with its lengths only.
         """
         if not wholes or contains_sensitive_content(query):
             return query
@@ -299,6 +302,14 @@ class ContextExtractor:
         )
         read = sum(map(len, wholes.values())) + sum(map(len, sent)) + len(wholes)
         if cost > _BOUNDARY_SCAN_FACTOR * read:
+            logger.debug(
+                "Surfacing: dropped-label check over its scan budget "
+                "(%d boundary chars > %d x %d source chars, %d cut values); no query",
+                cost,
+                _BOUNDARY_SCAN_FACTOR,
+                read,
+                len(wholes),
+            )
             return None
         for i in sorted(wholes):
             boundary = f"{wholes[i]} {following[i]}" if following[i] else wholes[i]

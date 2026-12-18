@@ -30,6 +30,24 @@ changes inline only. See the deprecation policy in
   variable, the Surfacing block now reads
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
   `~/.memtomem/stm_feedback.db`, so its path and counts can change.
+- **A surfacing call over the dropped-label check's budget is logged at
+  DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
+  daemon log one more line for such a call; an in-process hook call does not.
+  It is still counted as `no_query`.
+
+### Added
+
+- A surfacing call that yields no query because the dropped-label check would
+  read more than its budget is now logged at DEBUG, by
+  `memtomem_stm.surfacing.context_extractor`, with the lengths that decided it
+  and no argument text. `no_query` also counts calls whose arguments give no
+  query, so stats and the opportunity log cannot tell the two apart
+  (issue #1805).
+  **Behavior change**: at `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and
+  the hook daemon log one line for such a call. A hook call that runs in
+  process (`--no-daemon`, or the cold fallback) prints nothing below WARNING,
+  so it logs nothing here. Skip labels, `stm_surfacing_stats` and the
+  opportunity log are unchanged.
 
 ### Fixed
 
