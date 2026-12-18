@@ -212,7 +212,14 @@ A run of values whose cut is empty shares the same next part, which is then
 checked once for each of them. Extraction runs on the event loop, so when
 these checks together would read more than twice the characters of the values
 and query parts they are built from, the call yields no query instead (skipped
-as `no_query`), before any of them runs.
+as `no_query`), before any of them runs. Stats count it as `no_query`, and an
+opportunity row, where one is written, records `skip:no_query`, as for any
+other `no_query` skip. With `MEMTOMEM_STM_LOG_LEVEL=DEBUG`, the
+proxy server and the hook daemon log a line for it from
+`memtomem_stm.surfacing.context_extractor`, with lengths only. A hook call that
+runs in process (`--no-daemon`, `hook.use_daemon` false with no daemon flag,
+or the `cold` fallback) prints nothing below WARNING, so it does not show
+there.
 
 ### Native-tool hook calls (Bash, Read, …)
 
@@ -1032,7 +1039,7 @@ hit:
 - `no_query` — `ContextExtractor` could not synthesize a query
   from the tool arguments and fell below `min_query_tokens`, or the
   [dropped-label check](#first-sentence-of-free-text) would have read more
-  than its budget.
+  than its budget. Only a DEBUG log line tells the second case apart.
 - `sensitive_query` — the extracted query matched a sensitive-content
   pattern (a credential, or PII such as an email address). It is not
   sent to the LTM in any form — not even as its digest — and the call
