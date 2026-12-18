@@ -1713,11 +1713,19 @@ class TestDroppedLabelNextToSentText:
         args = {"a": _DROPPED, "b": _SECRET, "c": later, "d": "=other_value"}
         assert _query(server, tool, args) == f"{_DROPPED} {_SECRET}"
 
-    def test_a_query_flagged_today_is_returned_as_it_is(self) -> None:
+    @pytest.mark.parametrize(("server", "tool"), [("srv", "do"), ("builtin", "WebSearch")])
+    def test_a_query_flagged_today_is_returned_as_it_is(self, server: str, tool: str) -> None:
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
         args = {"a": _DROPPED, "b": _SECRET, "c": "the password", "d": _SECRET}
-        assert _query("srv", "do", args) == (
-            f"Check the database now. {_SECRET} the password {_SECRET}"
-        )
+        expected = f"Check the database now. {_SECRET} the password {_SECRET}"
+        # The premise: today's query and the boundary text are both flagged and
+        # differ, so returning the boundary instead would fail the pin below.
+        boundary = f"{_DROPPED} {_SECRET}"
+        assert contains_sensitive_content(expected)
+        assert contains_sensitive_content(boundary)
+        assert boundary != expected
+        assert _query(server, tool, args) == expected
 
     def test_a_call_with_no_query_still_has_none(self) -> None:
         args = {"a": _SECRET, "command": "cd /srv", "description": _DROPPED}
