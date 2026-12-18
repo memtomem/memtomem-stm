@@ -38,7 +38,9 @@ def _blocks(alt: Path) -> dict[str, str]:
     return {
         "not-json": "{bad " + SECRET,
         "not-object": json.dumps([SECRET]),
-        "truncated": '{"config_path": "' + str(alt) + '", "ignored": "' + SECRET + '", ',
+        # Encoded first, so a Windows path's backslashes are escaped and the
+        # only defect is the missing close.
+        "truncated": json.dumps({"config_path": str(alt), "ignored": SECRET})[:-1] + ", ",
         "too-deep": _deep_block(alt),
     }
 
