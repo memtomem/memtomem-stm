@@ -201,6 +201,19 @@ For a proxied tool, whether such a call yields a query at all is decided by
 the query both earlier forms give, so a split path that alone would clear the
 floor does not turn it into one.
 
+Both cuts can drop a credential label whose value is the next argument
+(`Check the database now. Then use the password` and `=…`). When none of the
+checks above flags the query, each value the cut shortened is also checked
+whole, followed by the next part of the query that has text in it; the first
+such text that would be refused is returned in place of the query, so the call
+is refused. Only the text after the value is joined to it, so this check never
+pairs a value the cut dropped (nothing of it is sent) with a label before it.
+A run of values whose cut is empty shares the same next part, which is then
+checked once for each of them. Extraction runs on the event loop, so when
+these checks together would read more than twice the characters of the values
+and query parts they are built from, the call yields no query instead (skipped
+as `no_query`), before any of them runs.
+
 ### Native-tool hook calls (Bash, Read, …)
 
 Calls that arrive through `mms hook` (`server == "builtin"`) take a different
@@ -1017,7 +1030,9 @@ hit:
   failure. `{"results": []}` is a healthy empty result, and an item with empty
   `content` is dropped on its own.
 - `no_query` — `ContextExtractor` could not synthesize a query
-  from the tool arguments and fell below `min_query_tokens`.
+  from the tool arguments and fell below `min_query_tokens`, or the
+  [dropped-label check](#first-sentence-of-free-text) would have read more
+  than its budget.
 - `sensitive_query` — the extracted query matched a sensitive-content
   pattern (a credential, or PII such as an email address). It is not
   sent to the LTM in any form — not even as its digest — and the call

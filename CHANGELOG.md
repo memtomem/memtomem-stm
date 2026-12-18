@@ -13,6 +13,11 @@ changes inline only. See the deprecation policy in
 
 ### Upgrade notes
 
+- **A credential label the surfacing query's first-sentence cut drops is
+  checked against the next argument.** A call whose free-text argument has a
+  label such as `password` in the text the cut leaves out, right before the
+  next argument's value, is now skipped as `sensitive_query` instead of
+  sending that value to the LTM.
 - **`mms eject` tells a boolean from a number.** A host entry that differs
   from the captured original only in holding `true` for `1`, `false` for `0`,
   or the reverse, no longer counts as identical, so an eject that removed the
@@ -28,6 +33,20 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- The surfacing query check sees a credential label that the first-sentence
+  cut drops from a free-text argument when the next argument's value is sent
+  right after it (`… Then use the password` and `=…`). Each argument is
+  scanned alone and the query only after the cut, so neither saw the pair, and
+  the value was sent to the LTM. Each value the cut shortens is now also
+  scanned whole together with the next part of the query that has text in it
+  (issue #1763).
+  **Behavior change**: such a call is refused with the `sensitive_query` skip,
+  recording the digest and token count of that scanned text. A value the cut
+  drops is never joined to a label before it: this check reads only the text
+  after each value. Values whose cut is empty all share the next part, so the
+  check is budgeted: when it would read more than twice the characters it is
+  built from, the call yields no query (`no_query`) before any of that text is
+  scanned. Over 271,566 recorded tool calls no call reached that budget.
 - The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
   checked under the name and connection the call was dispatched on. A call in
   flight across an internal stop and start that gave its server another
