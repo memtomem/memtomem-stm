@@ -2357,6 +2357,10 @@ class TestHelpText:
         res = _status(runner, "--help")
         assert res.exit_code == 0, res.output
         block = self._block(res.output, "  States (the first that applies wins):")
+        # "The first that applies wins" is the classifier's order, so the list keeps it.
+        opening = [f"    - ``{name}``: " for name, _ in self.STATE_DEFINITIONS]
+        positions = [next(i for i, line in enumerate(block) if line.startswith(o)) for o in opening]
+        assert positions == sorted(positions), block
         for name, phrase in self.STATE_DEFINITIONS:
             bullet = self._bullet(block, f"    - ``{name}``: ")
             assert phrase in " ".join(" ".join(bullet).split()), (name, bullet)
