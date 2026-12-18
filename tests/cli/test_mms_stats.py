@@ -242,12 +242,33 @@ class TestMmsStats:
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__UPSTREAM_SERVERS__FAKE__COMMAND", "env-server")
         custom = tmp_path / "custom_feedback.db"
         monkeypatch.setenv("MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH", str(custom))
+        import memtomem_stm.config as config_module
+
+        built_with: list[object] = []
+        recovered: list[object] = []
+        real_build = config_module.stm_config_for_cli
+        real_recover = config_module.load_env_stm_config
+
+        def spy_build(path=None):
+            built_with.append(path)
+            return real_build(path)
+
+        def spy_recover(*args, **kwargs):
+            recovered.append(args)
+            return real_recover(*args, **kwargs)
+
+        monkeypatch.setattr(config_module, "stm_config_for_cli", spy_build)
+        monkeypatch.setattr(config_module, "load_env_stm_config", spy_recover)
 
         result = runner.invoke(cli, ["stats", "--config", str(config), "--json"])
 
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
         assert data["surfacing"]["path"] == str(custom.resolve())
+        # Since #1637 a failed build recovers the feedback path without the
+        # file, so the path alone no longer shows the flag reached the build.
+        assert built_with == [str(config)]
+        assert recovered == []
 
     def test_no_flag_keeps_env_config_path_governing(self, runner, tmp_path, monkeypatch):
         """Without an explicit ``--config``, ``MEMTOMEM_STM_PROXY__CONFIG_PATH``
