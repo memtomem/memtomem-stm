@@ -275,13 +275,18 @@ class ContextExtractor:
         digest and token count, so it is never sent. A flagged ``query`` is
         returned as it is.
 
+        A whole value with no sent part after it is not scanned: alone it is
+        the raw argument the caller's raw scan already passed, with each
+        ``\\n`` made a space and its ends stripped, and no privacy rule reads
+        those differently (``TestWholeValueSkipEquivalence`` pins this).
+
         A run of parts whose cut is empty shares the same next part, so the
         boundary texts together can be far longer than the call: N such parts
         before one long part repeat it N times. Extraction runs on the event
-        loop, so before any scan their total length is compared with
-        ``_BOUNDARY_SCAN_FACTOR`` times the characters of the whole values and
-        sent parts they come from (every part counted once, as it is when no
-        next part is shared). Over that, the call yields no query (the engine
+        loop, so before any scan the total length of the boundary texts is
+        compared with ``_BOUNDARY_SCAN_FACTOR`` times the characters of every
+        whole value and sent part (each counted once, as it is when no next
+        part is shared). Over that, the call yields no query (the engine
         skips it as ``no_query``): nothing is sent, and no boundary text is
         scanned.
         """
@@ -290,18 +295,16 @@ class ContextExtractor:
         following: dict[int, str] = {}
         after = ""
         for i in range(len(sent) - 1, -1, -1):
-            if i in wholes:
+            if i in wholes and after:
                 following[i] = after
             if sent[i].strip():
                 after = sent[i]
-        cost = sum(
-            len(w) + (1 + len(following[i]) if following[i] else 0) for i, w in wholes.items()
-        )
+        cost = sum(len(wholes[i]) + 1 + len(f) for i, f in following.items())
         read = sum(map(len, wholes.values())) + sum(map(len, sent)) + len(wholes)
         if cost > _BOUNDARY_SCAN_FACTOR * read:
             return None
-        for i in sorted(wholes):
-            boundary = f"{wholes[i]} {following[i]}" if following[i] else wholes[i]
+        for i in sorted(following):
+            boundary = f"{wholes[i]} {following[i]}"
             if contains_sensitive_content(boundary):
                 return boundary
         return query
