@@ -23,6 +23,9 @@ _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?=[\\/])")
 _PATTERN_KEYS = {"pattern", "glob"}
 # Sentence ends for ``_first_sentence``, in the order its earlier cut tries them.
 _SENTENCE_ENDS = (". ", "! ", "? ")
+# How many times the characters a call's boundary texts are built from
+# ``_dropped_label_refusal`` may scan before the call yields no query.
+_BOUNDARY_SCAN_FACTOR = 2
 
 # --- Native-tool (``server == "builtin"``) extraction --------------------------
 # Hook calls carry raw shell commands and absolute paths. Sent verbatim, shell
@@ -244,31 +247,40 @@ class ContextExtractor:
         tool: str,
         config: SurfacingConfig,
     ) -> str | None:
-        """``query``, or the flagged boundary text ``_dropped_label_refusal``
-        builds from ``parts`` and the whole values the cut shortened. ``query``
-        decides whether there is a query at all: ``None`` stays ``None``, and a
-        flagged ``query`` is returned as it is."""
-        if query is None or not wholes or contains_sensitive_content(query):
-            return query
-        return self._dropped_label_refusal(self._padded(parts, tool, config), wholes) or query
+        """``_dropped_label_refusal`` of ``query`` with the parts it is sent as
+        (tool-name padding included). ``None`` stays ``None``: the check never
+        turns a call without a query into one."""
+        if query is None:
+            return None
+        return self._dropped_label_refusal(query, self._padded(parts, tool, config), wholes)
 
     @staticmethod
-    def _dropped_label_refusal(sent: list[str], wholes: dict[int, str]) -> str | None:
-        """The first flagged boundary text, or ``None``.
+    def _dropped_label_refusal(query: str, sent: list[str], wholes: dict[int, str]) -> str | None:
+        """``query``, the first flagged boundary text, or ``None`` when the
+        check would scan more than its budget.
 
-        ``sent`` is the query's parts as they are sent, in order; ``wholes``
+        ``sent`` is ``query``'s parts as they are sent, in order; ``wholes``
         maps the index of each part the first-sentence cut shortened to the
         whole value. A part's boundary text is its whole value, a space, and
         the next sent part with text in it: a label the cut dropped next to
         the value that is sent after it. Nothing before the whole value is in
         it, so this check never pairs a value the cut dropped with a label
         before it. The engine refuses a flagged text, recording only its
-        digest and token count, so it is never sent.
+        digest and token count, so it is never sent. A flagged ``query`` is
+        returned as it is.
 
-        Each part's next one is found in a single backward pass. A run of
-        parts whose cut is empty shares the same next part, which is then
-        scanned once for each of them.
+        A run of parts whose cut is empty shares the same next part, so the
+        boundary texts together can be far longer than the call: N such parts
+        before one long part repeat it N times. Extraction runs on the event
+        loop, so before any scan their total length is compared with
+        ``_BOUNDARY_SCAN_FACTOR`` times the characters of the whole values and
+        sent parts they come from (every part counted once, as it is when no
+        next part is shared). Over that, the call yields no query (the engine
+        skips it as ``no_query``): nothing is sent, and no boundary text is
+        scanned.
         """
+        if not wholes or contains_sensitive_content(query):
+            return query
         following: dict[int, str] = {}
         after = ""
         for i in range(len(sent) - 1, -1, -1):
@@ -276,11 +288,17 @@ class ContextExtractor:
                 following[i] = after
             if sent[i].strip():
                 after = sent[i]
+        cost = sum(
+            len(w) + (1 + len(following[i]) if following[i] else 0) for i, w in wholes.items()
+        )
+        read = sum(map(len, wholes.values())) + sum(map(len, sent)) + len(wholes)
+        if cost > _BOUNDARY_SCAN_FACTOR * read:
+            return None
         for i in sorted(wholes):
             boundary = f"{wholes[i]} {following[i]}" if following[i] else wholes[i]
             if contains_sensitive_content(boundary):
                 return boundary
-        return None
+        return query
 
     @staticmethod
     def _whole(value: str) -> str:
@@ -503,9 +521,7 @@ class ContextExtractor:
             ).strip()
             query = self._keep_refusal(query, earlier)
         wholes = {**whole_lead, **{len(lead) + i: w for i, w in whole_parts.items()}}
-        if wholes and not contains_sensitive_content(query):
-            return self._dropped_label_refusal([*lead, *parts], wholes) or query
-        return query
+        return self._dropped_label_refusal(query, [*lead, *parts], wholes)
 
     @staticmethod
     def _swap_in(parts: list[str], legacy: dict[int, str]) -> list[str]:

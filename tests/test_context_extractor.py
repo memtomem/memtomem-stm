@@ -1759,3 +1759,55 @@ class TestDroppedLabelNextToSentText:
         self, arguments: dict[str, Any], expected: str
     ) -> None:
         assert _query("srv", "do", arguments) == expected
+
+
+class TestDroppedLabelScanBudget:
+    """A run of values whose cut is empty shares one next part, so the
+    boundary texts can repeat it once per value. Extraction runs on the event
+    loop, so a call whose boundary texts would be longer than twice what they
+    are built from yields no query, before any of them is scanned (#1763)."""
+
+    @staticmethod
+    def _shared(server: str, n: int) -> tuple[str, dict[str, Any]]:
+        blanks = {f"a{i:04d}": _BLANK + "ordinary" for i in range(n)}
+        if server == "srv":
+            return "read_file", {**blanks, "path": "/" + "/".join(["seg"] * 2500)}
+        return "Grep", {**blanks, "pattern": "seg " * 2500}
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_shared_next_part_over_budget_yields_no_query(
+        self, server: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import memtomem_stm.surfacing.context_extractor as ce
+
+        scanned: list[int] = []
+        real = ce.contains_sensitive_content
+
+        def spy(text: str, *args: Any) -> bool:
+            scanned.append(len(text))
+            return real(text, *args)
+
+        tool, args = self._shared(server, 100)
+        # The positive control: the same call with one such value has a query.
+        one_tool, one = self._shared(server, 1)
+        assert _query(server, one_tool, one) is not None
+        monkeypatch.setattr(ce, "contains_sensitive_content", spy)
+        assert _query(server, tool, args) is None
+        # Every scan is of one argument or of the query; none repeats the
+        # 10 KB next part per value (100 boundary texts would be ~1 MB).
+        size = sum(len(v) for v in args.values())
+        assert sum(scanned) <= 4 * size
+
+    def test_a_short_shared_next_part_is_still_checked(self) -> None:
+        # Two values share ``=demo…`` as their next part, within the budget.
+        args = {"a": _DROPPED, "b": _BLANK + "ordinary", "c": _SECRET}
+        assert _query("srv", "do", args) == f"{_DROPPED} {_SECRET}"
+
+    @pytest.mark.parametrize("server", ["srv", "builtin"])
+    def test_a_query_flagged_today_is_returned_over_budget(self, server: str) -> None:
+        tool, args = self._shared(server, 100)
+        args = {**args, "zz": "the password", "zzz": _SECRET}
+        got = _query(server, tool, args)
+        from memtomem_stm.proxy.privacy import contains_sensitive_content
+
+        assert got is not None and contains_sensitive_content(got)
