@@ -217,8 +217,9 @@ opportunity row, where one is written, records `skip:no_query`, as for any
 other `no_query` skip. With `MEMTOMEM_STM_LOG_LEVEL=DEBUG`, the
 proxy server and the hook daemon log a line for it from
 `memtomem_stm.surfacing.context_extractor`, with lengths only. A hook call that
-runs in process (`--no-daemon`, or the cold fallback) prints nothing below
-WARNING, so it does not show there.
+runs in process (`--no-daemon`, `hook.use_daemon` false with no daemon flag,
+or the `cold` fallback) prints nothing below WARNING, so it does not show
+there.
 
 ### Native-tool hook calls (Bash, Read, …)
 

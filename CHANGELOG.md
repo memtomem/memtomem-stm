@@ -45,9 +45,10 @@ changes inline only. See the deprecation policy in
   (issue #1805).
   **Behavior change**: at `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and
   the hook daemon log one line for such a call. A hook call that runs in
-  process (`--no-daemon`, or the cold fallback) prints nothing below WARNING,
-  so it logs nothing here. Skip labels, `stm_surfacing_stats` and the
-  opportunity log are unchanged.
+  process (`--no-daemon`, `hook.use_daemon` false with no daemon flag, or the
+  `cold` fallback) prints nothing below WARNING, so it logs nothing here. Skip
+  labels, `stm_admin(action="surfacing_stats")` and the opportunity log are
+  unchanged.
 
 ### Fixed
 

@@ -1805,17 +1805,22 @@ class TestDroppedLabelScanBudget:
         assert _query("srv", "do", args) == f"{_DROPPED} {_SECRET}"
 
     @pytest.mark.parametrize("server", ["srv", "builtin"])
-    def test_a_query_flagged_today_is_returned_over_budget(self, server: str) -> None:
+    def test_a_query_flagged_today_is_returned_over_budget(
+        self, server: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
         tool, args = self._shared(server, 100)
         args = {**args, "zz": "the password", "zzz": _SECRET}
-        got = _query(server, tool, args)
+        with caplog.at_level(logging.DEBUG, logger=self._LOGGER):
+            got = _query(server, tool, args)
         from memtomem_stm.proxy.privacy import contains_sensitive_content
 
         assert got is not None and contains_sensitive_content(got)
+        # A call that keeps its refusal is not reported as a budget refusal.
+        assert self._budget_records(caplog) == []
 
     @pytest.mark.parametrize("server", ["srv", "builtin"])
     def test_a_raw_input_refusal_survives_over_budget(
-        self, server: str, monkeypatch: pytest.MonkeyPatch
+        self, server: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         import memtomem_stm.surfacing.context_extractor as ce
         from memtomem_stm.proxy.privacy import contains_sensitive_content
@@ -1823,7 +1828,9 @@ class TestDroppedLabelScanBudget:
         tool, args = self._shared(server, 100)
         # Only the outer scan reads a nested value; the routes do not.
         args = {**args, "metadata": {"note": "password=demo_secret_value"}}
-        got = _query(server, tool, args)
+        with caplog.at_level(logging.DEBUG, logger=self._LOGGER):
+            got = _query(server, tool, args)
+        assert self._budget_records(caplog) == []
         # The refusal without a budget is the raw inputs, as on the base.
         monkeypatch.setattr(ce, "_BOUNDARY_SCAN_FACTOR", 10**9)
         expected = _query(server, tool, args)
