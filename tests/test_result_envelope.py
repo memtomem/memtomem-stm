@@ -14,6 +14,7 @@ Pins the envelope contract introduced with the ⑥ first-user fixes:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import re
@@ -1537,7 +1538,7 @@ class TestResultSizeMeasurementGate:
         assert limits == [10_000], "the second attempt reused the first's measurement"
 
 
-# ── #1756: the SDK's text wrapper follows the compressed text ────────────────
+# ── #1756: the SDK's text wrapper follows the compressed text when permitted ─
 
 # What the Python MCP SDK advertises for a tool annotated ``-> str`` (measured
 # on mcp 2.3.0: an ``MCPServer`` tool ``def big() -> str``), and what it sends
@@ -1589,6 +1590,34 @@ class _AppendingEngine:
 
     async def surface(self, *, response_text: str, **_kwargs) -> str:
         return f"{response_text}\n\n{_MEMORY_BLOCK}"
+
+
+class _GatedEngine:
+    """Holds the call after its upstream fetch until ``release`` is set."""
+
+    observability = None
+    injection_mode = "append"
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def surface(self, *, response_text: str, **_kwargs) -> str:
+        self.entered.set()
+        await self.release.wait()
+        return response_text
+
+
+def _replace_connection(mgr: ProxyManager, *, prefix: str) -> None:
+    """Put a new connection for ``srv`` in the registry, listing ``tool``
+    under the SDK's schema, as a restart with ``prefix`` would."""
+    old = mgr._connections["srv"]
+    cfg = old.config.model_copy(update={"prefix": prefix})
+    tools = _listing(_SDK_WRAPPER_SCHEMA).tools
+    mgr._connections["srv"] = UpstreamConnection(
+        name="srv", config=cfg, session=old.session, tools=tools
+    )
+    mgr._note_tool_listing(prefix, tools)
 
 
 class TestSdkTextWrapperMirror:
@@ -1948,6 +1977,98 @@ class TestSdkTextWrapperMirror:
         mgr._note_tool_listing(other_cfg.prefix, tools)
         assert not mgr._sdk_rewrite_allowed("other", "b")
         assert mgr._sdk_rewrite_allowed("srv", "tool")
+
+    # #1766: a call keeps the name and connection it was dispatched on. The
+    # replacement is an assignment during the pause, as a completed
+    # stop()/start() leaves the registry; a real stop() would close stores the
+    # paused call still uses.
+    async def test_a_renamed_prefix_keeps_the_dispatched_name(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr, schema=_CONSTRAINED_SCHEMA)
+        _set_upstream(mgr, _sdk_result())
+        engine = _GatedEngine()
+        mgr._surfacing_engine = engine
+        call = asyncio.create_task(mgr.call_tool("srv", "tool", {"q": 1}))
+        await asyncio.wait_for(engine.entered.wait(), 5)
+        _replace_connection(mgr, prefix="renamed")
+        engine.release.set()
+        res = await asyncio.wait_for(call, 5)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_a_replaced_connection_keeps_the_upstream_value(self, make_mgr):
+        # The SDK's schema under one prefix throughout, so no name is tainted:
+        # only the connection identity can keep the value.
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        _set_upstream(mgr, _sdk_result())
+        engine = _GatedEngine()
+        mgr._surfacing_engine = engine
+        call = asyncio.create_task(mgr.call_tool("srv", "tool", {"q": 1}))
+        await asyncio.wait_for(engine.entered.wait(), 5)
+        _replace_connection(mgr, prefix=mgr._connections["srv"].config.prefix)
+        engine.release.set()
+        res = await asyncio.wait_for(call, 5)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_a_call_queued_on_the_cache_lock_keeps_the_dispatched_name(self, make_mgr):
+        # The pin is taken in call_tool: a restart can land while an eligible
+        # miss waits on the per-key lock, before _call_tool_inner runs.
+        mgr, _, _ = _wrapper_mgr(make_mgr, schema=_CONSTRAINED_SCHEMA, with_cache=True)
+        assert mgr._cache is not None
+        _set_upstream(mgr, _sdk_result())
+        fp = mgr._cache_key_fingerprint("srv", "tool", cfg_snap=mgr._config)
+        key = mgr._cache.key_for("srv", "tool", {"a": 1}, config_fingerprint=fp)
+        async with mgr._key_locks.hold(key):
+            call = asyncio.create_task(mgr.call_tool("srv", "tool", {"a": 1}))
+            for _ in range(1000):
+                if mgr._key_locks.total_refs() == 2:
+                    break
+                await asyncio.sleep(0)
+            # One key, two references: the call waits behind us on our key.
+            assert len(mgr._key_locks) == 1
+            assert mgr._key_locks.total_refs() == 2
+            _replace_connection(mgr, prefix="renamed")
+        res = await asyncio.wait_for(call, 5)
+        assert isinstance(res, CallToolResult)
+        assert len(res.content[0].text) < len(_LONG_BODY)
+        assert res.structured_content == {"result": _LONG_BODY}
+
+    async def test_an_unreplaced_connection_is_still_rewritten(self, make_mgr):
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        _set_upstream(mgr, _sdk_result())
+        engine = _GatedEngine()
+        mgr._surfacing_engine = engine
+        call = asyncio.create_task(mgr.call_tool("srv", "tool", {"q": 1}))
+        await asyncio.wait_for(engine.entered.wait(), 5)
+        engine.release.set()
+        res = await asyncio.wait_for(call, 5)
+        assert isinstance(res, CallToolResult)
+        delivered = res.content[0].text
+        assert len(delivered) < len(_LONG_BODY)
+        assert res.structured_content == {"result": delivered}
+
+    def test_the_pin_decides_name_and_connection(self, make_mgr):
+        from memtomem_stm.proxy.manager import _SdkRewritePin
+
+        mgr, _, _ = _wrapper_mgr(make_mgr)
+        conn = mgr._connections["srv"]
+        mgr._note_tool_listing(
+            "old",
+            [SimpleNamespace(name="tool", annotations=None, output_schema=_CONSTRAINED_SCHEMA)],
+        )
+        assert mgr._sdk_rewrite_allowed("srv", "tool")
+        assert mgr._sdk_rewrite_allowed(
+            "srv", "tool", pinned=_SdkRewritePin(conn=conn, name="test__tool")
+        )
+        assert not mgr._sdk_rewrite_allowed(
+            "srv", "tool", pinned=_SdkRewritePin(conn=conn, name="old__tool")
+        )
+        stale = UpstreamConnection(name="srv", config=conn.config, session=AsyncMock(), tools=[])
+        assert not mgr._sdk_rewrite_allowed(
+            "srv", "tool", pinned=_SdkRewritePin(conn=stale, name="test__tool")
+        )
 
     def test_past_the_cap_the_rewrite_is_off_for_every_tool(self, make_mgr, monkeypatch):
         import memtomem_stm.proxy.manager as manager_mod
