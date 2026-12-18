@@ -42,7 +42,7 @@ changes inline only. See the deprecation policy in
   `memtomem_stm.surfacing.context_extractor`, with the lengths that decided it
   and no argument text. `no_query` also counts calls whose arguments give no
   query, so stats and the opportunity log cannot tell the two apart
-  (issue #1805).
+  (#1808, issue #1805).
   **Behavior change**: at `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and
   the hook daemon log one line for such a call. A hook call that runs in
   process (`--no-daemon`, `hook.use_daemon` false with no daemon flag, or the
