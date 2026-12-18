@@ -1553,9 +1553,8 @@ class TestDroppedLabelNextToSentText:
     flag if the label were sent. The query is then the value whole plus the next
     sent part, which is flagged, so the engine refuses the call. A value the cut
     dropped is never paired with a label before it: nothing is sent for it.
-    The template route has
-    no cut (the rendered query holds the adjacency), and ``_context_query`` uses
-    no arguments."""
+    The template route has no cut (the rendered query holds the adjacency), and
+    ``_context_query`` uses no arguments."""
 
     @pytest.mark.parametrize(
         ("server", "tool", "arguments", "expected"),
@@ -1611,6 +1610,26 @@ class TestDroppedLabelNextToSentText:
                 "Bash",
                 {"a": _SECRET, "command": "git status", "description": _DROPPED},
                 f"{_DROPPED} {_SECRET}",
+            ),
+            # A path or a command is one part, however many words it gives:
+            # the dropped label is checked against all of them.
+            (
+                "builtin",
+                "Edit",
+                {
+                    "description": "Check the config now. BEGIN",
+                    "file_path": f"{_REPO}/RSA/PRIVATE/KEY.txt",
+                },
+                "Check the config now. BEGIN RSA PRIVATE KEY",
+            ),
+            (
+                "builtin",
+                "Bash",
+                {
+                    "command": "cat PRIVATE KEY-----",
+                    "description": "Check the config now. -----BEGIN",
+                },
+                "Check the config now. -----BEGIN PRIVATE KEY-----",
             ),
             # A shortened part after a non-empty lead.
             (

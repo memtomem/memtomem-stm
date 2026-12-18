@@ -13,6 +13,11 @@ changes inline only. See the deprecation policy in
 
 ### Upgrade notes
 
+- **A credential label the surfacing query's first-sentence cut drops is
+  checked against the next argument.** A call whose free-text argument has a
+  label such as `password` in the text the cut leaves out, right before the
+  next argument's value, is now skipped as `sensitive_query` instead of
+  sending that value to the LTM.
 - **`mms eject` tells a boolean from a number.** A host entry that differs
   from the captured original only in holding `true` for `1`, `false` for `0`,
   or the reverse, no longer counts as identical, so an eject that removed the

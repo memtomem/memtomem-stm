@@ -432,7 +432,11 @@ class ContextExtractor:
                 tokens = self._command_tokens(text, cwd)
                 if tokens is not None:
                     command_contributed = True
-                    parts.extend(tokens)
+                    # One part per argument, as on the proxied route, so
+                    # ``_dropped_label_refusal`` sees all of it as the text
+                    # after a dropped label. The query string is the same.
+                    if tokens:
+                        parts.append(" ".join(tokens))
                 continue
             if key == "description" and isinstance(value, str):
                 if value.strip():
@@ -448,7 +452,8 @@ class ContextExtractor:
             if key in _PATH_KEYS and isinstance(value, str):
                 # Every path argument, with or without a slash or a space:
                 # the tokenizer is also where scratchpad paths are dropped.
-                parts.extend(self._builtin_path_tokens(value, cwd, broad=False))
+                if path_tokens := self._builtin_path_tokens(value, cwd, broad=False):
+                    parts.append(" ".join(path_tokens))
                 continue
             before = len(parts)
             if isinstance(value, str) and len(value) > 2 and not self._is_identifier(value):
