@@ -38,7 +38,7 @@ def _blocks(alt: Path) -> dict[str, str]:
     return {
         "not-json": "{bad " + SECRET,
         "not-object": json.dumps([SECRET]),
-        "truncated": '{"config_path": "' + str(alt) + '", ',
+        "truncated": '{"config_path": "' + str(alt) + '", "ignored": "' + SECRET + '", ',
         "too-deep": _deep_block(alt),
     }
 
@@ -594,3 +594,74 @@ def test_stats_reports_ok_when_the_variable_is_unset(files):
     result = CliRunner().invoke(cli, ["stats", "--json"])
 
     assert json.loads(result.stdout)["config_status"] == "ok"
+
+
+FEEDBACK_ENV = "MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH"
+
+
+def _seed_surfacing_event(db: Path) -> None:
+    import sqlite3
+
+    from memtomem_stm.surfacing.feedback_store import FeedbackStore
+
+    db.parent.mkdir(parents=True, exist_ok=True)
+    store = FeedbackStore(db)
+    store.initialize()
+    store.close()
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO surfacing_events (id, server, tool, memory_ids, scores, created_at) "
+            "VALUES ('e1', 'srv', 'search', '[]', '[]', strftime('%s','now'))"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("with_config", [False, True], ids=["no-flag", "config-flag"])
+@pytest.mark.parametrize("block", BLOCK_IDS)
+def test_stats_reads_the_env_feedback_db_under_a_rejected_block(
+    files, home, monkeypatch, caplog, block, with_config
+):
+    # #1637: the surfacing settings have nothing to do with the rejected proxy
+    # block, so the database the environment names is the one counted.
+    custom = home / "custom_feedback.db"
+    _seed_surfacing_event(custom)
+    monkeypatch.setenv(FEEDBACK_ENV, str(custom))
+    monkeypatch.setenv(BARE, _blocks(files["alt"])[block])
+    args = ["stats", "--json"] + (["--config", str(files["alt"])] if with_config else [])
+
+    with caplog.at_level("WARNING"):
+        result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["config_status"] == "env_rejected"
+    assert document["surfacing"]["path"] == str(custom.resolve())
+    # The default database holds nothing, so this count is the custom one's.
+    assert document["surfacing"]["events_total"] == 1
+    assert SECRET not in result.output
+    assert SECRET not in caplog.text
+
+
+def test_stats_falls_back_to_the_default_feedback_db_when_the_env_cannot_build(
+    files, home, monkeypatch
+):
+    custom = home / "custom_feedback.db"
+    monkeypatch.setenv(FEEDBACK_ENV, str(custom))
+    monkeypatch.setenv(BARE, "{bad")
+
+    # Positive control: the same environment without the invalid surfacing
+    # value reads the custom database, so the default below is an outcome.
+    recovered = json.loads(CliRunner().invoke(cli, ["stats", "--json"]).stdout)
+    assert recovered["surfacing"]["path"] == str(custom.resolve())
+
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS", "0")
+    result = CliRunner().invoke(cli, ["stats", "--json"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.stdout)
+    assert document["config_status"] == "env_rejected"
+    default = home / ".memtomem" / "stm_feedback.db"
+    assert document["surfacing"]["path"] == str(default.resolve())
