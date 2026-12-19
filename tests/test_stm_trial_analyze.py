@@ -820,6 +820,60 @@ def test_non_binary_eligibility_refuses_before_any_outcome_read(
     assert set(log) <= PREFLIGHT_READABLE
 
 
+def test_a_memory_row_without_its_assignment_refuses_before_any_outcome_read(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ready(env)
+    _sql(
+        env,
+        "INSERT INTO assignment_memories (event_key, memory_key, eligible, snippet_grams)"
+        " VALUES ('orphan-feedface', 'orphan-m0', 1, '[]')",
+    )
+    out = _pre(env)
+    assert _failed(out) == {"eligibility"}
+    assert out["checks"]["eligibility"]["rows_without_assignment"] == 1
+    log: list[Any] = []
+    _watch(env, monkeypatch, log)
+    with pytest.raises(st.TrialError, match="eligibility"):
+        st.analyze(env["trial"], env["feedback"])
+    assert set(log) <= PREFLIGHT_READABLE
+
+
+def test_a_value_of_the_wrong_type_refuses_without_a_traceback(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ready(env)
+    _sql(env, "UPDATE assignments SET created_at = 'soon' WHERE event_key = 'e1'")
+    log: list[Any] = []
+    _watch(env, monkeypatch, log)
+    for mode in ("--preflight", "--analyze"):
+        rc = st.main([mode, "--trial-db", str(env["trial"]), "--feedback-db", str(env["feedback"])])
+        err = capsys.readouterr().err
+        assert rc == 1 and "TypeError" in err and "Traceback" not in err, mode
+    assert set(log) <= PREFLIGHT_READABLE
+
+
+def test_damage_past_the_preflight_refuses_with_the_class_alone(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ready(env)
+    # a reported timestamp no calendar holds passes the preflight's range checks
+    _sql(env, "UPDATE trial_record SET burnin_start = 9e12")
+    assert _pre(env)["ok"] is True
+    with pytest.raises(st.TrialError, match="inconsistent past the preflight"):
+        st.analyze(env["trial"], env["feedback"])
+
+    def lookup(*_: Any, **__: Any) -> Any:
+        raise KeyError("feedfacecafe0123")
+
+    monkeypatch.setattr(st, "_report", lookup)
+    rc = st.main(
+        ["--analyze", "--trial-db", str(env["trial"]), "--feedback-db", str(env["feedback"])]
+    )
+    err = capsys.readouterr().err
+    assert rc == 1 and "KeyError" in err and "feedface" not in err and "Traceback" not in err
+
+
 @pytest.mark.parametrize(
     "damage",
     [

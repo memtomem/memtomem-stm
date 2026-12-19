@@ -1471,13 +1471,20 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
         for r in db.execute("SELECT event_key, created_at, holdout_rate FROM assignments")
     }
     eligible: dict[str, int] = {}
-    malformed = 0
+    malformed = orphans = 0
     for event_key, flag in db.execute("SELECT event_key, eligible FROM assignment_memories"):
+        if event_key not in events:
+            orphans += 1
         if flag == 1:
             eligible[event_key] = eligible.get(event_key, 0) + 1
         elif flag != 0:
             malformed += 1
-    checks["eligibility"] = {"ok": malformed == 0, "non_binary_rows": malformed}
+    checks["eligibility"] = {
+        "ok": malformed == 0 and orphans == 0,
+        "non_binary_rows": malformed,
+        # the extractor copies a memory row only with its event; one without is damage
+        "rows_without_assignment": orphans,
+    }
     pre_freeze = sum(1 for created, _ in events.values() if created < record.frozen_at)
     checks["pre_freeze"] = {"ok": pre_freeze == 0, "events": pre_freeze}
 
@@ -1529,6 +1536,16 @@ def _open_ro(trial_db: Path) -> sqlite3.Connection:
         raise TrialError(f"cannot open the trial database ({type(exc).__name__})") from None
 
 
+# What a damaged trial database raises once a value reaches Python: a stored type
+# the code does not expect, a missing key, an out-of-range number. The preflight
+# cannot name every such shape, so the reads and the report turn them into one
+# refusal that carries only the class. Past the preflight, outcomes are in
+# memory: a traceback must print neither them nor the pseudonymous identifier a
+# lookup error carries.
+_DAMAGE = (KeyError, TypeError, ValueError, ArithmeticError)
+_UNREADABLE = (sqlite3.Error, KeyError, TypeError, ValueError, ArithmeticError)
+
+
 def preflight(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
     """Run the analysis checks alone; reads no outcome and no arm."""
     key = _load_key_quietly(feedback_db)
@@ -1538,7 +1555,7 @@ def preflight(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
             db.execute("BEGIN")
             result, _ = _preflight(db, key)
             db.execute("COMMIT")
-    except sqlite3.Error as exc:
+    except _UNREADABLE as exc:
         raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
     return result
 
@@ -1766,20 +1783,25 @@ def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
                 " FROM coverage ORDER BY started_at, run_id"
             ).fetchall()
             db.execute("COMMIT")
-    except sqlite3.Error as exc:
+    except _UNREADABLE as exc:
         raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
-    report, counts = _report(
-        record,
-        result["checks"],
-        assignments,
-        memory_rows,
-        ledger,
-        stoplist,
-        kinds,
-        frozenset(halted_keys),
-        opportunities,
-        runs,
-    )
+    try:
+        report, counts = _report(
+            record,
+            result["checks"],
+            assignments,
+            memory_rows,
+            ledger,
+            stoplist,
+            kinds,
+            frozenset(halted_keys),
+            opportunities,
+            runs,
+        )
+    except _DAMAGE as exc:
+        raise TrialError(
+            f"the trial database is inconsistent past the preflight ({type(exc).__name__})"
+        ) from None
     return {"report": report, "export": export_document(counts)}
 
 
