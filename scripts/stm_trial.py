@@ -1362,18 +1362,30 @@ class _Record:
     frozen_at: float
 
 
+def _finite(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+
+
+def _run_well_formed(run: tuple[Any, ...]) -> bool:
+    """A coverage row as ``extract()`` writes it: a finished run ends at or after it starts."""
+    _, started, ended, retention, cleanup = run
+    return (
+        _finite(started)
+        and type(retention) is int
+        and type(cleanup) is int
+        and (ended is None or (_finite(ended) and ended >= started))
+    )
+
+
 def _record_in_range(record: _Record) -> bool:
     """The ranges and storage types ``freeze()`` writes; SQLite would store anything."""
 
-    def number(value: object) -> bool:
-        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
-
     return (
         all(type(v) is int and v > 0 for v in (record.target_count, record.n, record.t))
-        and number(record.holdout_rate)
+        and _finite(record.holdout_rate)
         and 0 < record.holdout_rate <= 0.5
-        and number(record.frozen_at)
-        and number(record.burnin_start)
+        and _finite(record.frozen_at)
+        and _finite(record.burnin_start)
         and type(record.stoplist) is bytes
         and type(record.stoplist_size) is int
         and type(record.stoplist_sha256) is str
@@ -1397,6 +1409,7 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
         for name in (
             "key",
             "stoplist",
+            "coverage",
             "writer",
             "eligibility",
             "pre_freeze",
@@ -1410,7 +1423,15 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
     # the ranges freeze() enforces; a record outside them cannot gate anything
     checks["trial_record"] = {"ok": _record_in_range(record)}
     if not checks["trial_record"]["ok"]:
-        for name in ("key", "stoplist", "writer", "eligibility", "pre_freeze", "retention_gap"):
+        for name in (
+            "key",
+            "stoplist",
+            "coverage",
+            "writer",
+            "eligibility",
+            "pre_freeze",
+            "retention_gap",
+        ):
             checks[name] = {"ok": None}
         checks["target"] = {"ok": None}
         checks["follow_up"] = {"ok": None}
@@ -1431,6 +1452,12 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
         "SELECT run_id, started_at, ended_at, stats_retention_days, cleanup_period_days"
         " FROM coverage ORDER BY started_at, run_id"
     ).fetchall()
+    malformed_runs = sum(1 for r in runs if not _run_well_formed(r))
+    checks["coverage"] = {"ok": malformed_runs == 0, "malformed_runs": malformed_runs}
+    if malformed_runs:
+        for name in ("writer", "eligibility", "pre_freeze", "retention_gap", "target", "follow_up"):
+            checks[name] = {"ok": None}
+        return {"ok": False, "checks": checks}, None
     latest = runs[-1] if runs else None
     unfinished = sum(1 for r in runs if r[2] is None)
     checks["writer"] = {
@@ -1748,9 +1775,9 @@ def replay(analysis_path: Path) -> dict[str, Any]:
     """Recompute the report's ``derived`` block from the export and the report's seed.
 
     Every number the export determines lives in that one block, so the whole
-    block must come back identical, compared as the JSON the analysis wrote:
-    numbers are IEEE binary64 values, so two decimal spellings of one double
-    are the same number. This proves the export carries the result
+    block must come back identical, compared as decoded JSON re-serialized: an
+    integer and a float differ, and two decimal spellings of one binary64
+    float are the same value. This proves the export carries the result
     before the trial database is deleted; it does not vouch for the report's
     other sections, which the export cannot reconstruct (strata need stream
     kinds, integrity counts need the transcripts). Their agreement with the

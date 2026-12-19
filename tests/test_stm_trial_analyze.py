@@ -309,6 +309,8 @@ def _populate_forbidden(env: dict[str, Path]) -> None:
         "UPDATE coverage SET stats_retention_days = 1",
         "UPDATE trial_record SET target_count = 0",
         "UPDATE trial_record SET t = 0.5",
+        "INSERT INTO coverage (started_at, ended_at, cleanup_period_days, stats_retention_days,"
+        " key_fingerprint) VALUES (9e12, 0, 30, 90, 'x')",
     ],
 )
 def test_a_refusal_reads_no_arm_and_no_outcome(
@@ -454,9 +456,13 @@ def test_analyze_returns_a_report_and_an_aggregate_only_export(analysed: dict[st
     assert "stream:" not in text and "event:" not in text and "20" + "26" not in text
 
 
-def test_replay_reproduces_the_report_without_either_database(analysed: dict[str, Path]) -> None:
-    analysed["trial"].unlink()
-    analysed["feedback"].unlink()
+def test_replay_reproduces_the_report_without_either_database(
+    analysed: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_database(*_: object, **__: object) -> None:
+        raise AssertionError("replay opened a database")
+
+    monkeypatch.setattr(sqlite3, "connect", no_database)
     out = st.replay(analysed["analysis"])
     assert out["ok"] is True and out["streams"] >= 1
 
@@ -540,14 +546,23 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
         _o("e9", "e9-m0", "withheld", status="not_extracted"),
     )
     monkeypatch.setattr(st, "resolve", lambda *a, **k: outcomes)
-    record = st._Record(b"", "0" * 64, 0, START, 12, T, 0.2, 1, "fp", FROZEN)
+    record = st._Record(b"", "ab" * 32, 0, START, 12, T, 0.2, 1, "fp", FROZEN)
+    from memtomem_stm.surfacing.trial import InjectionRecord, LedgerEntry
+
+    ledger = st.Ledger(
+        frozenset({"s1", "s2", "s3", "elsewhere"}),
+        # e5/e6's call sits in another stream: a stream mismatch for both
+        entries=(LedgerEntry("elsewhere", 1, "c3", None, True, True, 1.0),),
+        # an STM block on c1: e2 (withheld) is an arm violation; e1 stays undelivered
+        injections=(InjectionRecord("s1", 2, "c1", 1.0, None, "h", True, frozenset()),),
+    )
     opportunities = [(None, "withheld"), ("e4", "shown"), ("gone", "shown"), ("e1", "shown")]
     report, counts = st._report(
         record,
         {"retention_gap": {"ok": True}, "target": {"analysable_rows": 7}},
         assignments,
         memories,
-        st.Ledger(frozenset()),
+        ledger,
         frozenset(),
         {"s1": False, "s2": True},
         opportunities,
@@ -555,6 +570,15 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
     )
     integ = report["integrity"]
     _assert_report_consistent(report)
+    assert report["seed"] == int("ab" * 8, 16)
+    everyone, analysed = integ["all_assigned_events"], integ["population_events"]
+    assert everyone["arm_violation"] == {"shown": 0, "withheld": 1}  # e2
+    assert analysed["arm_violation"] == {"shown": 0, "withheld": 1}
+    assert everyone["stream_mismatch"] == {"shown": 1, "withheld": 1}  # e5, e6
+    assert analysed["stream_mismatch"] == {"shown": 1, "withheld": 0}  # e6 has no row
+    # e1, e4, e5, e7, e8 are shown and undelivered by header; e4 and e8 are excluded
+    assert everyone["shown_undelivered"] == {"id": 0, "header": 5}
+    assert analysed["shown_undelivered"] == {"id": 0, "header": 3}
     assert integ["windows"]["stale_entry"] == {"shown": 1, "withheld": 0}  # e1 once, not per memory
     assert integ["windows"]["short"] == {"shown": 1, "withheld": 0}
     assert integ["windows"]["observed"] == {"shown": 1, "withheld": 2}
@@ -814,3 +838,46 @@ def test_a_moved_burn_in_start_cannot_hide_a_retention_gap(env: dict[str, Path])
     assert "retention_gap" in _failed(_pre(env))
     _sql(env, "UPDATE trial_record SET burnin_start = burnin_start + 1")
     assert "retention_gap" in _failed(_pre(env))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "INSERT INTO coverage (started_at, ended_at, cleanup_period_days, stats_retention_days,"
+        " key_fingerprint) VALUES (9e12, 0, 30, 90, 'x')",
+        "INSERT INTO coverage (started_at, ended_at, cleanup_period_days, stats_retention_days,"
+        " key_fingerprint) VALUES ('soon', NULL, 30, 90, 'x')",
+        "UPDATE coverage SET stats_retention_days = 90.5",
+    ],
+)
+def test_a_malformed_coverage_row_fails_before_it_can_authorise(
+    env: dict[str, Path], damage: str
+) -> None:
+    _ready(env)
+    _sql(env, damage)
+    out = _pre(env)
+    assert "coverage" in _failed(out) and out["checks"]["follow_up"]["ok"] is None
+
+
+def test_the_frozen_stoplist_reaches_the_resolver(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ready(env)
+    grams = [hashlib.sha256(str(i).encode()).hexdigest()[:32] for i in range(3)]
+    blob = b"".join(bytes.fromhex(g) for g in grams)
+    _sql(
+        env,
+        "UPDATE trial_record SET stoplist = ?, stoplist_sha256 = ?, stoplist_size = ?",
+        [(blob, hashlib.sha256(blob).hexdigest(), 3)],
+    )
+    seen: list[frozenset[str]] = []
+    real = st.resolve
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(frozenset(args[3]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(st, "resolve", spy)
+    report = st.analyze(env["trial"], env["feedback"])["report"]
+    assert seen == [frozenset(grams)]
+    assert report["seed"] == int(hashlib.sha256(blob).hexdigest()[:16], 16)

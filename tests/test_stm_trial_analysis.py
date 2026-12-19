@@ -376,3 +376,21 @@ def _values(rows: tuple[StreamCounts, ...], seed: int, reps: int) -> list[float]
         if acc["shown"][0] and acc["withheld"][0]:
             out.append(acc["shown"][1] / acc["shown"][0] - acc["withheld"][1] / acc["withheld"][0])
     return out
+
+
+def test_a_nonzero_contrast_whose_interval_straddles_zero_closes_the_path() -> None:
+    # shown 5 % and withheld 3 % over few, uneven streams: the point estimate is
+    # positive but resampling streams moves it across zero
+    rows = (
+        sc(0, "shown", 40, s1=4),
+        sc(0, "withheld", 10, s1=0),
+        sc(1, "shown", 20, s1=0),
+        sc(1, "withheld", 30, s1=2),
+        sc(2, "shown", 40, s1=1),
+        sc(2, "withheld", 60, s1=1),
+    )
+    est = estimates(rows, seed=4, reps=2000)
+    assert est["y1"]["delta"] > 0
+    lo, hi = est["y1"]["ci"]
+    assert lo < 0 < hi
+    assert est["decision"] == {"rule": "y1_ci_excludes_zero", "result": "path_closed", "sign": None}
