@@ -11,34 +11,61 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.3] — 2026-12-19
+
 ### Upgrade notes
 
+- **Restart the hook daemon and your MCP hosts after upgrading.** A daemon
+  started by 0.8.2 speaks the same protocol (v9), so an upgraded `mms hook`
+  keeps using it, and a running MCP server keeps the old code until its host
+  restarts it. Until then the #1802, #1808 and #1814 changes below do not
+  reach those processes. Run `mms daemon stop --all`, which stops the
+  daemon under every config; the next hook call starts a fresh one. A bare
+  `mms daemon restart` reaches only the current shell's config, and the
+  Claude Code hook's daemon can run under another (`mms daemon status
+  --hook-command claude` shows it). Then restart each MCP host.
 - **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
   as a `_trace_id` argument.** Read it from `_meta["com.memtomem/trace_id"]`.
   A `_trace_id` argument the client sends now reaches the upstream unchanged,
   and the response cache is emptied once on its first open after the upgrade
   (#1814).
 - **A credential label the surfacing query's first-sentence cut drops is
-  checked against the next argument.** A call whose free-text argument has a
-  label such as `password` in the text the cut leaves out, right before the
-  next argument's value, is now skipped as `sensitive_query` instead of
-  sending that value to the LTM.
+  checked against the text sent after it.** When a free-text argument's cut
+  leaves out a label such as `password`, and that value joined to the next
+  part of the query with text in it matches a sensitive-content pattern
+  (`… the password` followed by `=…`), the call is now skipped as
+  `sensitive_query` instead of sending that text to the LTM (#1802).
 - **`mms eject` tells a boolean from a number.** A host entry that differs
   from the captured original only in holding `true` for `1`, `false` for `0`,
   or the reverse, no longer counts as identical, so an eject that removed the
   STM entry now exits 1 and keeps it. When the two entries name
   the same server, `--accept-schema-loss` removes the STM entry anyway. When
-  either has no command or URL, `--force` writes the captured value.
+  either has no command or URL, `--force` writes the captured value (#1798).
 - **`mms stats` counts the surfacing-feedback database the environment names
   under a broken proxy environment.** With a rejected bare
   `MEMTOMEM_STM_PROXY` block or another invalid `MEMTOMEM_STM_PROXY*`
-  variable, the Surfacing block now reads
+  variable, and the rest of the settings valid, the Surfacing block now reads
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
-  `~/.memtomem/stm_feedback.db`, so its path and counts can change.
+  `~/.memtomem/stm_feedback.db`, so its path and counts can change (#1800).
 - **A surfacing call over the dropped-label check's budget is logged at
   DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
   daemon log one more line for such a call; an in-process hook call does not.
-  It is still counted as `no_query` (#1808).
+  Such a call yields no query, counted as `no_query` like a call whose
+  arguments give none (#1802, #1807, #1808).
+- **`mms host status --help` and `mms host sync --help` read differently.**
+  Only their text changes: status defines its five drift states, and sync
+  lists its read-only and mutating states as lists. Neither command behaves
+  differently (#1801).
+- **`mms stats` prints a `surfacing added` line under the hook figure.** The
+  MCP server, `mms tune` and `mms hook` add a `surfacing_added_chars` column
+  to `proxy_metrics` the next time they open it; `--json` gains
+  `hook_surfacing` in each compression summary, and `--help` says why
+  `--all-time` leaves the line out (#1809).
+- **A tool call in flight across an internal stop and start of its server
+  keeps the upstream value in `structuredContent.result`.** The text block is
+  still compressed; the SDK text copy is not rewritten for such a call, even
+  when the server keeps its `prefix`. A reconnect is not such a replacement
+  (#1799).
 
 ### Added
 
@@ -51,9 +78,10 @@ changes inline only. See the deprecation policy in
   **Behavior change**: at `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and
   the hook daemon log one line for such a call. A hook call that runs in
   process (`--no-daemon`, `hook.use_daemon` false with no daemon flag, or the
-  `cold` fallback) prints nothing below WARNING, so it logs nothing here. Skip
-  labels, `stm_admin(action="surfacing_stats")` and the opportunity log are
-  unchanged.
+  `cold` fallback) prints nothing below WARNING, so it logs nothing here. No
+  skip label is added, and `stm_admin(action="surfacing_stats")` and the
+  opportunity log keep their format. The log line adds no count; the
+  `no_query` and `sensitive_query` counts move with the #1802 check itself.
 - `mms stats` shows what surfacing added to native-tool (hook) calls beside
   what hook compression saved on them: a `surfacing added` line under the hook
   figure, with the net over the calls that recorded it. `mms hook` now stores
@@ -63,13 +91,21 @@ changes inline only. See the deprecation policy in
   shows no line until then). Hook rows only,
   retained rows only: the line is left out under `--all-time`. `--json`
   carries it as `hook_surfacing` in each compression summary (#1809).
+  **Behavior change**: the first time the MCP server, `mms tune` or `mms hook`
+  opens `proxy_metrics` it adds the `surfacing_added_chars` column. Once the
+  file has it, `mms stats` prints one more line under the hook figure when
+  there are retained hook rows (`surfacing added: not recorded on …` when
+  none of them recorded it), `--json` gains `hook_surfacing` (`null` under
+  `--all-time` or without the column), and `mms stats --help` says why
+  `--all-time` leaves the line out.
 
 ### Fixed
 
-- Every call to an upstream that rejects arguments its tool schema does not
-  declare failed behind STM, because the proxy added a `_trace_id` argument to
-  each upstream `tools/call` (FastMCP 2.x servers reply `Unexpected keyword
-  argument`). The trace id now travels in the request `_meta`, under
+- A call to a tool that does not declare `_trace_id`, on an upstream that
+  rejects arguments its tool schema does not declare, failed behind STM,
+  because the proxy added a `_trace_id` argument to each upstream
+  `tools/call` (FastMCP 2.14.5 replies `Unexpected keyword argument`). The
+  trace id now travels in the request `_meta`, under
   `com.memtomem/trace_id`, on upstream calls and on the surfacing client's LTM
   calls alike; STM adds no trace metadata to a call that has no trace id
   (#1814, issue #1813).
@@ -88,21 +124,29 @@ changes inline only. See the deprecation policy in
   scanned alone and the query only after the cut, so neither saw the pair, and
   the value was sent to the LTM. Each value the cut shortens is now also
   scanned whole together with the next part of the query that has text in it
-  (issue #1763).
+  (#1802, #1807, issues #1763 and #1803).
   **Behavior change**: such a call is refused with the `sensitive_query` skip,
   recording the digest and token count of that scanned text. A value the cut
   drops is never joined to a label before it: this check reads only the text
   after each value. Values whose cut is empty all share the next part, so the
   check is budgeted: when it would read more than twice the characters it is
   built from, the call yields no query (`no_query`) before any of that text is
-  scanned. Over 271,566 recorded tool calls no call reached that budget.
+  scanned. A shortened value with no sent part after it is not scanned again,
+  since every argument was already scanned whole: it adds no scan cost to the
+  budget, though its length still counts toward what the check may read. Over
+  271,566 recorded tool calls no call reached that budget.
 - The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
   checked under the name and connection the call was dispatched on. A call in
   flight across an internal stop and start that gave its server another
   `prefix` was checked under the new name, so a client whose listing gave the
   old name a constrained schema could receive the rewritten value. A call
   whose connection was replaced before its response was assembled now keeps
-  the upstream value (issue #1766).
+  the upstream value (#1799, issue #1766).
+  **Behavior change**: when an internal stop and start replaced the call's
+  connection, its `structuredContent.result` holds the upstream value instead
+  of the compressed text, whether or not the server's `prefix` changed; its
+  text block is compressed as before. A reconnect keeps the same connection
+  and does not change this.
 - `mms eject` compares the host entry with the captured original as JSON
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way
@@ -117,7 +161,8 @@ changes inline only. See the deprecation policy in
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` names when the settings build fails
   on a `MEMTOMEM_STM_PROXY*` variable, a rejected bare `MEMTOMEM_STM_PROXY`
   block included. It fell back to the default database, so a run reported as
-  `env_rejected` could count another database's surfacing rows (issue #1637).
+  `env_rejected` could count another database's surfacing rows
+  (#1800, issue #1637).
   **Behavior change**: under such an environment the Surfacing block's path
   and counts come from the configured database. The default one is still read
   when the settings cannot be built even without the proxy variables (an
