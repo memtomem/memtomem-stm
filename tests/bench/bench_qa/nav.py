@@ -178,6 +178,20 @@ def toc_scorable(resp: Response, source_len: int) -> bool:
     )
 
 
+def toc_extents(resp: Response, source_len: int) -> dict[str, Range]:
+    """Each entry's section, derived from the entries' starts alone.
+
+    A TOC response delivers a preview, not the section, so its ``end`` fields
+    cannot be checked against text. Markdown sections tile the document, so
+    every section ends where the next begins and the last ends at the end of
+    the source. Scoring and the oracle use only these derived extents;
+    :func:`validate` requires the response's own ``end`` fields to agree.
+    """
+    entries = sorted(resp.payload.get("entries", []), key=lambda e: e["start"])
+    ends = [e["start"] for e in entries[1:]] + [source_len]
+    return {e["key"]: (e["start"], end) for e, end in zip(entries, ends, strict=True)}
+
+
 def delivered_ranges(resp: Response, source_len: int) -> list[Range]:
     """Source ranges a validated response delivered (see :func:`validate`).
 
@@ -193,9 +207,10 @@ def delivered_ranges(resp: Response, source_len: int) -> list[Range]:
             ranges.append((0, len(p["head"])))
         if not toc_scorable(resp, source_len):
             return ranges
+        extents = toc_extents(resp, source_len)
         for entry in p.get("entries", []):
             if entry.get("inline"):
-                ranges.append((entry["start"], entry["end"]))
+                ranges.append(extents[entry["key"]])
             else:
                 ranges.append((entry["start"], entry["start"] + len(entry["preview"])))
         return ranges
@@ -242,13 +257,25 @@ def validate(resp: Response, source: str) -> None:
                 raise NavMismatch("hybrid source_offset is not the head length")
         if not toc_scorable(resp, n):
             return
+        keys = [entry.get("key") for entry in p["entries"]]
+        if len(set(keys)) != len(keys):
+            raise NavMismatch("TOC entry keys are not unique")
+        extents = toc_extents(resp, n)
+        origin = len(p["head"]) if resp.kind == "hybrid" else 0
+        if not extents or min(s for s, _ in extents.values()) != origin:
+            raise NavMismatch("TOC sections do not start where the response's source begins")
         for entry in p["entries"]:
-            s, e, preview = entry["start"], entry["end"], entry.get("preview")
+            s, e = extents[entry["key"]]
+            preview = entry.get("preview")
+            if entry["end"] != e:
+                raise NavMismatch(
+                    f"entry {entry['key']!r} end is not where the next section starts"
+                )
             if entry.get("inline"):
                 same(f"inline {entry['key']!r}", preview, s, e)
             else:
-                if not isinstance(preview, str) or s + len(preview) > e:
-                    raise NavMismatch(f"preview {entry['key']!r} runs past its section")
+                if not isinstance(preview, str) or not preview or s + len(preview) > e:
+                    raise NavMismatch(f"preview {entry['key']!r} is empty or runs past its section")
                 same(f"preview {entry['key']!r}", preview, s, s + len(preview), newlines=True)
     elif resp.kind == "selection":
         for chunk in p.get("chunks", []):
@@ -346,7 +373,9 @@ async def run_reader(
                 p = resp.payload
         elif first.kind in TOC_KINDS and steps[0].scorable:
             sel_key = first.payload["key"]
-            picks = chooser(candidates(first), list(steps[0].ranges))
+            extents = toc_extents(first, len(source))
+            offered = [{**e, "extent": extents[e["key"]]} for e in candidates(first)]
+            picks = chooser(offered, list(steps[0].ranges))
             for entry_key in picks[: CALL_CAP - 1]:
                 resp = continuation(
                     lambda: mgr.select_chunks(sel_key, [entry_key], response_format="structured")
@@ -381,7 +410,7 @@ def oracle_chooser(span: Range) -> Chooser:
         if covers(initial, span):
             return []
         for e in entries:
-            if covers([*initial, (e["start"], e["end"])], span):
+            if covers([*initial, e["extent"]], span):
                 return [e["key"]]
         return []
 
@@ -703,6 +732,21 @@ def bm25_diagnostics(question: str, first: Step) -> dict[str, Any] | None:
     }
 
 
+def duplicate_problems(docs: Sequence[NavDoc]) -> list[str]:
+    """Repeated documents or probes would inflate the sample the gates count."""
+    problems = []
+    for label, values in (
+        ("document name", [d.name for d in docs]),
+        ("raw snapshot", [d.meta["raw_sha256"] for d in docs]),
+        ("cleaned source", [d.meta["cleaned_sha256"] for d in docs]),
+        ("probe id", [p.id for d in docs for p in d.probes]),
+    ):
+        repeated = sorted(v for v, n in Counter(values).items() if n > 1)
+        if repeated:
+            problems.append(f"repeated {label}: {', '.join(repeated)}")
+    return problems
+
+
 async def run_sweep(tmp_root: Path, docs: Sequence[NavDoc]) -> dict[str, Any]:
     """Measure every probe under every arm and reader; return the sidecar report."""
     counter = iter(range(1_000_000))
@@ -712,6 +756,9 @@ async def run_sweep(tmp_root: Path, docs: Sequence[NavDoc]) -> dict[str, Any]:
         path.mkdir(parents=True)
         return path
 
+    duplicates = duplicate_problems(docs)
+    if duplicates:
+        raise NavMismatch("; ".join(duplicates))
     rows: list[dict[str, Any]] = []
     doc_rows: list[dict[str, Any]] = []
     for doc in docs:

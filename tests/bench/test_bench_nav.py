@@ -220,7 +220,7 @@ async def test_oracle_reaches_every_control_span_and_p_cannot_reach_section_11(t
 
 
 def test_oracle_requests_nothing_when_the_first_response_covers_the_span():
-    entries = [{"key": "A", "start": 0, "end": 100}, {"key": "B", "start": 100, "end": 200}]
+    entries = [{"key": "A", "extent": (0, 100)}, {"key": "B", "extent": (100, 200)}]
     assert nav.oracle_chooser((10, 20))(entries, [(0, 50)]) == []
     assert nav.oracle_chooser((120, 150))(entries, [(0, 50)]) == ["B"]
     # Completed by the head plus one entry: only that entry.
@@ -472,7 +472,15 @@ async def test_each_unscorable_condition_stops_the_reader(tmp_path, monkeypatch,
         ),
         nav.Response(
             "hybrid",
-            {**_VALID_TOC, "head": "abcX", "source_offset": 4},
+            {
+                **_VALID_TOC,
+                "head": "abcX",
+                "source_offset": 4,
+                "entries": [
+                    {"key": "a", "preview": "efgh", "inline": False, "start": 4, "end": 10},
+                    _VALID_TOC["entries"][1],
+                ],
+            },
             1,
             1,
         ),
@@ -508,6 +516,65 @@ def _fixed(payload):
         if entry.get("inline"):
             entry["preview"] = _TOC_SOURCE[entry["start"] : entry["end"]]
     return payload
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        # First entry's end shortened: still in bounds, preview still matches.
+        [{**_VALID_TOC["entries"][0], "end": 5}, _VALID_TOC["entries"][1]],
+        # Sections that do not start at the beginning of the source.
+        [{**_VALID_TOC["entries"][0], "start": 1, "preview": "bcde"}, _VALID_TOC["entries"][1]],
+        # Duplicate keys.
+        [_VALID_TOC["entries"][0], {**_VALID_TOC["entries"][1], "key": "a"}],
+        # An empty preview verifies nothing about its start.
+        [{**_VALID_TOC["entries"][0], "preview": ""}, _VALID_TOC["entries"][1]],
+    ],
+    ids=["short-end", "offset-origin", "duplicate-key", "empty-preview"],
+)
+def test_toc_endpoints_must_tile_the_source(entries):
+    nav.validate(nav.Response("selective", _VALID_TOC, 1, 1), _TOC_SOURCE)
+    with pytest.raises(nav.NavMismatch):
+        nav.validate(
+            nav.Response("selective", {**_VALID_TOC, "entries": entries}, 1, 1), _TOC_SOURCE
+        )
+
+
+async def test_the_oracle_uses_derived_extents_not_the_response_end(tmp_path):
+    # Real corpus document: every entry's own end equals the derived extent, so
+    # corrupting one must stop the run rather than steer the oracle.
+    doc = nav.load_corpus()[0]
+    source = await nav.read_cleaned(_dir(tmp_path, "c"), doc.raw)
+    mgr, session, store = nav.make_nav_manager(_dir(tmp_path, "s"), ARMS["S"])
+    try:
+        first = await nav.first_call(mgr, session, doc.raw)
+    finally:
+        store.close()
+    extents = nav.toc_extents(first, len(source))
+    assert all(extents[e["key"]] == (e["start"], e["end"]) for e in first.payload["entries"])
+    entries = [dict(e) for e in first.payload["entries"]]
+    entries[0]["end"] = entries[0]["start"] + 80
+    with pytest.raises(nav.NavMismatch):
+        nav.validate(nav.Response(first.kind, {**first.payload, "entries": entries}, 1, 1), source)
+
+
+def test_duplicate_documents_and_probes_are_rejected():
+    doc = nav.load_corpus()[0]
+    assert nav.duplicate_problems([doc]) == []
+    problems = nav.duplicate_problems([doc] * 5)
+    for label in ("document name", "raw snapshot", "cleaned source", "probe id"):
+        assert any(p.startswith(f"repeated {label}") for p in problems), label
+    renamed = nav.NavDoc("other", doc.raw, doc.meta, ())
+    assert nav.duplicate_problems([doc, renamed]) == [
+        f"repeated raw snapshot: {doc.meta['raw_sha256']}",
+        f"repeated cleaned source: {doc.meta['cleaned_sha256']}",
+    ]
+
+
+async def test_the_sweep_refuses_a_duplicated_corpus(tmp_path):
+    doc = nav.load_corpus()[0]
+    with pytest.raises(nav.NavMismatch, match="repeated"):
+        await nav.run_sweep(tmp_path, [doc] * 5)
 
 
 def test_terminal_empty_read_at_the_end_is_accepted():
