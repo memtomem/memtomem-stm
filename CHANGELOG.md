@@ -82,7 +82,7 @@ changes inline only. See the deprecation policy in
   export determines, with the report's seed, without either database. The
   estimators live in `memtomem_stm.surfacing.trial_analysis`, and
   `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for events
-  the outcome resolver skips.
+  the outcome resolver skips (#1818).
 
 - A surfacing call that yields no query because the dropped-label check would
   read more than its budget is now logged at DEBUG, by
