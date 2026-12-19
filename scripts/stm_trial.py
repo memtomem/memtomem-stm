@@ -11,6 +11,9 @@ a separate pseudonymous database::
     uv run python scripts/stm_trial.py                 # daily, from launchd/cron
     uv run python scripts/stm_trial.py --freeze --holdout-rate 0.2 --target 6225
     uv run python scripts/stm_trial.py --status        # progress; never an outcome
+    uv run python scripts/stm_trial.py --preflight     # the analysis checks; never an outcome
+    (umask 077; set -o noclobber; uv run python scripts/stm_trial.py --analyze > ~/analysis.json)
+    uv run python scripts/stm_trial.py --replay ~/analysis.json
     uv run python scripts/stm_trial.py --purge --yes   # after the report
 
 Every id, path and text item is stored as a keyed hash under the HMAC key in
@@ -30,6 +33,7 @@ import hashlib
 import hmac
 import json
 import os
+import platform
 import re
 import shlex
 import sqlite3
@@ -54,11 +58,27 @@ from memtomem_stm.surfacing.grams import (
 )
 from memtomem_stm.surfacing.trial import (
     Assignment,
+    EventFacts,
     InjectionRecord,
     Ledger,
     LedgerEntry,
     MemoryRow,
+    Outcome,
     OutputRecord,
+    event_facts,
+    resolve,
+)
+from memtomem_stm.surfacing.trial_analysis import (
+    ARMS,
+    BOOTSTRAP_REPS,
+    StreamCounts,
+    aggregate,
+    coverage_gaps,
+    derived,
+    descriptive,
+    export_document,
+    parse_export,
+    stream_indices,
 )
 
 WINDOW_ENTRIES = 12
@@ -1281,6 +1301,493 @@ def load_resolve_inputs(
     return assignments, memory_rows, Ledger(streams, entries, outputs, injections), stoplist
 
 
+# --- analysis (--preflight, --analyze, --replay) --------------------------------
+
+PREFLIGHT_FAILED_EXIT = 2
+
+_PREFLIGHT_READS = frozenset(
+    {("meta", "name"), ("meta", "value")}
+    | {
+        ("trial_record", c)
+        for c in (
+            "stoplist",
+            "stoplist_sha256",
+            "stoplist_size",
+            "burnin_start",
+            "n",
+            "t",
+            "holdout_rate",
+            "target_count",
+            "key_fingerprint",
+            "frozen_at",
+        )
+    }
+    | {
+        ("coverage", c)
+        for c in ("run_id", "started_at", "ended_at", "stats_retention_days", "cleanup_period_days")
+    }
+    | {("assignments", c) for c in ("event_key", "created_at", "holdout_rate")}
+    | {("assignment_memories", c) for c in ("event_key", "eligible")}
+)
+"""Every (table, column) the preflight may read. Enforced on the connection, so a
+read of an arm or an outcome — directly or through a view — fails instead."""
+
+
+def _preflight_guard(action: int, table: str | None, column: str | None, *_: object) -> int:
+    if action == sqlite3.SQLITE_READ and (table or "", column or "") not in _PREFLIGHT_READS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _load_key_quietly(feedback_db: Path) -> bytes:
+    """The HMAC key, with failures reported without the path or the key."""
+    try:
+        return load_hmac_key(feedback_db)
+    except Exception as exc:  # the loader names the resolved path; never echo it
+        raise TrialError(f"cannot read the HMAC key ({type(exc).__name__})") from None
+
+
+@dataclass(frozen=True)
+class _Record:
+    stoplist: bytes
+    stoplist_sha256: str
+    stoplist_size: int
+    burnin_start: float
+    n: int
+    t: int
+    holdout_rate: float
+    target_count: int
+    key_fingerprint: str
+    frozen_at: float
+
+
+def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Record | None]:
+    """Every check the analysis needs before it may read an outcome or an arm.
+
+    Reads only ``meta``, ``trial_record``, ``coverage``, the event key, date and
+    rate of ``assignments`` and the event key and eligibility of
+    ``assignment_memories`` — never an arm, an opportunity or a transcript table.
+    """
+    checks: dict[str, Any] = {}
+    row = db.execute(
+        "SELECT stoplist, stoplist_sha256, stoplist_size, burnin_start, n, t, holdout_rate,"
+        " target_count, key_fingerprint, frozen_at FROM trial_record"
+    ).fetchone()
+    if row is None:
+        checks["trial_record"] = {"ok": False}
+        for name in (
+            "key",
+            "stoplist",
+            "writer",
+            "eligibility",
+            "pre_freeze",
+            "retention_gap",
+            "target",
+        ):
+            checks[name] = {"ok": None}
+        checks["follow_up"] = {"ok": None}
+        return {"ok": False, "checks": checks}, None
+    record = _Record(*row)
+    checks["trial_record"] = {"ok": True}
+    pin = db.execute("SELECT value FROM meta WHERE name = 'key_fingerprint'").fetchone()
+    live = key_fingerprint(key)
+    checks["key"] = {
+        "ok": pin is not None and pin[0] == live == record.key_fingerprint,
+        "pinned": pin is not None,
+    }
+    blob = record.stoplist or b""
+    checks["stoplist"] = {
+        "ok": hashlib.sha256(blob).hexdigest() == record.stoplist_sha256
+        and len(blob) == 16 * record.stoplist_size,
+    }
+
+    runs = db.execute(
+        "SELECT run_id, started_at, ended_at, stats_retention_days, cleanup_period_days"
+        " FROM coverage ORDER BY started_at, run_id"
+    ).fetchall()
+    latest = runs[-1] if runs else None
+    unfinished = sum(1 for r in runs if r[2] is None)
+    checks["writer"] = {
+        "ok": latest is not None and latest[2] is not None,
+        "older_unfinished_runs": unfinished
+        - (1 if latest is not None and latest[2] is None else 0),
+    }
+
+    events = {
+        r[0]: (r[1], r[2])
+        for r in db.execute("SELECT event_key, created_at, holdout_rate FROM assignments")
+    }
+    eligible: dict[str, int] = {}
+    malformed = 0
+    for event_key, flag in db.execute("SELECT event_key, eligible FROM assignment_memories"):
+        if flag == 1:
+            eligible[event_key] = eligible.get(event_key, 0) + 1
+        elif flag != 0:
+            malformed += 1
+    checks["eligibility"] = {"ok": malformed == 0, "non_binary_rows": malformed}
+    pre_freeze = sum(1 for created, _ in events.values() if created < record.frozen_at)
+    checks["pre_freeze"] = {"ok": pre_freeze == 0, "events": pre_freeze}
+
+    gap = coverage_gaps(((r[0], r[1], r[2], r[3]) for r in runs), record.burnin_start)
+    before_freeze = any(r[2] is not None and r[2] < record.frozen_at for r in runs)
+    checks["retention_gap"] = {
+        "ok": before_freeze and gap.breaches == 0,
+        "completed_run_before_freeze": before_freeze,
+        "max_gap_seconds": gap.max_gap_seconds,
+        "threshold_seconds": gap.threshold_seconds,
+        "excluded_intervals": 0 if before_freeze and gap.breaches == 0 else None,
+    }
+
+    def analysable(event_key: str) -> bool:
+        created, rate = events[event_key]
+        return created >= record.frozen_at and rate is not None and rate == record.holdout_rate
+
+    rows = sum(count for key_, count in eligible.items() if key_ in events and analysable(key_))
+    checks["target"] = {
+        "ok": rows >= record.target_count,
+        "analysable_rows": rows,
+        "target_count": record.target_count,
+    }
+    last_start = max((r[1] for r in runs if r[2] is not None), default=None)
+    last_assignment = max((created for created, _ in events.values()), default=None)
+    checks["follow_up"] = {
+        "ok": last_start is not None
+        and (last_assignment is None or last_start >= last_assignment + record.t),
+        "t": record.t,
+    }
+    ok = all(c["ok"] is True for c in checks.values())
+    return {"ok": ok, "checks": checks}, record
+
+
+def _open_ro(trial_db: Path) -> sqlite3.Connection:
+    try:
+        path = trial_db.expanduser()
+        present = path.exists()
+        uri = f"{path.absolute().as_uri()}?mode=ro"
+    except OSError as exc:
+        raise TrialError(f"cannot inspect the database paths ({type(exc).__name__})") from None
+    if not present:
+        raise TrialError("no trial database yet; the extractor has not run")
+    try:
+        return sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        raise TrialError(f"cannot open the trial database ({type(exc).__name__})") from None
+
+
+def preflight(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
+    """Run the analysis checks alone; reads no outcome and no arm."""
+    key = _load_key_quietly(feedback_db)
+    try:
+        with closing(_open_ro(trial_db)) as db:
+            db.set_authorizer(_preflight_guard)
+            db.execute("BEGIN")
+            result, _ = _preflight(db, key)
+            db.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
+    return result
+
+
+def _arm_counts(items: Iterable[str]) -> dict[str, int]:
+    counts: dict[str, int] = {arm: 0 for arm in ARMS}
+    for arm in items:
+        counts[arm] += 1
+    return counts
+
+
+def _report(
+    record: _Record,
+    checks: dict[str, Any],
+    assignments: list[Assignment],
+    memory_rows: list[MemoryRow],
+    ledger: Ledger,
+    stoplist: frozenset[str],
+    kinds: dict[str, bool],
+    opportunities: list[tuple[str | None, str]],
+    runs: list[tuple[int, float, float | None, int, int]],
+) -> tuple[dict[str, Any], tuple[StreamCounts, ...]]:
+    seed = int(record.stoplist_sha256[:16], 16)
+    outcomes = resolve(assignments, memory_rows, ledger, stoplist, n=record.n, t=record.t)
+    facts = event_facts(assignments, ledger)
+    by_event = {a.event_key: a for a in assignments}
+
+    def in_population(a: Assignment) -> bool:
+        return a.created_at >= record.frozen_at and a.holdout_rate == record.holdout_rate
+
+    def cluster(a: Assignment) -> str:
+        return f"stream:{a.stream_key}" if a.stream_key is not None else f"event:{a.event_key}"
+
+    def stratum(a: Assignment) -> str:
+        kind = kinds.get(a.stream_key) if a.stream_key is not None else None
+        return "unknown" if kind is None else ("subagent" if kind else "main")
+
+    rows = [o for o in outcomes if in_population(by_event[o.event_key])]
+    indices = stream_indices(cluster(by_event[o.event_key]) for o in rows)
+    counts = aggregate(((cluster(by_event[o.event_key]), o.arm, o.y1, o.y2) for o in rows), indices)
+    kind_of_index = {
+        indices[cluster(by_event[o.event_key])]: stratum(by_event[o.event_key]) for o in rows
+    }
+
+    eligible_events = {m.event_key for m in memory_rows if m.eligible}
+    rate_off = [a for a in assignments if not in_population(a)]
+    rate_off_rows = [
+        m for m in memory_rows if m.eligible and not in_population(by_event[m.event_key])
+    ]
+    population_period = [a for a in assignments if in_population(a)]
+    row_events = {o.event_key for o in rows}
+    population_events = [a for a in population_period if a.event_key in row_events]
+
+    strata: dict[str, Any] = {}
+    for name in ("main", "subagent", "unknown"):
+        subset = [c for c in counts if kind_of_index[c.stream_index] == name]
+        strata[name] = descriptive(subset)
+        strata[name]["events"] = _arm_counts(
+            by_event[k].arm for k in row_events if stratum(by_event[k]) == name
+        )
+
+    def event_block(events: list[EventFacts]) -> dict[str, Any]:
+        shown = [f for f in events if f.arm == "shown"]
+        return {
+            "events": _arm_counts(f.arm for f in events),
+            "arm_violation": _arm_counts(f.arm for f in events if f.arm_violation),
+            "stream_mismatch": _arm_counts(f.arm for f in events if f.stream_mismatch),
+            "shown_undelivered": {
+                b: sum(1 for f in shown if f.delivery == "undelivered" and f.delivery_basis == b)
+                for b in ("id", "header")
+            },
+            "shown_ambiguous_delivery": {
+                b: sum(
+                    1 for f in shown if f.delivery == "ambiguous_delivery" and f.delivery_basis == b
+                )
+                for b in ("id", "header")
+            },
+        }
+
+    population_keys = {a.event_key for a in population_events}
+    groups: dict[tuple[str, str], list[Assignment]] = {}
+    for a in assignments:
+        if a.stream_key is not None and a.call_key is not None:
+            groups.setdefault((a.stream_key, a.call_key), []).append(a)
+    dup = [g for g in groups.values() if len(g) > 1]
+
+    first_row: dict[str, Outcome] = {}
+    for o in rows:
+        first_row.setdefault(o.event_key, o)
+    windows = [o for o in first_row.values() if o.status == "ok"]
+
+    def window_count(pred: Callable[[Outcome], bool]) -> dict[str, int]:
+        return _arm_counts(o.arm for o in windows if pred(o))
+
+    known = set(by_event)
+    transcript_gap = coverage_gaps(((r[0], r[1], r[2], r[4]) for r in runs), record.burnin_start)
+    report: dict[str, Any] = {
+        "schema": 1,
+        "python": platform.python_version(),
+        "seed": seed,
+        "bootstrap_reps": BOOTSTRAP_REPS,
+        "stream_order": "sorted by the SHA-256 of each stream identifier; independent of arm and outcome",
+        "trial": {
+            "frozen_at": _iso(record.frozen_at),
+            "burnin_start": _iso(record.burnin_start),
+            "holdout_rate": record.holdout_rate,
+            "target_count": record.target_count,
+            "n": record.n,
+            "t": record.t,
+            "stoplist_size": record.stoplist_size,
+        },
+        "preflight": checks,
+        "population": {
+            "events": _arm_counts(a.arm for a in population_events),
+            "events_without_eligible_memory": _arm_counts(
+                a.arm for a in population_period if a.event_key not in eligible_events
+            ),
+            "rate_excluded_events": _arm_counts(a.arm for a in rate_off),
+            "rate_excluded_rows": _arm_counts(by_event[m.event_key].arm for m in rate_off_rows),
+            "retention_gap_excluded_rows": 0,
+        },
+        "derived": derived(counts, seed),
+        "strata": strata,
+        "integrity": {
+            "all_assigned_events": event_block(list(facts)),
+            "population_events": event_block([f for f in facts if f.event_key in population_keys]),
+            "duplicate_runs": {
+                "groups": len(dup),
+                "events": _arm_counts(a.arm for g in dup for a in g),
+                "mixed_arm_groups": sum(1 for g in dup if len({a.arm for a in g}) > 1),
+                "groups_with_excluded_member": sum(
+                    1 for g in dup if any(not in_population(a) for a in g)
+                ),
+                "groups_with_member_without_eligible_memory": sum(
+                    1 for g in dup if any(a.event_key not in eligible_events for a in g)
+                ),
+            },
+            "windows": {
+                "observed": _arm_counts(o.arm for o in windows),
+                "short": window_count(lambda o: o.window_len < record.n),
+                "stale_entry": window_count(lambda o: o.stale_entry),
+                "clock_anomaly": window_count(lambda o: o.clock_anomaly),
+                "null_ts": window_count(lambda o: o.null_ts),
+                "shared_ordinal": window_count(lambda o: o.shared_ordinal),
+            },
+            "memory_rows": {
+                "missing": {
+                    s: _arm_counts(o.arm for o in rows if o.status == s)
+                    for s in ("not_extracted", "no_ledger", "no_timestamp")
+                },
+                "reexposed": {
+                    str(v).lower(): _arm_counts(o.arm for o in rows if o.reexposed is v)
+                    for v in (True, False)
+                },
+                "crossover_withheld": sum(
+                    1 for o in rows if o.arm == "withheld" and o.reexposed is True
+                ),
+            },
+            "unrecorded_draws_lower_bound": _arm_counts(
+                arm
+                for event_key, arm in opportunities
+                if event_key is None or event_key not in known
+            ),
+            "holdout_unrecorded": "unreadable: held only in the daemon's memory",
+            "coverage": {
+                "completed_runs": sum(1 for r in runs if r[2] is not None),
+                "retention_gap": checks["retention_gap"],
+                "transcript_gap": {
+                    "max_gap_seconds": transcript_gap.max_gap_seconds,
+                    "threshold_seconds": transcript_gap.threshold_seconds,
+                    "breaches": transcript_gap.breaches,
+                },
+            },
+        },
+    }
+    return report, counts
+
+
+def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
+    """Preflight, then — only if it passes — resolve every outcome and estimate.
+
+    Returns one document, ``{"report": ..., "export": ...}``, for the caller to
+    print. Nothing is written: where the document goes is the operator's choice.
+    """
+    key = _load_key_quietly(feedback_db)
+    try:
+        with closing(_open_ro(trial_db)) as db:
+            db.set_authorizer(_preflight_guard)
+            db.execute("BEGIN")
+            result, record = _preflight(db, key)
+            if not result["ok"] or record is None:
+                failed = sorted(n for n, c in result["checks"].items() if c["ok"] is not True)
+                raise TrialError("preflight failed: " + ", ".join(failed))
+            db.set_authorizer(None)
+            assignments, memory_rows, ledger, stoplist = load_resolve_inputs(db)
+            kinds = {
+                r[0]: bool(r[1]) for r in db.execute("SELECT stream_key, is_subagent FROM streams")
+            }
+            opportunities = [
+                (r[0], r[1])
+                for r in db.execute("SELECT event_key, arm FROM assignment_opportunities")
+            ]
+            runs = db.execute(
+                "SELECT run_id, started_at, ended_at, stats_retention_days, cleanup_period_days"
+                " FROM coverage ORDER BY started_at, run_id"
+            ).fetchall()
+            db.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
+    report, counts = _report(
+        record,
+        result["checks"],
+        assignments,
+        memory_rows,
+        ledger,
+        stoplist,
+        kinds,
+        opportunities,
+        runs,
+    )
+    return {"report": report, "export": export_document(counts)}
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _inconsistent(report: dict[str, Any], fresh: dict[str, Any]) -> list[str]:
+    """Counts outside ``derived`` that the export also fixes must agree with it."""
+    bad: list[str] = []
+    totals = fresh["estimates"]["y1"]["totals"]
+    try:
+        target = report["preflight"]["target"]["analysable_rows"]
+        if target != sum(fresh["rows"].values()):
+            bad.append("preflight.target.analysable_rows")
+        memory = report["integrity"]["memory_rows"]
+        for arm in ARMS:
+            if (
+                sum(memory["missing"][reason][arm] for reason in memory["missing"])
+                != totals[arm]["missing"]
+            ):
+                bad.append(f"integrity.memory_rows.missing.{arm}")
+            seen = memory["reexposed"]["true"][arm] + memory["reexposed"]["false"][arm]
+            if seen != totals[arm]["n"] - totals[arm]["missing"]:
+                bad.append(f"integrity.memory_rows.reexposed.{arm}")
+    except (KeyError, TypeError):
+        bad.append("report structure")
+    return bad
+
+
+def replay(analysis_path: Path) -> dict[str, Any]:
+    """Recompute the report's ``derived`` block from the export and the report's seed.
+
+    Every number the export determines lives in that one block, so the whole
+    block must come back identical — no field-by-field allowlist to fall behind.
+    """
+    try:
+        doc = json.loads(
+            analysis_path.expanduser().read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates
+        )
+    except (OSError, ValueError) as exc:
+        raise TrialError(f"cannot read the analysis ({type(exc).__name__})") from None
+    if not isinstance(doc, dict) or set(doc) != {"report", "export"}:
+        raise TrialError("the analysis must hold exactly 'report' and 'export'")
+    report = doc["report"]
+    if not isinstance(report, dict) or type(report.get("schema")) is not int:
+        raise TrialError("the report is not an analysis report")
+    if report["schema"] != 1 or "derived" not in report:
+        raise TrialError("the report is not an analysis report")
+    seed, reps = report.get("seed"), report.get("bootstrap_reps")
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise TrialError("the report's seed is not an unsigned 64-bit integer")
+    if type(reps) is not int or reps != BOOTSTRAP_REPS:
+        raise TrialError(f"the report's replicate count is not {BOOTSTRAP_REPS}")
+    try:
+        rows = parse_export(doc["export"])
+    except ValueError as exc:
+        raise TrialError(f"the export is invalid: {exc}") from None
+    fresh = json.loads(json.dumps(derived(rows, seed, BOOTSTRAP_REPS)))
+    stored = report["derived"]
+    if json.dumps(fresh, sort_keys=True) != json.dumps(stored, sort_keys=True):
+        keys = set(fresh) | (set(stored) if isinstance(stored, dict) else set())
+        differ = sorted(
+            k
+            for k in keys
+            if not isinstance(stored, dict)
+            or json.dumps(fresh.get(k), sort_keys=True)
+            != json.dumps(stored.get(k, "<absent>"), sort_keys=True)
+        )
+        raise TrialError("the export does not reproduce the report: " + ", ".join(differ))
+    inconsistent = _inconsistent(report, fresh)
+    if inconsistent:
+        raise TrialError("the report contradicts its export: " + ", ".join(inconsistent))
+    notes = []
+    if report.get("python") != platform.python_version():
+        notes.append("replayed under a different Python version than the report's")
+    return {"ok": True, "streams": fresh["streams"], "notes": notes}
+
+
 def purge_targets(trial_db: Path) -> list[Path]:
     path = trial_db.expanduser()
     return [p for p in (path, *(Path(f"{path}{s}") for s in _SIDECARS)) if p.exists()]
@@ -1303,6 +1810,16 @@ def main(argv: list[str] | None = None) -> int:
         "--status", action="store_true", help="progress toward the frozen target (read-only)"
     )
     mode.add_argument("--purge", action="store_true", help="delete the trial DB (needs --yes)")
+    mode.add_argument(
+        "--preflight", action="store_true", help="the analysis checks alone (no outcome, no arm)"
+    )
+    mode.add_argument("--analyze", action="store_true", help="estimate, once the preflight passes")
+    mode.add_argument(
+        "--replay",
+        type=Path,
+        metavar="ANALYSIS",
+        help="recompute an --analyze document's numbers from its export",
+    )
     parser.add_argument("--yes", action="store_true", help="confirm --purge")
     parser.add_argument("--holdout-rate", type=float, help="planned holdout_rate (--freeze)")
     parser.add_argument("--target", type=int, help="target assigned eligible memories (--freeze)")
@@ -1320,6 +1837,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{verb}: {target}")
             if not targets:
                 print("nothing to delete")
+            return 0
+        if args.preflight:
+            result = preflight(args.trial_db, args.feedback_db)
+            print(json.dumps(result, sort_keys=True))
+            return 0 if result["ok"] else PREFLIGHT_FAILED_EXIT
+        if args.analyze:
+            print(json.dumps(analyze(args.trial_db, args.feedback_db), sort_keys=True, indent=1))
+            return 0
+        if args.replay is not None:
+            print(json.dumps(replay(args.replay), sort_keys=True))
             return 0
         if args.status:
             print(json.dumps(status(args.trial_db, args.feedback_db), sort_keys=True))
