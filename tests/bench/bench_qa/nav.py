@@ -44,7 +44,12 @@ from unittest.mock import AsyncMock
 
 from memtomem_stm.proxy._fastmcp_compat import to_call_tool_result
 from memtomem_stm.proxy.compression import SelectiveCompressor
-from memtomem_stm.proxy.config import CompressionStrategy, ProxyConfig, UpstreamServerConfig
+from memtomem_stm.proxy.config import (
+    CompressionStrategy,
+    ProgressiveConfig,
+    ProxyConfig,
+    UpstreamServerConfig,
+)
 from memtomem_stm.proxy.delivery import DeliveryError, error_result, wire_json
 from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
 from memtomem_stm.proxy.metrics import TokenTracker
@@ -648,13 +653,30 @@ def corpus_problems(doc: NavDoc, source: str) -> list[str]:
     return problems
 
 
+def served_whole(resp: Response, row: dict[str, Any]) -> bool:
+    """Whether a non-progressive first response is the whole cleaned text because
+    it fits one progressive chunk — and not a degraded passthrough or truncation
+    after a store or delivery failure, which must stay a measurement failure."""
+    chunk = ProgressiveConfig().chunk_size
+    cleaned = row.get("cleaned_chars")
+    return (
+        resp.kind == "plain"
+        and isinstance(cleaned, int)
+        and row.get("compressed_chars") == cleaned
+        and resp.text_chars == cleaned
+        and cleaned <= chunk
+    )
+
+
 async def read_cleaned(tmp_path: Path, raw: str) -> str:
     """The cleaned text the manager serves, read through structured progressive."""
     mgr, session, store = make_nav_manager(tmp_path, CompressionStrategy.PROGRESSIVE)
     try:
         resp = await first_call(mgr, session, raw)
         if resp.kind != "progressive":
-            raise NotProgressive(f"expected progressive, got {resp.kind}")
+            if served_whole(resp, latest_metrics_row(store)):
+                raise NotProgressive("the cleaned text fits one response and came back whole")
+            raise NavMismatch(f"expected progressive, got {resp.kind}")
         if resp.payload.get("offset") != 0:
             raise NavMismatch("progressive read-through did not start at offset 0")
         parts = [resp.payload["content"]]
@@ -721,14 +743,16 @@ def oracle_failure(steps: Sequence[Step], outcome: Outcome) -> str | None:
         return None
     if outcome.reached_uncapped:
         return "cost_cap"
+    if steps[0].kind == "progressive":
+        # Progressive reads request no section, so a budget error here is an
+        # interruption like any other, not an oversized section.
+        if any(s.error_code for s in steps) or len(steps) < CALL_CAP:
+            return "interrupted"
+        return "call_cap"
     if any(s.error_code == "budget_exceeded" for s in steps[1:]):
         return "oversized_section"
     if steps[0].scorable is False:
         return "unscorable_toc"
-    if steps[0].kind == "progressive":
-        if any(s.error_code for s in steps) or len(steps) < CALL_CAP:
-            return "interrupted"
-        return "call_cap"
     return "not_selectable"
 
 

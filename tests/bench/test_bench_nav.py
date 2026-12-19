@@ -229,6 +229,7 @@ async def test_oracle_reaches_every_control_span_and_p_cannot_reach_section_11(t
             "interrupted",
         ),
         (["progressive", "progressive"], [None, None], "interrupted"),
+        (["progressive", "progressive", "error"], [None, None, "budget_exceeded"], "interrupted"),
     ],
 )
 def test_oracle_failure_on_a_progressive_sequence(kinds, errors, expected):
@@ -1045,6 +1046,34 @@ def test_eligibility_markdown_edge_cases():
     )
     got = _eligible(text)
     assert got == [prose, prose.replace("ordinary", "closing")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "text_chars", "row", "expected"),
+    [
+        ("plain", 52, {"cleaned_chars": 52, "compressed_chars": 52}, True),
+        # A store failure on a long document passes the whole text through.
+        ("plain", 20_000, {"cleaned_chars": 20_000, "compressed_chars": 20_000}, False),
+        # A degraded, fitted truncation.
+        ("plain", 3_000, {"cleaned_chars": 20_000, "compressed_chars": 3_000}, False),
+        # Recorded as compressed, even though the text length matches.
+        ("plain", 52, {"cleaned_chars": 52, "compressed_chars": 40}, False),
+        # A delivery error envelope.
+        ("error", 80, {"cleaned_chars": 52, "compressed_chars": 52}, False),
+        # No metrics row.
+        ("plain", 52, {}, False),
+    ],
+    ids=[
+        "short",
+        "store-failure-passthrough",
+        "fitted-truncation",
+        "compressed-row",
+        "error-envelope",
+        "no-row",
+    ],
+)
+def test_only_a_short_whole_response_counts_as_served_whole(kind, text_chars, row, expected):
+    assert nav.served_whole(nav.Response(kind, {}, text_chars, text_chars), row) is expected
 
 
 async def test_a_document_served_whole_is_skipped_not_an_error():
