@@ -40,11 +40,21 @@ changes inline only. See the deprecation policy in
 - **A surfacing call over the dropped-label check's budget is logged at
   DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
   daemon log one more line for such a call; an in-process hook call does not.
-  It is still counted as `no_query` (#1808).
+  Such a call yields no query, counted as `no_query` like a call whose
+  arguments give none (#1802, #1808).
 - **`mms host status --help` and `mms host sync --help` read differently.**
   Only their text changes: status defines its five drift states, and sync
   lists its read-only and mutating states as lists. Neither command behaves
   differently (#1801).
+- **`mms stats` prints a `surfacing added` line under the hook figure.** The
+  MCP server, `mms tune` and `mms hook` add a `surfacing_added_chars` column
+  to `proxy_metrics` the next time they open it, and `--json` gains
+  `hook_surfacing` in each compression summary (`null` under `--all-time`)
+  (#1809).
+- **A tool call whose upstream connection is replaced mid-call keeps the
+  upstream value in `structuredContent.result`.** The text block is still
+  compressed; the SDK text copy is no longer rewritten for such a call, even
+  when the server keeps its `prefix` (#1799).
 
 ### Added
 
@@ -69,6 +79,10 @@ changes inline only. See the deprecation policy in
   shows no line until then). Hook rows only,
   retained rows only: the line is left out under `--all-time`. `--json`
   carries it as `hook_surfacing` in each compression summary (#1809).
+  **Behavior change**: the first time the MCP server, `mms tune` or `mms hook`
+  opens `proxy_metrics` it adds the `surfacing_added_chars` column; `mms stats`
+  prints one more line under the hook figure when retained hook rows record
+  it, and `--json` gains `hook_surfacing` (`null` under `--all-time`).
 
 ### Fixed
 
@@ -94,14 +108,16 @@ changes inline only. See the deprecation policy in
   scanned alone and the query only after the cut, so neither saw the pair, and
   the value was sent to the LTM. Each value the cut shortens is now also
   scanned whole together with the next part of the query that has text in it
-  (#1802, #1807, issue #1763).
+  (#1802, #1807, issues #1763 and #1803).
   **Behavior change**: such a call is refused with the `sensitive_query` skip,
   recording the digest and token count of that scanned text. A value the cut
   drops is never joined to a label before it: this check reads only the text
   after each value. Values whose cut is empty all share the next part, so the
   check is budgeted: when it would read more than twice the characters it is
   built from, the call yields no query (`no_query`) before any of that text is
-  scanned. Over 271,566 recorded tool calls no call reached that budget.
+  scanned. A shortened value with no sent part after it is not scanned again,
+  since every argument was already scanned whole, and adds nothing to that
+  budget. Over 271,566 recorded tool calls no call reached that budget.
 - The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
   checked under the name and connection the call was dispatched on. A call in
   flight across an internal stop and start that gave its server another
@@ -109,6 +125,9 @@ changes inline only. See the deprecation policy in
   old name a constrained schema could receive the rewritten value. A call
   whose connection was replaced before its response was assembled now keeps
   the upstream value (#1799, issue #1766).
+  **Behavior change**: such a call's `structuredContent.result` holds the
+  upstream value instead of the compressed text, whether or not the server's
+  `prefix` changed; its text block is compressed as before.
 - `mms eject` compares the host entry with the captured original as JSON
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way
