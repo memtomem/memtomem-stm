@@ -2,8 +2,9 @@
 
 The preflight must decide every refusal before an arm or an outcome is read,
 and the analysis may read them only after it passes. The analysis is one
-document on stdout; replay must reproduce every number its export determines
-and refuse a report that contradicts it.
+document on stdout; replay must reproduce the report's derived block, every
+number its export determines. The report's other sections are checked against
+that block here, as properties of the generator, not by replay.
 """
 
 from __future__ import annotations
@@ -307,6 +308,7 @@ def _populate_forbidden(env: dict[str, Path]) -> None:
         "UPDATE coverage SET ended_at = 9e12 WHERE ended_at < 2691200",
         "UPDATE coverage SET stats_retention_days = 1",
         "UPDATE trial_record SET target_count = 0",
+        "UPDATE trial_record SET t = 0.5",
     ],
 )
 def test_a_refusal_reads_no_arm_and_no_outcome(
@@ -419,8 +421,7 @@ def _assert_report_consistent(report: dict[str, Any]) -> None:
         )
         assert block["rows"][arm] == y1["n"]
     assert memory["crossover_withheld"] == memory["reexposed"]["true"]["withheld"]
-    if "target" in report["preflight"]:
-        assert report["preflight"]["target"]["analysable_rows"] == sum(block["rows"].values())
+    assert report["preflight"]["target"]["analysable_rows"] == sum(block["rows"].values())
 
 
 def test_analyze_returns_a_report_and_an_aggregate_only_export(analysed: dict[str, Path]) -> None:
@@ -543,7 +544,7 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
     opportunities = [(None, "withheld"), ("e4", "shown"), ("gone", "shown"), ("e1", "shown")]
     report, counts = st._report(
         record,
-        {"retention_gap": {"ok": True}},
+        {"retention_gap": {"ok": True}, "target": {"analysable_rows": 7}},
         assignments,
         memories,
         st.Ledger(frozenset()),
@@ -773,6 +774,10 @@ def test_non_binary_eligibility_refuses_before_any_outcome_read(
         "UPDATE trial_record SET t = 0",
         "UPDATE trial_record SET holdout_rate = 0.9",
         "UPDATE trial_record SET holdout_rate = 0",
+        "UPDATE trial_record SET t = 0.5",
+        "UPDATE trial_record SET target_count = 1.5",
+        "UPDATE trial_record SET n = 'twelve'",
+        "UPDATE trial_record SET holdout_rate = 'x'",
     ],
 )
 def test_a_record_outside_the_frozen_ranges_fails(env: dict[str, Path], damage: str) -> None:
@@ -801,3 +806,11 @@ def test_the_analysis_reads_one_snapshot(
     doc = st.analyze(env["trial"], env["feedback"])
     assert landed
     assert doc["report"]["derived"]["rows"] == {"shown": 1, "withheld": 1}  # "late" is not in it
+
+
+def test_a_moved_burn_in_start_cannot_hide_a_retention_gap(env: dict[str, Path]) -> None:
+    _ready(env)
+    _sql(env, "UPDATE coverage SET stats_retention_days = 1")
+    assert "retention_gap" in _failed(_pre(env))
+    _sql(env, "UPDATE trial_record SET burnin_start = burnin_start + 1")
+    assert "retention_gap" in _failed(_pre(env))
