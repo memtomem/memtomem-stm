@@ -363,8 +363,10 @@ for whether the change also needs a key-schema bump.
 ## The navigation sweep
 
 `tests/bench/test_bench_nav.py` measures, under structured delivery, whether a
-reader reaches an evidence span sooner by reading progressive chunks in order
-or by picking sections from a selective or hybrid TOC. Its corpus is a
+reader reaches an evidence span within a call and character budget more often
+by reading progressive chunks in order or by picking sections from a selective
+or hybrid TOC; when both reach it, which got there first is reported beside the
+verdict. Its corpus is a
 snapshot of this repository's own docs (`tests/bench/fixtures/nav/`, written
 by `uv run python -m tests.bench.fixtures._generators.nav`). The harness tests
 run in the default suite; the sweep itself is manual and writes

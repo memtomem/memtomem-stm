@@ -729,9 +729,14 @@ def test_raw_snapshots_are_lf_bytes():
         assert hashlib.sha256(data).hexdigest() == doc.meta["raw_sha256"], doc.name
 
 
-def _row(doc, p, s, h, s_oracle=True, h_oracle=True):
-    def out(hit):
-        return {"reached": hit, "reached_uncapped": hit, "calls_to_reach": 1 if hit else None}
+def _row(doc, p, s, h, s_oracle=True, h_oracle=True, s_calls=1):
+    def out(hit, calls=1):
+        return {
+            "reached": hit,
+            "reached_uncapped": hit,
+            "calls_to_reach": calls if hit else None,
+            "cost_to_reach": calls * 1000 if hit else None,
+        }
 
     def arm(hit, first_kind):
         return {**out(hit), "steps": [{"error": None, "kind": first_kind, "scorable": True}]}
@@ -739,7 +744,7 @@ def _row(doc, p, s, h, s_oracle=True, h_oracle=True):
     return {
         "doc": doc,
         "P": out(p),
-        "S": arm(s, "selective"),
+        "S": {**arm(s, "selective"), **out(s, s_calls)},
         "H": arm(h, "progressive" if doc == "e" else "hybrid"),
         "S_oracle": {**out(s_oracle), "failure": None if s_oracle else "not_selectable"},
         "H_oracle": {**out(h_oracle), "failure": None if h_oracle else "oversized_section"},
@@ -767,7 +772,7 @@ def test_build_report_golden():
         + [_row("a", p=True, s=True, h=False, h_oracle=False)]
         + [_row("b", p=True, s=True, h=False, h_oracle=False)]
         + [_row("e", p=False, s=False, h=True)]
-        + [_row("e", p=True, s=True, h=True) for _ in range(8)]
+        + [_row("e", p=True, s=True, h=True, s_calls=c) for c in (1, 1, 1, 2, 2, 2, 2, 2)]
     )
     report = nav.build_report(docs, rows)
     s, h = report["arms"]["S"], report["arms"]["H"]
@@ -782,6 +787,13 @@ def test_build_report_golden():
     assert s["bm25"] == {"probes": 15, "zero_score": 15, "top_tie": 0}
     assert h["bm25"]["probes"] == 0
     assert report["P"]["reached"] == 10
+    # Shared hits: S equal to P on 5 (two rows above plus three calls=1 here), later on 5.
+    assert s["shared_hits"] == {
+        "probes": 10,
+        "calls": {"earlier": 0, "equal": 5, "later": 5},
+        "chars": {"earlier": 0, "equal": 5, "later": 5},
+    }
+    assert h["shared_hits"]["probes"] == 8
     assert (report["result"], report["candidate"]) == ("WIN", "S")
 
 

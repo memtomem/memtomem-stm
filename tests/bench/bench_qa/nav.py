@@ -1,9 +1,12 @@
 """Navigation bench for structured delivery.
 
 Question: on a lookup-style markdown document that is far over the response
-budget, does a reader reach a given evidence span sooner by reading the
-progressive chunks in order (arm ``P``) or by choosing sections from a TOC
-(``S`` = selective, ``H`` = hybrid with a TOC tail)?
+budget, does a reader reach a given evidence span within a fixed call and
+character budget more often by reading the progressive chunks in order (arm
+``P``) or by choosing sections from a TOC (``S`` = selective, ``H`` = hybrid
+with a TOC tail)? The verdict counts reach inside the budget only; how much
+sooner or later an arm got there when both reached is reported beside it
+(``shared_hits``) and does not enter the verdict.
 
 Everything here works on the structured delivery wire shape, because its
 envelopes carry source offsets: reach is decided by whether the union of the
@@ -820,6 +823,15 @@ async def run_sweep(tmp_root: Path, docs: Sequence[NavDoc]) -> dict[str, Any]:
     return build_report(doc_rows, rows)
 
 
+def _compare_pairs(pairs: Sequence[tuple[int, int]]) -> dict[str, int]:
+    """How many arm values were lower (earlier/cheaper), equal or higher than P's."""
+    return {
+        "earlier": sum(1 for x, p in pairs if x < p),
+        "equal": sum(1 for x, p in pairs if x == p),
+        "later": sum(1 for x, p in pairs if x > p),
+    }
+
+
 def build_report(doc_rows: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
     docs = [r["doc"] for r in rows]
     p_hits = [r["P"]["reached"] for r in rows]
@@ -836,12 +848,24 @@ def build_report(doc_rows: list[dict[str, Any]], rows: list[dict[str, Any]]) -> 
         verdicts[arm] = arm_verdict(x_hits, p_hits, o_hits, docs)
         margins[arm] = a - b
         diags = [r[f"{arm}_bm25"] for r in rows if r[f"{arm}_bm25"] is not None]
+        shared = [(r[arm], r["P"]) for r in rows if r[arm]["reached"] and r["P"]["reached"]]
         arms[arm] = {
             "verdict": verdicts[arm],
             "paired": {"x_only": a, "p_only": b, "both": both, "neither": len(rows) - a - b - both},
             "reached": sum(x_hits),
             "reached_uncapped": sum(r[arm]["reached_uncapped"] for r in rows),
             "first_response_reached": sum(r[arm]["calls_to_reach"] == 1 for r in rows),
+            # Probes both this arm and P reached: was this arm earlier, equal or
+            # later than P, in calls and in rendered characters? Reported only.
+            "shared_hits": {
+                "probes": len(shared),
+                "calls": _compare_pairs(
+                    [(x["calls_to_reach"], p["calls_to_reach"]) for x, p in shared]
+                ),
+                "chars": _compare_pairs(
+                    [(x["cost_to_reach"], p["cost_to_reach"]) for x, p in shared]
+                ),
+            },
             "doc_order_reached": sum(r[f"{arm}_doc_order"]["reached"] for r in rows),
             "oracle_reached": sum(o_hits),
             "oracle_only_vs_p": sum(1 for o, p in zip(o_hits, p_hits, strict=True) if o and not p),
