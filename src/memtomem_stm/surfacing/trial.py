@@ -171,6 +171,106 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class EventFacts:
+    """The facts about one assigned event that do not depend on its memories.
+
+    :func:`resolve` repeats these on every outcome row of the event, and
+    skips an event with no eligible memory; :func:`event_facts` gives them for
+    every event, so an integrity report can cover those events too.
+    """
+
+    event_key: str
+    arm: Arm
+    status: Status
+    delivery: Delivery
+    delivery_basis: DeliveryBasis
+    arm_violation: bool
+    duplicate_run: bool
+    stream_mismatch: bool
+
+
+@dataclass(frozen=True)
+class _Index:
+    by_stream: dict[str, list[LedgerEntry]]
+    streams_of_call: dict[str, set[str]]
+    injections: dict[str, list[InjectionRecord]]
+    runs: dict[tuple[str | None, str | None], int]
+    extracted: frozenset[str]
+
+
+def _index(events: list[Assignment], ledger: Ledger) -> _Index:
+    by_stream: dict[str, list[LedgerEntry]] = defaultdict(list)
+    streams_of_call: dict[str, set[str]] = defaultdict(set)
+    for entry in ledger.entries:
+        by_stream[entry.stream_key].append(entry)
+        streams_of_call[entry.call_key].add(entry.stream_key)
+    for stream_entries in by_stream.values():
+        stream_entries.sort(key=lambda e: (e.ordinal, e.call_key))
+    injections: dict[str, list[InjectionRecord]] = defaultdict(list)
+    for injection in ledger.injections:
+        injections[injection.stream_key].append(injection)
+    runs: dict[tuple[str | None, str | None], int] = defaultdict(int)
+    for event in events:
+        if event.stream_key is not None and event.call_key is not None:
+            runs[(event.stream_key, event.call_key)] += 1
+    return _Index(by_stream, streams_of_call, injections, runs, ledger.streams)
+
+
+def _facts(event: Assignment, idx: _Index) -> tuple[EventFacts, LedgerEntry | None]:
+    stream = idx.by_stream.get(event.stream_key or "", [])
+    on_call = [
+        i
+        for i in idx.injections.get(event.stream_key or "", ())
+        if event.call_key is not None and i.call_key == event.call_key
+    ]
+    delivery, basis = _delivery(event, on_call)
+    anchor = next((e for e in stream if e.call_key == event.call_key), None)
+    mismatch = (
+        anchor is None
+        and event.call_key is not None
+        and bool(idx.streams_of_call.get(event.call_key, set()) - {event.stream_key})
+    )
+    if event.stream_key is None or event.stream_key not in idx.extracted:
+        status: Status = "not_extracted"
+    elif anchor is None:
+        status = "no_ledger"
+    elif anchor.ts is None:
+        status = "no_timestamp"
+    else:
+        status = "ok"
+    # a withheld call with any STM block is a violation: one in STM's wrapper (of any
+    # event), or one identified as this event's by its id or its header
+    violation = event.arm == "withheld" and (
+        delivery != "undelivered"
+        or any(i.stm_wrapped or i.event_key == event.event_key for i in on_call)
+    )
+    # only two events known to share one call are a duplicate run
+    duplicate = idx.runs.get((event.stream_key, event.call_key), 0) > 1
+    facts = EventFacts(
+        event_key=event.event_key,
+        arm=event.arm,
+        status=status,
+        delivery=delivery,
+        delivery_basis=basis,
+        arm_violation=violation,
+        duplicate_run=duplicate,
+        stream_mismatch=mismatch,
+    )
+    return facts, anchor
+
+
+def event_facts(assignments: Iterable[Assignment], ledger: Ledger) -> tuple[EventFacts, ...]:
+    """The memory-independent facts of every assigned event, sorted by event key.
+
+    Duplicate runs are judged among all the events given, as :func:`resolve`
+    judges them, so pass every assignment, not a filtered subset.
+    """
+    events = sorted(assignments, key=lambda a: a.event_key)
+    idx = _index(events, ledger)
+    return tuple(_facts(event, idx)[0] for event in events)
+
+
+@dataclass(frozen=True)
 class _Window:
     entries: tuple[LedgerEntry, ...]
     span_end: float
@@ -194,29 +294,15 @@ def resolve(
     not depend on the order of any input.
     """
     stop = frozenset(stoplist)
-    by_stream: dict[str, list[LedgerEntry]] = defaultdict(list)
-    streams_of_call: dict[str, set[str]] = defaultdict(set)
-    for entry in ledger.entries:
-        by_stream[entry.stream_key].append(entry)
-        streams_of_call[entry.call_key].add(entry.stream_key)
-    for stream_entries in by_stream.values():
-        stream_entries.sort(key=lambda e: (e.ordinal, e.call_key))
+    events = sorted(assignments, key=lambda a: a.event_key)
+    idx = _index(events, ledger)
     outputs: dict[str, list[OutputRecord]] = defaultdict(list)
     for output in ledger.outputs:
         outputs[output.stream_key].append(output)
-    injections: dict[str, list[InjectionRecord]] = defaultdict(list)
-    for injection in ledger.injections:
-        injections[injection.stream_key].append(injection)
     # outputs and blocks without a timestamp cannot be placed against ts(s)
     untimed = {o.stream_key for o in ledger.outputs if o.ts is None} | {
         i.stream_key for i in ledger.injections if i.ts is None
     }
-
-    events = sorted(assignments, key=lambda a: a.event_key)
-    runs: dict[tuple[str | None, str | None], int] = defaultdict(int)
-    for event in events:
-        if event.stream_key is not None and event.call_key is not None:
-            runs[(event.stream_key, event.call_key)] += 1
     memories: dict[str, list[MemoryRow]] = defaultdict(list)
     for memory in memory_rows:
         if memory.eligible:
@@ -227,36 +313,10 @@ def resolve(
         rows = sorted(memories.get(event.event_key, ()), key=lambda r: r.memory_key)
         if not rows:
             continue
-        stream = by_stream.get(event.stream_key or "", [])
-        on_call = [
-            i
-            for i in injections.get(event.stream_key or "", ())
-            if event.call_key is not None and i.call_key == event.call_key
-        ]
-        delivery, basis = _delivery(event, on_call)
-        anchor = next((e for e in stream if e.call_key == event.call_key), None)
-        mismatch = (
-            anchor is None
-            and event.call_key is not None
-            and bool(streams_of_call.get(event.call_key, set()) - {event.stream_key})
-        )
-        if event.stream_key is None or event.stream_key not in ledger.streams:
-            status: Status = "not_extracted"
-        elif anchor is None:
-            status = "no_ledger"
-        elif anchor.ts is None:
-            status = "no_timestamp"
-        else:
-            status = "ok"
+        facts, anchor = _facts(event, idx)
+        status = facts.status
+        stream = idx.by_stream.get(event.stream_key or "", [])
         window = _window(stream, anchor, n, t) if status == "ok" and anchor is not None else None
-        # a withheld call with any STM block is a violation: one in STM's wrapper (of any
-        # event), or one identified as this event's by its id or its header
-        violation = event.arm == "withheld" and (
-            delivery != "undelivered"
-            or any(i.stm_wrapped or i.event_key == event.event_key for i in on_call)
-        )
-        # only two events known to share one call are a duplicate run
-        duplicate = runs.get((event.stream_key, event.call_key), 0) > 1
         for row in rows:
             if window is None or anchor is None or anchor.ts is None:
                 y1 = y2 = reexposed = None
@@ -264,7 +324,9 @@ def resolve(
                 grams = row.snippet_grams - stop
                 y1 = any(_names_file(entry, row) for entry in window.entries)
                 y2 = _after_only(outputs.get(anchor.stream_key, ()), grams, anchor.ts, t)
-                reexposed = _reexposed(injections.get(anchor.stream_key, ()), anchor, grams, window)
+                reexposed = _reexposed(
+                    idx.injections.get(anchor.stream_key, ()), anchor, grams, window
+                )
             out.append(
                 Outcome(
                     event_key=event.event_key,
@@ -274,12 +336,12 @@ def resolve(
                     y1=y1,
                     y2=y2,
                     reexposed=reexposed,
-                    delivery=delivery,
-                    delivery_basis=basis,
+                    delivery=facts.delivery,
+                    delivery_basis=facts.delivery_basis,
                     window_len=len(window.entries) if window else 0,
-                    arm_violation=violation,
-                    duplicate_run=duplicate,
-                    stream_mismatch=mismatch,
+                    arm_violation=facts.arm_violation,
+                    duplicate_run=facts.duplicate_run,
+                    stream_mismatch=facts.stream_mismatch,
                     stale_entry=bool(window and window.stale_entry),
                     clock_anomaly=bool(window and window.clock_anomaly),
                     null_ts=bool(window and (window.null_ts or event.stream_key in untimed)),
