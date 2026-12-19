@@ -19,17 +19,22 @@ changes inline only. See the deprecation policy in
   started by 0.8.2 speaks the same protocol (v9), so an upgraded `mms hook`
   keeps using it, and a running MCP server keeps the old code until its host
   restarts it. Until then the #1802, #1808 and #1814 changes below do not
-  apply: run `mms daemon restart` and restart each host.
+  reach those processes. Run `mms daemon stop --all`, which stops the
+  daemon under every config; the next hook call starts a fresh one. A bare
+  `mms daemon restart` reaches only the current shell's config, and the
+  Claude Code hook's daemon can run under another (`mms daemon status
+  --hook-command claude` shows it). Then restart each MCP host.
 - **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
   as a `_trace_id` argument.** Read it from `_meta["com.memtomem/trace_id"]`.
   A `_trace_id` argument the client sends now reaches the upstream unchanged,
   and the response cache is emptied once on its first open after the upgrade
   (#1814).
 - **A credential label the surfacing query's first-sentence cut drops is
-  checked against the next argument.** A call whose free-text argument has a
-  label such as `password` in the text the cut leaves out, right before the
-  next argument's value, is now skipped as `sensitive_query` instead of
-  sending that value to the LTM (#1802).
+  checked against the text sent after it.** When a free-text argument's cut
+  leaves out a label such as `password`, and that value joined to the next
+  part of the query with text in it matches a sensitive-content pattern
+  (`… the password` followed by `=…`), the call is now skipped as
+  `sensitive_query` instead of sending that text to the LTM (#1802).
 - **`mms eject` tells a boolean from a number.** A host entry that differs
   from the captured original only in holding `true` for `1`, `false` for `0`,
   or the reverse, no longer counts as identical, so an eject that removed the
@@ -39,7 +44,7 @@ changes inline only. See the deprecation policy in
 - **`mms stats` counts the surfacing-feedback database the environment names
   under a broken proxy environment.** With a rejected bare
   `MEMTOMEM_STM_PROXY` block or another invalid `MEMTOMEM_STM_PROXY*`
-  variable, the Surfacing block now reads
+  variable, and the rest of the settings valid, the Surfacing block now reads
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
   `~/.memtomem/stm_feedback.db`, so its path and counts can change (#1800).
 - **A surfacing call over the dropped-label check's budget is logged at
@@ -75,8 +80,8 @@ changes inline only. See the deprecation policy in
   process (`--no-daemon`, `hook.use_daemon` false with no daemon flag, or the
   `cold` fallback) prints nothing below WARNING, so it logs nothing here. No
   skip label is added, and `stm_admin(action="surfacing_stats")` and the
-  opportunity log keep their format; the counts change only through the
-  budget itself (#1802).
+  opportunity log keep their format. The log line adds no count; the
+  `no_query` and `sensitive_query` counts move with the #1802 check itself.
 - `mms stats` shows what surfacing added to native-tool (hook) calls beside
   what hook compression saved on them: a `surfacing added` line under the hook
   figure, with the net over the calls that recorded it. `mms hook` now stores
@@ -96,10 +101,11 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- Every call to an upstream that rejects arguments its tool schema does not
-  declare failed behind STM, because the proxy added a `_trace_id` argument to
-  each upstream `tools/call` (FastMCP 2.x servers reply `Unexpected keyword
-  argument`). The trace id now travels in the request `_meta`, under
+- A call to a tool that does not declare `_trace_id`, on an upstream that
+  rejects arguments its tool schema does not declare, failed behind STM,
+  because the proxy added a `_trace_id` argument to each upstream
+  `tools/call` (FastMCP 2.14.5 replies `Unexpected keyword argument`). The
+  trace id now travels in the request `_meta`, under
   `com.memtomem/trace_id`, on upstream calls and on the surfacing client's LTM
   calls alike; STM adds no trace metadata to a call that has no trace id
   (#1814, issue #1813).
