@@ -220,7 +220,7 @@ async def test_oracle_reaches_every_control_span_and_p_cannot_reach_section_11(t
 
 
 def test_oracle_requests_nothing_when_the_first_response_covers_the_span():
-    entries = [{"key": "A", "extent": (0, 100)}, {"key": "B", "extent": (100, 200)}]
+    entries = [{"key": "A", "start": 0, "end": 100}, {"key": "B", "start": 100, "end": 200}]
     assert nav.oracle_chooser((10, 20))(entries, [(0, 50)]) == []
     assert nav.oracle_chooser((120, 150))(entries, [(0, 50)]) == ["B"]
     # Completed by the head plus one entry: only that entry.
@@ -417,16 +417,32 @@ async def test_bm25_reader_requests_the_two_top_ranked_sections(tmp_path):
     assert not score(steps, spans["s3"]).reached
 
 
+_TOC_SOURCE = (
+    "# Alpha\n\nAlpha body text that is long enough to be a real section here.\n\n# Beta\n\nshort."
+)
+
+
+def _entry(key: str, inline: bool, origin: int = 0) -> dict:
+    s, e = nav.expected_sections(_TOC_SOURCE, origin)[key]
+    text = _TOC_SOURCE[s:e]
+    preview = text if inline else text[:20].replace("\n", " ")
+    return {"key": key, "inline": inline, "start": s, "end": e, "preview": preview}
+
+
 _VALID_TOC = {
     "key": "k",
     "source_format": "markdown",
     "metadata_complete": True,
-    "entries": [
-        {"key": "a", "preview": "abcd", "inline": False, "start": 0, "end": 10},
-        {"key": "b", "preview": "klmnopqrst", "inline": True, "start": 10, "end": 20},
-    ],
+    "entries": [_entry("Alpha", False), _entry("Beta", True)],
 }
-_TOC_SOURCE = "abcdefghijklmnopqrst"
+_ALPHA_END = _VALID_TOC["entries"][0]["end"]
+
+
+def test_the_synthetic_toc_is_what_the_product_parser_finds():
+    assert {e["key"]: (e["start"], e["end"]) for e in _VALID_TOC["entries"]} == (
+        nav.expected_sections(_TOC_SOURCE, 0)
+    )
+    nav.validate(nav.Response("selective", _VALID_TOC, 1, 1), _TOC_SOURCE)
 
 
 @pytest.mark.parametrize(
@@ -435,11 +451,11 @@ _TOC_SOURCE = "abcdefghijklmnopqrst"
         {"source_format": "text"},
         {"metadata_complete": False},
         {"entries": [{**_VALID_TOC["entries"][0], "start": None}, _VALID_TOC["entries"][1]]},
-        {"entries": [{**_VALID_TOC["entries"][0], "end": 99}, _VALID_TOC["entries"][1]]},
+        {"entries": [{**_VALID_TOC["entries"][0], "end": 999}, _VALID_TOC["entries"][1]]},
     ],
 )
 async def test_each_unscorable_condition_stops_the_reader(tmp_path, monkeypatch, change):
-    assert nav.toc_scorable(nav.Response("selective", _VALID_TOC, 1, 1), 20)
+    assert nav.toc_scorable(nav.Response("selective", _VALID_TOC, 1, 1), len(_TOC_SOURCE))
     bad = nav.Response("selective", {**_VALID_TOC, **change}, 1, 1)
     assert not nav.toc_scorable(bad, len(_TOC_SOURCE))
 
@@ -449,16 +465,21 @@ async def test_each_unscorable_condition_stops_the_reader(tmp_path, monkeypatch,
     continued = []
     monkeypatch.setattr(nav, "first_call", fake_first)
     monkeypatch.setattr(nav, "continuation", lambda call: continued.append(call))
-    for chooser in (nav.doc_order_chooser, nav.oracle_chooser((12, 15))):
+    for i, chooser in enumerate((nav.doc_order_chooser, nav.oracle_chooser((80, 85)))):
         steps = await nav.run_reader(
-            _dir(tmp_path, f"r{len(continued)}{id(chooser)}"),
-            ARMS["S"],
-            "raw",
-            _TOC_SOURCE,
-            chooser,
+            _dir(tmp_path, f"r{i}"), ARMS["S"], "raw", _TOC_SOURCE, chooser
         )
         assert len(steps) == 1 and steps[0].scorable is False and steps[0].ranges == ()
     assert continued == []
+
+
+def _hybrid(head_len: int, entries: list) -> dict:
+    return {
+        **_VALID_TOC,
+        "head": _TOC_SOURCE[:head_len],
+        "source_offset": head_len,
+        "entries": entries,
+    }
 
 
 @pytest.mark.parametrize(
@@ -466,21 +487,13 @@ async def test_each_unscorable_condition_stops_the_reader(tmp_path, monkeypatch,
     [
         nav.Response(
             "selection",
-            {"chunks": [{"key": "a", "start": 0, "end": 4, "content": "abcX"}]},
+            {"chunks": [{"key": "a", "start": 0, "end": 4, "content": "# AX"}]},
             1,
             1,
         ),
         nav.Response(
             "hybrid",
-            {
-                **_VALID_TOC,
-                "head": "abcX",
-                "source_offset": 4,
-                "entries": [
-                    {"key": "a", "preview": "efgh", "inline": False, "start": 4, "end": 10},
-                    _VALID_TOC["entries"][1],
-                ],
-            },
+            {**_hybrid(_ALPHA_END, [_entry("Beta", True, _ALPHA_END)]), "head": "#" * _ALPHA_END},
             1,
             1,
         ),
@@ -490,7 +503,10 @@ async def test_each_unscorable_condition_stops_the_reader(tmp_path, monkeypatch,
                 **_VALID_TOC,
                 "entries": [
                     _VALID_TOC["entries"][0],
-                    {**_VALID_TOC["entries"][1], "preview": "klmnopqrsX"},
+                    {
+                        **_VALID_TOC["entries"][1],
+                        "preview": "X" + _VALID_TOC["entries"][1]["preview"][1:],
+                    },
                 ],
             },
             1,
@@ -521,28 +537,87 @@ def _fixed(payload):
 @pytest.mark.parametrize(
     "entries",
     [
-        # First entry's end shortened: still in bounds, preview still matches.
-        [{**_VALID_TOC["entries"][0], "end": 5}, _VALID_TOC["entries"][1]],
-        # Sections that do not start at the beginning of the source.
-        [{**_VALID_TOC["entries"][0], "start": 1, "preview": "bcde"}, _VALID_TOC["entries"][1]],
-        # Duplicate keys.
-        [_VALID_TOC["entries"][0], {**_VALID_TOC["entries"][1], "key": "a"}],
-        # An empty preview verifies nothing about its start.
-        [{**_VALID_TOC["entries"][0], "preview": ""}, _VALID_TOC["entries"][1]],
+        # Alpha's end shortened: still in bounds, its preview still matches.
+        [{**_VALID_TOC["entries"][0], "end": 40}, _VALID_TOC["entries"][1]],
+        # Alpha shifted one character, with a preview that matches there.
+        [
+            {
+                **_VALID_TOC["entries"][0],
+                "start": 1,
+                "preview": _TOC_SOURCE[1:21].replace("\n", " "),
+            },
+            _VALID_TOC["entries"][1],
+        ],
+        # A key the parser does not produce.
+        [_VALID_TOC["entries"][0], {**_VALID_TOC["entries"][1], "key": "Gamma"}],
+        # A section missing from the TOC.
+        [_VALID_TOC["entries"][0]],
+        # A repeated entry: as a mapping it equals the parser's sections.
+        [_VALID_TOC["entries"][0], *_VALID_TOC["entries"]],
     ],
-    ids=["short-end", "offset-origin", "duplicate-key", "empty-preview"],
+    ids=["short-end", "shifted-start", "foreign-key", "missing-section", "repeated-entry"],
 )
-def test_toc_endpoints_must_tile_the_source(entries):
-    nav.validate(nav.Response("selective", _VALID_TOC, 1, 1), _TOC_SOURCE)
+def test_toc_entries_must_be_the_parsers_sections(entries):
     with pytest.raises(nav.NavMismatch):
         nav.validate(
             nav.Response("selective", {**_VALID_TOC, "entries": entries}, 1, 1), _TOC_SOURCE
         )
 
 
-async def test_the_oracle_uses_derived_extents_not_the_response_end(tmp_path):
-    # Real corpus document: every entry's own end equals the derived extent, so
-    # corrupting one must stop the run rather than steer the oracle.
+def test_an_empty_preview_is_accepted_when_the_section_is_right():
+    entries = [{**_VALID_TOC["entries"][0], "preview": ""}, _VALID_TOC["entries"][1]]
+    resp = nav.Response("selective", {**_VALID_TOC, "entries": entries}, 1, 1)
+    nav.validate(resp, _TOC_SOURCE)
+    assert (0, 0) in [(s, e) for s, e in nav.delivered_ranges(resp, len(_TOC_SOURCE))]
+
+
+def test_a_whitespace_gap_after_the_hybrid_head_is_accepted():
+    # The parser drops a whitespace-only preamble, so the first tail section
+    # starts after the head ends.
+    source = _TOC_SOURCE.replace("\n\n# Beta", "\n\n\n# Beta")
+    head_len = source.index("\n\n\n") + 1
+    ((key, (s, e)),) = nav.expected_sections(source, head_len).items()
+    assert s > head_len
+    payload = {
+        **_VALID_TOC,
+        "head": source[:head_len],
+        "source_offset": head_len,
+        "entries": [{"key": key, "inline": True, "start": s, "end": e, "preview": source[s:e]}],
+    }
+    nav.validate(nav.Response("hybrid", payload, 1, 1), source)
+
+
+async def test_production_fit_toc_can_empty_previews_and_validation_accepts_it(tmp_path):
+    from memtomem_stm.proxy.delivery import delivery_size, fit_toc
+
+    raw, _ = control_doc()
+    source = await _source(tmp_path, raw)
+    mgr, session, store = nav.make_nav_manager(_dir(tmp_path, "s"), ARMS["S"])
+    try:
+        session.call_tool.return_value = nav.make_tool_result(raw)
+        result = nav.to_call_tool_result(await mgr.call_tool("fake", "doc", {}))
+    finally:
+        store.close()
+    value = json.loads(result.content[0].text)
+    value = {"stm": value["stm"]} if "result" not in value else value
+    envelope = value["stm"]
+    emptied = {
+        **envelope,
+        "payload": {
+            **envelope["payload"],
+            "entries": [
+                e if e.get("inline") else {**e, "preview": ""}
+                for e in envelope["payload"]["entries"]
+            ],
+        },
+    }
+    shrunk = fit_toc(envelope, delivery_size(emptied, owned=False), owned=False)
+    previews = [e["preview"] for e in shrunk["payload"]["entries"] if not e.get("inline")]
+    assert previews and all(p == "" for p in previews)
+    nav.validate(nav.Response("selective", shrunk["payload"], 1, 1), source)
+
+
+async def test_a_corrupted_end_on_a_real_toc_stops_the_run(tmp_path):
     doc = nav.load_corpus()[0]
     source = await nav.read_cleaned(_dir(tmp_path, "c"), doc.raw)
     mgr, session, store = nav.make_nav_manager(_dir(tmp_path, "s"), ARMS["S"])
@@ -550,8 +625,7 @@ async def test_the_oracle_uses_derived_extents_not_the_response_end(tmp_path):
         first = await nav.first_call(mgr, session, doc.raw)
     finally:
         store.close()
-    extents = nav.toc_extents(first, len(source))
-    assert all(extents[e["key"]] == (e["start"], e["end"]) for e in first.payload["entries"])
+    nav.validate(first, source)
     entries = [dict(e) for e in first.payload["entries"]]
     entries[0]["end"] = entries[0]["start"] + 80
     with pytest.raises(nav.NavMismatch):
@@ -562,12 +636,22 @@ def test_duplicate_documents_and_probes_are_rejected():
     doc = nav.load_corpus()[0]
     assert nav.duplicate_problems([doc]) == []
     problems = nav.duplicate_problems([doc] * 5)
-    for label in ("document name", "raw snapshot", "cleaned source", "probe id"):
+    for label in ("document name", "raw snapshot", "cleaned source", "probe id", "evidence span"):
         assert any(p.startswith(f"repeated {label}") for p in problems), label
     renamed = nav.NavDoc("other", doc.raw, doc.meta, ())
     assert nav.duplicate_problems([doc, renamed]) == [
         f"repeated raw snapshot: {doc.meta['raw_sha256']}",
         f"repeated cleaned source: {doc.meta['cleaned_sha256']}",
+    ]
+    # The same evidence under new probe ids is still the same observation.
+    first = doc.probes[0]
+    relabelled = tuple(
+        nav.Probe(f"{first.id}-copy{i}", first.start, first.end, first.span_sha256, first.question)
+        for i in range(2)
+    )
+    copied = nav.NavDoc(doc.name, doc.raw, doc.meta, doc.probes + relabelled)
+    assert nav.duplicate_problems([copied]) == [
+        f"repeated evidence span: {doc.meta['cleaned_sha256']}:{first.start}:{first.end}"
     ]
 
 
