@@ -11,6 +11,8 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.3] — 2026-12-19
+
 ### Upgrade notes
 
 - **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
@@ -22,23 +24,27 @@ changes inline only. See the deprecation policy in
   checked against the next argument.** A call whose free-text argument has a
   label such as `password` in the text the cut leaves out, right before the
   next argument's value, is now skipped as `sensitive_query` instead of
-  sending that value to the LTM.
+  sending that value to the LTM (#1802).
 - **`mms eject` tells a boolean from a number.** A host entry that differs
   from the captured original only in holding `true` for `1`, `false` for `0`,
   or the reverse, no longer counts as identical, so an eject that removed the
   STM entry now exits 1 and keeps it. When the two entries name
   the same server, `--accept-schema-loss` removes the STM entry anyway. When
-  either has no command or URL, `--force` writes the captured value.
+  either has no command or URL, `--force` writes the captured value (#1798).
 - **`mms stats` counts the surfacing-feedback database the environment names
   under a broken proxy environment.** With a rejected bare
   `MEMTOMEM_STM_PROXY` block or another invalid `MEMTOMEM_STM_PROXY*`
   variable, the Surfacing block now reads
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` instead of
-  `~/.memtomem/stm_feedback.db`, so its path and counts can change.
+  `~/.memtomem/stm_feedback.db`, so its path and counts can change (#1800).
 - **A surfacing call over the dropped-label check's budget is logged at
   DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
   daemon log one more line for such a call; an in-process hook call does not.
   It is still counted as `no_query` (#1808).
+- **`mms host status --help` and `mms host sync --help` read differently.**
+  Only their text changes: status defines its five drift states, and sync
+  lists its read-only and mutating states as lists. Neither command behaves
+  differently (#1801).
 
 ### Added
 
@@ -88,7 +94,7 @@ changes inline only. See the deprecation policy in
   scanned alone and the query only after the cut, so neither saw the pair, and
   the value was sent to the LTM. Each value the cut shortens is now also
   scanned whole together with the next part of the query that has text in it
-  (issue #1763).
+  (#1802, #1807, issue #1763).
   **Behavior change**: such a call is refused with the `sensitive_query` skip,
   recording the digest and token count of that scanned text. A value the cut
   drops is never joined to a label before it: this check reads only the text
@@ -102,7 +108,7 @@ changes inline only. See the deprecation policy in
   `prefix` was checked under the new name, so a client whose listing gave the
   old name a constrained schema could receive the rewritten value. A call
   whose connection was replaced before its response was assembled now keeps
-  the upstream value (issue #1766).
+  the upstream value (#1799, issue #1766).
 - `mms eject` compares the host entry with the captured original as JSON
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way
@@ -117,7 +123,8 @@ changes inline only. See the deprecation policy in
   `MEMTOMEM_STM_SURFACING__FEEDBACK_DB_PATH` names when the settings build fails
   on a `MEMTOMEM_STM_PROXY*` variable, a rejected bare `MEMTOMEM_STM_PROXY`
   block included. It fell back to the default database, so a run reported as
-  `env_rejected` could count another database's surfacing rows (issue #1637).
+  `env_rejected` could count another database's surfacing rows
+  (#1800, issue #1637).
   **Behavior change**: under such an environment the Surfacing block's path
   and counts come from the configured database. The default one is still read
   when the settings cannot be built even without the proxy variables (an
