@@ -16,7 +16,8 @@ changes inline only. See the deprecation policy in
 - **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
   as a `_trace_id` argument.** Read it from `_meta["com.memtomem/trace_id"]`.
   A `_trace_id` argument the client sends now reaches the upstream unchanged,
-  and the response cache is emptied once on its first open after the upgrade.
+  and the response cache is emptied once on its first open after the upgrade
+  (#1814).
 - **A credential label the surfacing query's first-sentence cut drops is
   checked against the next argument.** A call whose free-text argument has a
   label such as `password` in the text the cut leaves out, right before the
@@ -71,7 +72,7 @@ changes inline only. See the deprecation policy in
   argument`). The trace id now travels in the request `_meta`, under
   `com.memtomem/trace_id`, on upstream calls and on the surfacing client's LTM
   calls alike; STM adds no trace metadata to a call that has no trace id
-  (issue #1813).
+  (#1814, issue #1813).
   **Behavior change**: an upstream or LTM server that read the `_trace_id`
   argument no longer receives it and must read the `_meta` key instead. A
   `_trace_id` argument the client sends is forwarded as sent; before, STM

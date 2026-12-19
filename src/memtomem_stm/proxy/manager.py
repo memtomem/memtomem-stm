@@ -6781,7 +6781,8 @@ class ProxyManager:
         metric, marks the exception via ``_mark_recorded`` (so the outer
         ``call_tool`` does not double-record), best-effort reconnects, and re-raises.
         ``upstream_args`` are sent as the tool's arguments, exactly as given; the
-        caller passes the trace-free ones. ``trace_id`` travels in the request
+        caller passes them without STM's injected ``_trace_id`` (a client's own
+        ``_trace_id`` stays). ``trace_id`` travels in the request
         ``_meta`` (``utils/trace_meta.py``), never as an argument: an upstream that
         validates arguments strictly rejects any key its schema does not declare
         (#1813).
