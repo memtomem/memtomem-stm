@@ -1388,7 +1388,13 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
         checks["follow_up"] = {"ok": None}
         return {"ok": False, "checks": checks}, None
     record = _Record(*row)
-    checks["trial_record"] = {"ok": True}
+    # the ranges freeze() enforces; a record outside them cannot gate anything
+    checks["trial_record"] = {
+        "ok": record.target_count > 0
+        and record.n > 0
+        and record.t > 0
+        and 0 < record.holdout_rate <= 0.5
+    }
     pin = db.execute("SELECT value FROM meta WHERE name = 'key_fingerprint'").fetchone()
     live = key_fingerprint(key)
     checks["key"] = {
@@ -1716,34 +1722,15 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _inconsistent(report: dict[str, Any], fresh: dict[str, Any]) -> list[str]:
-    """Counts outside ``derived`` that the export also fixes must agree with it."""
-    bad: list[str] = []
-    totals = fresh["estimates"]["y1"]["totals"]
-    try:
-        target = report["preflight"]["target"]["analysable_rows"]
-        if target != sum(fresh["rows"].values()):
-            bad.append("preflight.target.analysable_rows")
-        memory = report["integrity"]["memory_rows"]
-        for arm in ARMS:
-            if (
-                sum(memory["missing"][reason][arm] for reason in memory["missing"])
-                != totals[arm]["missing"]
-            ):
-                bad.append(f"integrity.memory_rows.missing.{arm}")
-            seen = memory["reexposed"]["true"][arm] + memory["reexposed"]["false"][arm]
-            if seen != totals[arm]["n"] - totals[arm]["missing"]:
-                bad.append(f"integrity.memory_rows.reexposed.{arm}")
-    except (KeyError, TypeError):
-        bad.append("report structure")
-    return bad
-
-
 def replay(analysis_path: Path) -> dict[str, Any]:
     """Recompute the report's ``derived`` block from the export and the report's seed.
 
     Every number the export determines lives in that one block, so the whole
-    block must come back identical — no field-by-field allowlist to fall behind.
+    block must come back identical. This proves the export carries the result
+    before the trial database is deleted; it does not vouch for the report's
+    other sections, which the export cannot reconstruct (strata need stream
+    kinds, integrity counts need the transcripts). Their agreement with the
+    block is a property of :func:`_report`, pinned by its tests.
     """
     try:
         doc = json.loads(
@@ -1779,9 +1766,6 @@ def replay(analysis_path: Path) -> dict[str, Any]:
             != json.dumps(stored.get(k, "<absent>"), sort_keys=True)
         )
         raise TrialError("the export does not reproduce the report: " + ", ".join(differ))
-    inconsistent = _inconsistent(report, fresh)
-    if inconsistent:
-        raise TrialError("the report contradicts its export: " + ", ".join(inconsistent))
     notes = []
     if report.get("python") != platform.python_version():
         notes.append("replayed under a different Python version than the report's")
