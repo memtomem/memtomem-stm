@@ -76,6 +76,14 @@ class NavMismatch(AssertionError):
     """A delivered range does not point at the text the bench scores against."""
 
 
+class NotProgressive(NavMismatch):
+    """The first response was not progressive, so there is no read-through.
+
+    A document whose cleaned text fits the budget comes back whole; callers
+    that only need to skip short documents catch this one case.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Manager and calls
 # ---------------------------------------------------------------------------
@@ -646,7 +654,7 @@ async def read_cleaned(tmp_path: Path, raw: str) -> str:
     try:
         resp = await first_call(mgr, session, raw)
         if resp.kind != "progressive":
-            raise NavMismatch(f"expected progressive, got {resp.kind}")
+            raise NotProgressive(f"expected progressive, got {resp.kind}")
         if resp.payload.get("offset") != 0:
             raise NavMismatch("progressive read-through did not start at offset 0")
         parts = [resp.payload["content"]]
@@ -718,7 +726,9 @@ def oracle_failure(steps: Sequence[Step], outcome: Outcome) -> str | None:
     if steps[0].scorable is False:
         return "unscorable_toc"
     if steps[0].kind == "progressive":
-        return "call_cap" if len(steps) >= CALL_CAP else "interrupted"
+        if any(s.error_code for s in steps) or len(steps) < CALL_CAP:
+            return "interrupted"
+        return "call_cap"
     return "not_selectable"
 
 

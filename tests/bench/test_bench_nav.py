@@ -219,6 +219,26 @@ async def test_oracle_reaches_every_control_span_and_p_cannot_reach_section_11(t
             assert outcome.calls_made == outcome.calls_to_reach
 
 
+@pytest.mark.parametrize(
+    ("kinds", "errors", "expected"),
+    [
+        (["progressive"] * 3, [None, None, None], "call_cap"),
+        (
+            ["progressive", "progressive", "error"],
+            [None, None, "missing_or_expired"],
+            "interrupted",
+        ),
+        (["progressive", "progressive"], [None, None], "interrupted"),
+    ],
+)
+def test_oracle_failure_on_a_progressive_sequence(kinds, errors, expected):
+    steps = [
+        Step(kind=k, text_chars=10, serialized_chars=10, ranges=(), error_code=e)
+        for k, e in zip(kinds, errors, strict=True)
+    ]
+    assert nav.oracle_failure(steps, score(steps, (0, 1))) == expected
+
+
 def test_oracle_requests_nothing_when_the_first_response_covers_the_span():
     entries = [{"key": "A", "start": 0, "end": 100}, {"key": "B", "start": 100, "end": 200}]
     assert nav.oracle_chooser((10, 20))(entries, [(0, 50)]) == []
@@ -1025,6 +1045,13 @@ def test_eligibility_markdown_edge_cases():
     )
     got = _eligible(text)
     assert got == [prose, prose.replace("ordinary", "closing")]
+
+
+async def test_a_document_served_whole_is_skipped_not_an_error():
+    from bench.fixtures._generators.nav import clip
+
+    raw = "# Short\n\nA document small enough to be served whole."
+    assert await clip(raw) == (raw, None)
 
 
 def test_h2_inside_a_fence_is_not_a_clip_point():

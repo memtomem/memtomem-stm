@@ -33,6 +33,7 @@ from ...bench_qa.nav import (
     CLEANED_MAX,
     CLEANED_MIN,
     FIXTURE_DIR,
+    NotProgressive,
     SPAN_MAX,
     SPAN_MIN,
     SPANS_PER_DOC,
@@ -56,9 +57,13 @@ _SETEXT = re.compile(r"^ {0,3}(=+|-+)\s*$")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$")
 
 
-async def _cleaned(raw: str) -> str:
+async def _cleaned(raw: str) -> str | None:
+    """The served cleaned text, or None when it fits the budget whole (too short)."""
     with tempfile.TemporaryDirectory() as tmp:
-        return await read_cleaned(Path(tmp), raw)
+        try:
+            return await read_cleaned(Path(tmp), raw)
+        except NotProgressive:
+            return None
 
 
 def _lines(text: str) -> list[tuple[int, str, bool]]:
@@ -88,15 +93,19 @@ def h2_offsets(text: str) -> list[int]:
     return [pos for pos, line, code in _lines(text) if not code and line.startswith("## ")]
 
 
-async def clip(raw: str) -> tuple[str, str]:
-    """``(raw, cleaned)``, clipped at an ``## `` heading if the cleaned text is too long."""
+async def clip(raw: str) -> tuple[str, str | None]:
+    """``(raw, cleaned)``, clipped at an ``## `` heading if the cleaned text is too long.
+
+    ``cleaned`` is None when the text is short enough to be served whole, which
+    is always below ``CLEANED_MIN``.
+    """
     cleaned = await _cleaned(raw)
-    if len(cleaned) <= CLEANED_MAX:
+    if cleaned is None or len(cleaned) <= CLEANED_MAX:
         return raw, cleaned
     for offset in reversed(h2_offsets(raw)):
         head = raw[:offset]
         cleaned = await _cleaned(head)
-        if len(cleaned) <= CLEANED_MAX:
+        if cleaned is None or len(cleaned) <= CLEANED_MAX:
             return head, cleaned
     raise ValueError("no heading keeps the document under the limit")
 
@@ -166,8 +175,9 @@ async def build(existing: dict[str, Any] | None) -> dict[str, Any]:
     for name, rel in SOURCES.items():
         raw_full = (REPO / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
         raw, cleaned = await clip(raw_full)
-        if len(cleaned) < CLEANED_MIN:
-            print(f"skip {name}: cleaned {len(cleaned)} < {CLEANED_MIN}")
+        if cleaned is None or len(cleaned) < CLEANED_MIN:
+            size = "served whole" if cleaned is None else f"cleaned {len(cleaned)}"
+            print(f"skip {name}: {size} < {CLEANED_MIN}")
             continue
         probes = []
         for k, (start, end) in enumerate(draw_spans(name, cleaned), 1):
