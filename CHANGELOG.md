@@ -15,6 +15,11 @@ changes inline only. See the deprecation policy in
 
 ### Upgrade notes
 
+- **Restart the hook daemon and your MCP hosts after upgrading.** A daemon
+  started by 0.8.2 speaks the same protocol (v9), so an upgraded `mms hook`
+  keeps using it, and a running MCP server keeps the old code until its host
+  restarts it. Until then the #1802, #1808 and #1814 changes below do not
+  apply: run `mms daemon restart` and restart each host.
 - **Upstreams and the LTM receive STM's trace id in the request `_meta`, not
   as a `_trace_id` argument.** Read it from `_meta["com.memtomem/trace_id"]`.
   A `_trace_id` argument the client sends now reaches the upstream unchanged,
@@ -41,20 +46,21 @@ changes inline only. See the deprecation policy in
   DEBUG.** At `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and the hook
   daemon log one more line for such a call; an in-process hook call does not.
   Such a call yields no query, counted as `no_query` like a call whose
-  arguments give none (#1802, #1808).
+  arguments give none (#1802, #1807, #1808).
 - **`mms host status --help` and `mms host sync --help` read differently.**
   Only their text changes: status defines its five drift states, and sync
   lists its read-only and mutating states as lists. Neither command behaves
   differently (#1801).
 - **`mms stats` prints a `surfacing added` line under the hook figure.** The
   MCP server, `mms tune` and `mms hook` add a `surfacing_added_chars` column
-  to `proxy_metrics` the next time they open it, and `--json` gains
-  `hook_surfacing` in each compression summary (`null` under `--all-time`)
-  (#1809).
-- **A tool call whose upstream connection is replaced mid-call keeps the
-  upstream value in `structuredContent.result`.** The text block is still
-  compressed; the SDK text copy is no longer rewritten for such a call, even
-  when the server keeps its `prefix` (#1799).
+  to `proxy_metrics` the next time they open it; `--json` gains
+  `hook_surfacing` in each compression summary, and `--help` says why
+  `--all-time` leaves the line out (#1809).
+- **A tool call in flight across an internal stop and start of its server
+  keeps the upstream value in `structuredContent.result`.** The text block is
+  still compressed; the SDK text copy is not rewritten for such a call, even
+  when the server keeps its `prefix`. A reconnect is not such a replacement
+  (#1799).
 
 ### Added
 
@@ -67,9 +73,10 @@ changes inline only. See the deprecation policy in
   **Behavior change**: at `MEMTOMEM_STM_LOG_LEVEL=DEBUG` the proxy server and
   the hook daemon log one line for such a call. A hook call that runs in
   process (`--no-daemon`, `hook.use_daemon` false with no daemon flag, or the
-  `cold` fallback) prints nothing below WARNING, so it logs nothing here. Skip
-  labels, `stm_admin(action="surfacing_stats")` and the opportunity log are
-  unchanged.
+  `cold` fallback) prints nothing below WARNING, so it logs nothing here. No
+  skip label is added, and `stm_admin(action="surfacing_stats")` and the
+  opportunity log keep their format; the counts change only through the
+  budget itself (#1802).
 - `mms stats` shows what surfacing added to native-tool (hook) calls beside
   what hook compression saved on them: a `surfacing added` line under the hook
   figure, with the net over the calls that recorded it. `mms hook` now stores
@@ -80,9 +87,12 @@ changes inline only. See the deprecation policy in
   retained rows only: the line is left out under `--all-time`. `--json`
   carries it as `hook_surfacing` in each compression summary (#1809).
   **Behavior change**: the first time the MCP server, `mms tune` or `mms hook`
-  opens `proxy_metrics` it adds the `surfacing_added_chars` column; `mms stats`
-  prints one more line under the hook figure when retained hook rows record
-  it, and `--json` gains `hook_surfacing` (`null` under `--all-time`).
+  opens `proxy_metrics` it adds the `surfacing_added_chars` column. Once the
+  file has it, `mms stats` prints one more line under the hook figure when
+  there are retained hook rows (`surfacing added: not recorded on …` when
+  none of them recorded it), `--json` gains `hook_surfacing` (`null` under
+  `--all-time` or without the column), and `mms stats --help` says why
+  `--all-time` leaves the line out.
 
 ### Fixed
 
@@ -116,8 +126,9 @@ changes inline only. See the deprecation policy in
   check is budgeted: when it would read more than twice the characters it is
   built from, the call yields no query (`no_query`) before any of that text is
   scanned. A shortened value with no sent part after it is not scanned again,
-  since every argument was already scanned whole, and adds nothing to that
-  budget. Over 271,566 recorded tool calls no call reached that budget.
+  since every argument was already scanned whole: it adds no scan cost to the
+  budget, though its length still counts toward what the check may read. Over
+  271,566 recorded tool calls no call reached that budget.
 - The SDK text copy of a tool result (`structuredContent: {"result": …}`) is
   checked under the name and connection the call was dispatched on. A call in
   flight across an internal stop and start that gave its server another
@@ -125,9 +136,11 @@ changes inline only. See the deprecation policy in
   old name a constrained schema could receive the rewritten value. A call
   whose connection was replaced before its response was assembled now keeps
   the upstream value (#1799, issue #1766).
-  **Behavior change**: such a call's `structuredContent.result` holds the
-  upstream value instead of the compressed text, whether or not the server's
-  `prefix` changed; its text block is compressed as before.
+  **Behavior change**: when an internal stop and start replaced the call's
+  connection, its `structuredContent.result` holds the upstream value instead
+  of the compressed text, whether or not the server's `prefix` changed; its
+  text block is compressed as before. A reconnect keeps the same connection
+  and does not change this.
 - `mms eject` compares the host entry with the captured original as JSON
   values, at any depth. It used Python equality, where `1` and `true`, and
   `0` and `false`, are equal, so a host entry that differed only that way
