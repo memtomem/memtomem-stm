@@ -306,6 +306,7 @@ def _populate_forbidden(env: dict[str, Path]) -> None:
         "DELETE FROM trial_record",
         "UPDATE coverage SET ended_at = 9e12 WHERE ended_at < 2691200",
         "UPDATE coverage SET stats_retention_days = 1",
+        "UPDATE trial_record SET target_count = 0",
     ],
 )
 def test_a_refusal_reads_no_arm_and_no_outcome(
@@ -394,10 +395,42 @@ def analysed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
     return env
 
 
+def _assert_report_consistent(report: dict[str, Any]) -> None:
+    """Every report count the export also fixes agrees with the ``derived`` block.
+
+    Replay checks only that block; this is what keeps the rest of the report
+    from contradicting it.
+    """
+    block = report["derived"]
+    for metric in ("y1", "y2"):
+        totals = block["estimates"][metric]["totals"]
+        for arm in ("shown", "withheld"):
+            for field in ("n", "success", "missing"):
+                strata = sum(
+                    report["strata"][k][metric]["totals"][arm][field] for k in report["strata"]
+                )
+                assert strata == totals[arm][field], (metric, arm, field)
+    memory = report["integrity"]["memory_rows"]
+    for arm in ("shown", "withheld"):
+        y1, y2 = block["estimates"]["y1"]["totals"][arm], block["estimates"]["y2"]["totals"][arm]
+        assert y1["missing"] == y2["missing"] == sum(m[arm] for m in memory["missing"].values())
+        assert memory["reexposed"]["true"][arm] + memory["reexposed"]["false"][arm] == (
+            y1["n"] - y1["missing"]
+        )
+        assert block["rows"][arm] == y1["n"]
+    assert memory["crossover_withheld"] == memory["reexposed"]["true"]["withheld"]
+    if "target" in report["preflight"]:
+        assert report["preflight"]["target"]["analysable_rows"] == sum(block["rows"].values())
+
+
 def test_analyze_returns_a_report_and_an_aggregate_only_export(analysed: dict[str, Path]) -> None:
     doc = json.loads(analysed["analysis"].read_text())
     assert set(doc) == {"report", "export"}
     block = doc["report"]["derived"]
+    _assert_report_consistent(doc["report"])
+    with closing(sqlite3.connect(analysed["trial"])) as db:
+        digest = db.execute("SELECT stoplist_sha256 FROM trial_record").fetchone()[0]
+    assert doc["report"]["seed"] == int(digest[:16], 16)
     assert block["rows"] == {"shown": 1, "withheld": 1}
     # shown at toolu_A: the next call reads the note (Y1) and the later text reuses it (Y2);
     # withheld at toolu_B: nothing after it opens the note, the same later text reuses it
@@ -495,7 +528,7 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
         for i in range(k)
     ]
     outcomes = (
-        _o("e1", "e1-m0", "shown", stale_entry=True, window_len=3),
+        _o("e1", "e1-m0", "shown", stale_entry=True, window_len=3, reexposed=True),
         _o("e1", "e1-m1", "shown", stale_entry=True, window_len=3),
         _o("e2", "e2-m0", "withheld", reexposed=True),
         _o("e3", "e3-m0", "withheld", y1=True),
@@ -520,6 +553,7 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
         [(1, START, START + 1, 90, 30), (2, START + 40 * DAY, START + 40 * DAY + 1, 90, 30)],
     )
     integ = report["integrity"]
+    _assert_report_consistent(report)
     assert integ["windows"]["stale_entry"] == {"shown": 1, "withheld": 0}  # e1 once, not per memory
     assert integ["windows"]["short"] == {"shown": 1, "withheld": 0}
     assert integ["windows"]["observed"] == {"shown": 1, "withheld": 2}
@@ -604,20 +638,6 @@ def _derived(d: dict[str, Any]) -> dict[str, Any]:
         (lambda d: d["report"].update(schema=2), "not an analysis report"),
         (lambda d: d["report"].update(schema=True), "not an analysis report"),
         (lambda d: d["report"].update(schema=1.0), "not an analysis report"),
-        (
-            lambda d: d["report"]["preflight"]["target"].update(analysable_rows=999),
-            "preflight.target.analysable_rows",
-        ),
-        (
-            lambda d: d["report"]["integrity"]["memory_rows"]["missing"]["no_ledger"].update(
-                withheld=9
-            ),
-            "missing.withheld",
-        ),
-        (
-            lambda d: d["report"]["integrity"]["memory_rows"]["reexposed"]["false"].update(shown=9),
-            "reexposed.shown",
-        ),
         (lambda d: d["report"].pop("derived"), "not an analysis report"),
         (lambda d: d["report"].update(bootstrap_reps=0), "replicate count"),
         (lambda d: d["report"].update(seed=True), "seed"),
@@ -711,7 +731,9 @@ def test_replay_rejects_duplicate_keys(analysed: dict[str, Path]) -> None:
 def test_replay_uses_the_report_seed(tmp_path: Path) -> None:
     def row(i: int, arm: str) -> StreamCounts:
         n, missing = 3 + (i * 5 + len(arm)) % 7, i % 2
-        return StreamCounts(i, arm, n, (i * 7 + len(arm)) % (n - missing + 1), missing, 0, 0)  # type: ignore[arg-type]
+        success = (i * 7 + len(arm)) % (n - missing + 1)
+        # an outcome is missing for Y1 and Y2 together (``resolve`` sets both or neither)
+        return StreamCounts(i, arm, n, success, missing, 0, missing)  # type: ignore[arg-type]
 
     rows = tuple(row(i, arm) for i in range(12) for arm in ("shown", "withheld"))
     seed = 11
@@ -720,17 +742,6 @@ def test_replay_uses_the_report_seed(tmp_path: Path) -> None:
         derived(rows, seed + 1)["estimates"]["y1"]["ci"]
         != report["derived"]["estimates"]["y1"]["ci"]
     )
-    report["preflight"] = {"target": {"analysable_rows": sum(r.n for r in rows)}}
-    totals = report["derived"]["estimates"]["y1"]["totals"]
-    report["integrity"] = {
-        "memory_rows": {
-            "missing": {"no_ledger": {a: totals[a]["missing"] for a in ("shown", "withheld")}},
-            "reexposed": {
-                "true": {"shown": 0, "withheld": 0},
-                "false": {a: totals[a]["n"] - totals[a]["missing"] for a in ("shown", "withheld")},
-            },
-        }
-    }
     path = tmp_path / "a.json"
     path.write_text(json.dumps({"report": report, "export": export_document(rows)}))
     assert st.replay(path)["ok"] is True
@@ -752,3 +763,41 @@ def test_non_binary_eligibility_refuses_before_any_outcome_read(
     with pytest.raises(st.TrialError, match="eligibility"):
         st.analyze(env["trial"], env["feedback"])
     assert set(log) <= PREFLIGHT_READABLE
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE trial_record SET target_count = 0",
+        "UPDATE trial_record SET n = 0",
+        "UPDATE trial_record SET t = 0",
+        "UPDATE trial_record SET holdout_rate = 0.9",
+        "UPDATE trial_record SET holdout_rate = 0",
+    ],
+)
+def test_a_record_outside_the_frozen_ranges_fails(env: dict[str, Path], damage: str) -> None:
+    _ready(env)
+    _sql(env, damage)
+    assert "trial_record" in _failed(_pre(env))
+
+
+def test_the_analysis_reads_one_snapshot(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(sqlite3.connect(env["trial"])) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    _ready(env)
+    real = st._preflight
+    landed: list[bool] = []
+
+    def then_write(*args: Any) -> Any:
+        out = real(*args)
+        # a writer commits between the preflight and the outcome reads
+        _assign(env, "late", FROZEN + 30, arm="withheld")
+        landed.append(True)
+        return out
+
+    monkeypatch.setattr(st, "_preflight", then_write)
+    doc = st.analyze(env["trial"], env["feedback"])
+    assert landed
+    assert doc["report"]["derived"]["rows"] == {"shown": 1, "withheld": 1}  # "late" is not in it
