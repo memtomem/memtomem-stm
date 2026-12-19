@@ -426,6 +426,28 @@ def _assert_report_consistent(report: dict[str, Any]) -> None:
     assert report["preflight"]["target"]["analysable_rows"] == sum(block["rows"].values())
 
 
+def test_analyze_reports_rows_in_a_halted_stream_and_filters_none(
+    analysed: dict[str, Path],
+) -> None:
+    before = json.loads(analysed["analysis"].read_text())["report"]
+    assert before["integrity"]["halted_streams"] == {
+        "streams": 0,
+        "rows": {"shown": 0, "withheld": 0},
+        "observed_rows": {"shown": 0, "withheld": 0},
+    }
+    _sql(analysed, "UPDATE streams SET halted = 1")
+    with closing(sqlite3.connect(analysed["trial"])) as db:
+        (streams,) = db.execute("SELECT COUNT(*) FROM streams").fetchone()
+    assert streams >= 1
+    after = st.analyze(analysed["trial"], analysed["feedback"])["report"]
+    assert after["integrity"]["halted_streams"] == {
+        "streams": streams,
+        "rows": {"shown": 1, "withheld": 1},
+        "observed_rows": {"shown": 1, "withheld": 1},
+    }
+    assert after["derived"] == before["derived"]
+
+
 def test_analyze_returns_a_report_and_an_aggregate_only_export(analysed: dict[str, Path]) -> None:
     doc = json.loads(analysed["analysis"].read_text())
     assert set(doc) == {"report", "export"}
@@ -565,6 +587,7 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
         ledger,
         frozenset(),
         {"s1": False, "s2": True},
+        frozenset({"s1", "s3", "nowhere"}),  # "nowhere" holds no assignment
         opportunities,
         [(1, START, START + 1, 90, 30), (2, START + 40 * DAY, START + 40 * DAY + 1, 90, 30)],
     )
@@ -606,6 +629,13 @@ def test_integrity_counts_events_once_and_groups_before_the_mask(
     # a gap longer than the transcript clock is reported and changes no population
     assert integ["coverage"]["transcript_gap"]["breaches"] == 1
     assert report["population"]["retention_gap_excluded_rows"] == 0
+    # halted streams are counted, not filtered: s1 holds e1 (2 rows) and e2, s3 holds
+    # e5, whose row is missing (no_ledger), so it is a row but not an observed one
+    assert integ["halted_streams"] == {
+        "streams": 3,
+        "rows": {"shown": 3, "withheld": 1},
+        "observed_rows": {"shown": 2, "withheld": 1},
+    }
     conc = report["derived"]["concentration"]["shown"]
     assert conc["streams_with_rows"] == 3 and conc["max_share_rows"] == pytest.approx(2 / 4)
 

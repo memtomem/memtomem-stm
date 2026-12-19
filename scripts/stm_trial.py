@@ -1558,6 +1558,7 @@ def _report(
     ledger: Ledger,
     stoplist: frozenset[str],
     kinds: dict[str, bool],
+    halted: frozenset[str],
     opportunities: list[tuple[str | None, str]],
     runs: list[tuple[int, float, float | None, int, int]],
 ) -> tuple[dict[str, Any], tuple[StreamCounts, ...]]:
@@ -1633,6 +1634,9 @@ def _report(
     def window_count(pred: Callable[[Outcome], bool]) -> dict[str, int]:
         return _arm_counts(o.arm for o in windows if pred(o))
 
+    def in_halted(o: Outcome) -> bool:
+        return by_event[o.event_key].stream_key in halted
+
     known = set(by_event)
     transcript_gap = coverage_gaps(((r[0], r[1], r[2], r[4]) for r in runs), float("-inf"))
     report: dict[str, Any] = {
@@ -1703,6 +1707,17 @@ def _report(
                 if event_key is None or event_key not in known
             ),
             "holdout_unrecorded": "unreadable: held only in the daemon's memory",
+            # A rewritten transcript halts its stream: nothing after the rewrite is
+            # copied, so a window there can be cut short and still resolve as
+            # observed. Reported only; whether such rows count as missing is not a
+            # rule the pre-registration sets.
+            "halted_streams": {
+                "streams": len(halted),
+                "rows": _arm_counts(o.arm for o in rows if in_halted(o)),
+                "observed_rows": _arm_counts(
+                    o.arm for o in rows if in_halted(o) and o.status == "ok"
+                ),
+            },
             "coverage": {
                 "completed_runs": sum(1 for r in runs if r[2] is not None),
                 "retention_gap": checks["retention_gap"],
@@ -1734,9 +1749,14 @@ def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
                 raise TrialError("preflight failed: " + ", ".join(failed))
             db.set_authorizer(None)
             assignments, memory_rows, ledger, stoplist = load_resolve_inputs(db)
-            kinds = {
-                r[0]: bool(r[1]) for r in db.execute("SELECT stream_key, is_subagent FROM streams")
-            }
+            kinds: dict[str, bool] = {}
+            halted_keys: set[str] = set()
+            for skey, is_subagent, halted_flag in db.execute(
+                "SELECT stream_key, is_subagent, halted FROM streams"
+            ):
+                kinds[skey] = bool(is_subagent)
+                if halted_flag:
+                    halted_keys.add(skey)
             opportunities = [
                 (r[0], r[1])
                 for r in db.execute("SELECT event_key, arm FROM assignment_opportunities")
@@ -1756,6 +1776,7 @@ def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
         ledger,
         stoplist,
         kinds,
+        frozenset(halted_keys),
         opportunities,
         runs,
     )
