@@ -32,6 +32,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import platform
 import re
@@ -1361,6 +1362,24 @@ class _Record:
     frozen_at: float
 
 
+def _record_in_range(record: _Record) -> bool:
+    """The ranges and storage types ``freeze()`` writes; SQLite would store anything."""
+
+    def number(value: object) -> bool:
+        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+
+    return (
+        all(type(v) is int and v > 0 for v in (record.target_count, record.n, record.t))
+        and number(record.holdout_rate)
+        and 0 < record.holdout_rate <= 0.5
+        and number(record.frozen_at)
+        and number(record.burnin_start)
+        and type(record.stoplist) is bytes
+        and type(record.stoplist_size) is int
+        and type(record.stoplist_sha256) is str
+    )
+
+
 def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Record | None]:
     """Every check the analysis needs before it may read an outcome or an arm.
 
@@ -1389,12 +1408,13 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
         return {"ok": False, "checks": checks}, None
     record = _Record(*row)
     # the ranges freeze() enforces; a record outside them cannot gate anything
-    checks["trial_record"] = {
-        "ok": record.target_count > 0
-        and record.n > 0
-        and record.t > 0
-        and 0 < record.holdout_rate <= 0.5
-    }
+    checks["trial_record"] = {"ok": _record_in_range(record)}
+    if not checks["trial_record"]["ok"]:
+        for name in ("key", "stoplist", "writer", "eligibility", "pre_freeze", "retention_gap"):
+            checks[name] = {"ok": None}
+        checks["target"] = {"ok": None}
+        checks["follow_up"] = {"ok": None}
+        return {"ok": False, "checks": checks}, None
     pin = db.execute("SELECT value FROM meta WHERE name = 'key_fingerprint'").fetchone()
     live = key_fingerprint(key)
     checks["key"] = {
@@ -1434,7 +1454,9 @@ def _preflight(db: sqlite3.Connection, key: bytes) -> tuple[dict[str, Any], _Rec
     pre_freeze = sum(1 for created, _ in events.values() if created < record.frozen_at)
     checks["pre_freeze"] = {"ok": pre_freeze == 0, "events": pre_freeze}
 
-    gap = coverage_gaps(((r[0], r[1], r[2], r[3]) for r in runs), record.burnin_start)
+    # every run, not those after the recorded burn-in start: freeze() records the
+    # earliest run's start there, so the two agree unless the record is damaged
+    gap = coverage_gaps(((r[0], r[1], r[2], r[3]) for r in runs), float("-inf"))
     before_freeze = any(r[2] is not None and r[2] < record.frozen_at for r in runs)
     checks["retention_gap"] = {
         "ok": before_freeze and gap.breaches == 0,
@@ -1585,7 +1607,7 @@ def _report(
         return _arm_counts(o.arm for o in windows if pred(o))
 
     known = set(by_event)
-    transcript_gap = coverage_gaps(((r[0], r[1], r[2], r[4]) for r in runs), record.burnin_start)
+    transcript_gap = coverage_gaps(((r[0], r[1], r[2], r[4]) for r in runs), float("-inf"))
     report: dict[str, Any] = {
         "schema": 1,
         "python": platform.python_version(),
@@ -1726,7 +1748,9 @@ def replay(analysis_path: Path) -> dict[str, Any]:
     """Recompute the report's ``derived`` block from the export and the report's seed.
 
     Every number the export determines lives in that one block, so the whole
-    block must come back identical. This proves the export carries the result
+    block must come back identical, compared as the JSON the analysis wrote:
+    numbers are IEEE binary64 values, so two decimal spellings of one double
+    are the same number. This proves the export carries the result
     before the trial database is deleted; it does not vouch for the report's
     other sections, which the export cannot reconstruct (strata need stream
     kinds, integrity counts need the transcripts). Their agreement with the
