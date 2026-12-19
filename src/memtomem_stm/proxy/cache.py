@@ -558,7 +558,11 @@ class CachedResponse(str):
 # v11: a response whose SDK text copy in ``structuredContent`` is rewritten to
 # the compressed text is no longer stored; a v10 row of such a response holds
 # the full upstream body in that copy and a hit would still serve it (#1756).
-_KEY_SCHEMA_VERSION = 11
+# v12: the upstream no longer receives STM's trace id as a ``_trace_id``
+# argument (it travels in the request ``_meta``), and a ``_trace_id`` the client
+# sends is no longer overwritten; a v11 row of an upstream that echoes or reads
+# that argument holds a reply to arguments this version does not send (#1813).
+_KEY_SCHEMA_VERSION = 12
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
 # sidecar key wrote the rows (see ``ProxyCache.initialize``).

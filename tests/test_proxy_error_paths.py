@@ -22,6 +22,7 @@ from memtomem_stm.proxy.config import (
 from memtomem_stm.proxy.manager import ProxyManager, UpstreamConnection
 from memtomem_stm.proxy.metrics import TokenTracker
 from memtomem_stm.utils.circuit_breaker import CircuitBreaker
+from memtomem_stm.utils.trace_meta import TRACE_META_KEY
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -938,8 +939,9 @@ class TestContextQueryStripping:
         forwarded_args = call_args[0][1]  # second positional arg
         assert "_context_query" not in forwarded_args
         assert forwarded_args["q"] == "test"
-        # _trace_id is expected (trace context propagation)
-        assert "_trace_id" in forwarded_args
+        # STM's trace id goes in the request ``_meta``, not the arguments (#1813)
+        assert "_trace_id" not in forwarded_args
+        assert TRACE_META_KEY in call_args.kwargs["meta"]
 
 
 # ── Cache interaction with errors ────────────────────────────────────────
@@ -984,8 +986,8 @@ class TestCacheWithErrors:
     async def test_cache_roundtrip_is_reachable_with_trace_id_propagation(self, tmp_path):
         """End-to-end cache round-trip: a real ``ProxyCache`` backed by
         SQLite must observe a hit on a second call with identical args,
-        *even while ``_trace_id`` is being injected into the upstream args
-        for observability*. The bug this regression protects against —
+        *even while ``_trace_id`` is being injected into the args the
+        internal consumers receive*. The bug this regression protects against —
         ``upstream_args["_trace_id"] = trace_id`` mutating the same dict
         that later feeds ``cache.set`` — makes every stored entry keyed
         on a per-request random hex, so no future lookup can ever match
@@ -1036,7 +1038,7 @@ class TestCacheWithErrors:
 
         call_count = 0
 
-        async def slow_upstream(tool, args):
+        async def slow_upstream(tool, args, meta=None):
             nonlocal call_count
             call_count += 1
             await asyncio.sleep(0.01)  # keep the first call in flight
@@ -1094,7 +1096,7 @@ class TestCacheWithErrors:
             release_a = asyncio.Event()
             release_b = asyncio.Event()
 
-            async def slow_upstream(tool, args):
+            async def slow_upstream(tool, args, meta=None):
                 nonlocal in_flight, max_in_flight, upstream_calls
                 in_flight += 1
                 max_in_flight = max(max_in_flight, in_flight)

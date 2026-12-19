@@ -2266,7 +2266,7 @@ class TestKeySchemaVersionPurge:
         try:
             assert reopened.stats()["total_entries"] == 0  # legacy rows wiped
             (version,) = reopened._db.execute("PRAGMA user_version").fetchone()
-            assert version == 11
+            assert version == 12
         finally:
             reopened.close()
 
@@ -2275,8 +2275,9 @@ class TestKeySchemaVersionPurge:
     # are keyed by a plain SHA-256 of the call (#1416); v8 rows may be missing
     # text an older cleaner removed between two text blocks (#1531, #1540); v9
     # predates merging blocks that share their annotations (#1120); v10 may
-    # hold the SDK's full-body text copy in ``structuredContent`` (#1756).
-    @pytest.mark.parametrize("old_version", [4, 5, 6, 7, 8, 9, 10])
+    # hold the SDK's full-body text copy in ``structuredContent`` (#1756); v11
+    # may hold an upstream's reply to STM's ``_trace_id`` argument (#1813).
+    @pytest.mark.parametrize("old_version", [4, 5, 6, 7, 8, 9, 10, 11])
     def test_prior_rows_are_purged_by_current_version_without_touching_other_tables(
         self, tmp_path, old_version
     ):
@@ -2296,7 +2297,7 @@ class TestKeySchemaVersionPurge:
         try:
             assert reopened.stats()["total_entries"] == 0
             (version,) = reopened._db.execute("PRAGMA user_version").fetchone()
-            assert version == 11
+            assert version == 12
             assert (
                 reopened._db.execute("SELECT value FROM unrelated_metrics").fetchone()[0] == "keep"
             )
@@ -2353,7 +2354,7 @@ class TestKeySchemaVersionPurge:
             assert "envelope_safe" in columns
             assert "envelope_json" in columns
             (version,) = cache._db.execute("PRAGMA user_version").fetchone()
-            assert version == 11
+            assert version == 12
         finally:
             cache.close()
 
@@ -2484,7 +2485,8 @@ class TestSurrogateRoundTrip:
         # drops rows that may hold a structured result over its budget, and
         # v8 → v9 (#1540) rows a pre-#1531 cleaner wrote; v9 → v10 (#1120)
         # rows written before annotated blocks could be merged and stored;
-        # v10 → v11 (#1756) rows holding the SDK's full-body text copy.)
+        # v10 → v11 (#1756) rows holding the SDK's full-body text copy;
+        # v11 → v12 (#1813) rows replying to STM's ``_trace_id`` argument.)
         # Components chosen so BYTE length differs from character length in
         # three ways at once: a 3-byte CJK character, a 2-byte accented one,
         # and a lone surrogate that only ``surrogatepass`` can encode (3
@@ -2495,7 +2497,7 @@ class TestSurrogateRoundTrip:
         args = {"k": "\u4e2d"}
         fingerprint = "fp\ud800"
         parts = [
-            "11",
+            "12",
             server,
             tool,
             json.dumps(args, sort_keys=True, ensure_ascii=False),
@@ -2572,7 +2574,7 @@ class TestKeyedRowKeys:
                         json.dumps(self.QUERY, ensure_ascii=False),
                     )
                 )
-                for version in ("8", "9", "10", "11")
+                for version in ("8", "9", "10", "11", "12")
             ),
         }
         assert stored.isdisjoint(guesses)

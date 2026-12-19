@@ -34,6 +34,7 @@ from memtomem_stm.utils.json_out import (
 from memtomem_stm.utils.mcp_transport import streamable_http_transport
 from memtomem_stm.utils.numeric import safe_float
 from memtomem_stm.utils.redact import ResponseShapeError, diagnostic_url, exception_summary
+from memtomem_stm.utils.trace_meta import trace_request_meta
 
 logger = logging.getLogger(__name__)
 # Match core's protocol ceiling while retaining the negotiated context for
@@ -1517,7 +1518,13 @@ class McpClientSearchAdapter:
             self._needs_reconnect = False
 
     async def _rpc(
-        self, session: ClientSession, generation: int, tool: str, args: dict[str, Any]
+        self,
+        session: ClientSession,
+        generation: int,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        trace_id: str | None = None,
     ) -> Any:
         """Run one RPC. An ordinary caller cancellation leaves the session usable.
 
@@ -1557,11 +1564,19 @@ class McpClientSearchAdapter:
         current call graph happens to search first, so the wrong version is
         right by accident today; naming the two actions here is what keeps it
         right when the order changes.
+
+        ``trace_id`` travels in the request ``_meta`` (``utils/trace_meta.py``),
+        never in ``args``: those are the tool's input, and a strict server
+        rejects keys its schema does not declare (#1813). An untraced call keeps
+        the two-argument shape.
         """
         if tool == "mem_search" or (tool == "mem_do" and args.get("action") == "context_compose"):
             record_search_rpc()
         try:
-            return await session.call_tool(tool, args)
+            meta = trace_request_meta(trace_id)
+            if meta is None:
+                return await session.call_tool(tool, args)
+            return await session.call_tool(tool, args, meta=meta)
         except MCPError as exc:
             # A dead peer reaches us as ``MCPError(CONNECTION_CLOSED)``, which
             # inherits from ``Exception`` and not from ``OSError`` — so
@@ -1711,8 +1726,6 @@ class McpClientSearchAdapter:
             args["namespace"] = ",".join(namespace) if isinstance(namespace, list) else namespace
         if context_window is not None and context_window > 0:
             args["context_window"] = context_window
-        if trace_id is not None:
-            args["_trace_id"] = trace_id
         # Pinned, not re-read after the await: ``_negotiate_format`` replaces
         # this on every (re)connect, and a reconnect can now run while this RPC
         # is in flight (#874). Reading it again below would let a reply that was
@@ -1728,7 +1741,7 @@ class McpClientSearchAdapter:
         self._refresh_rerank_arg(args)
 
         try:
-            result = await self._rpc(session, generation, "mem_search", args)
+            result = await self._rpc(session, generation, "mem_search", args, trace_id=trace_id)
         except self._TRANSPORT_ERRORS as exc:
             logger.warning("MCP transport error, attempting reconnect: %s", self._scrub_exc(exc))
             self._mark_dirty(session, generation)
@@ -1749,7 +1762,9 @@ class McpClientSearchAdapter:
                 else:
                     args.pop("output_format", None)
                 self._refresh_rerank_arg(args)
-                result = await self._rpc(retry_session, retry_generation, "mem_search", args)
+                result = await self._rpc(
+                    retry_session, retry_generation, "mem_search", args, trace_id=trace_id
+                )
             except asyncio.CancelledError:
                 raise
             except self._TRANSPORT_ERRORS as retry_exc:
@@ -1828,12 +1843,10 @@ class McpClientSearchAdapter:
         session = self._session
         generation = self._generation
         args: dict[str, Any] = {"action": action, "params": params}
-        if trace_id is not None:
-            args["_trace_id"] = trace_id
         if refresh_params is not None:
             refresh_params(params)
         try:
-            return await self._rpc(session, generation, "mem_do", args)
+            return await self._rpc(session, generation, "mem_do", args, trace_id=trace_id)
         except self._TRANSPORT_ERRORS:
             self._mark_dirty(session, generation)
             await self._shared_reconnect(generation)
@@ -1842,7 +1855,9 @@ class McpClientSearchAdapter:
             if refresh_params is not None:
                 refresh_params(params)
             try:
-                return await self._rpc(retry_session, retry_generation, "mem_do", args)
+                return await self._rpc(
+                    retry_session, retry_generation, "mem_do", args, trace_id=trace_id
+                )
             except self._TRANSPORT_ERRORS:
                 self._mark_dirty(retry_session, retry_generation)
                 raise
@@ -2058,11 +2073,9 @@ class McpClientSearchAdapter:
             "action": "increment_access",
             "params": {"chunk_ids": chunk_ids},
         }
-        if trace_id is not None:
-            call_args["_trace_id"] = trace_id
 
         try:
-            await self._rpc(session, generation, "mem_do", call_args)
+            await self._rpc(session, generation, "mem_do", call_args, trace_id=trace_id)
         except self._TRANSPORT_ERRORS as exc:
             logger.warning(
                 "MCP transport error in increment_access; not replaying the additive "
@@ -2102,11 +2115,9 @@ class McpClientSearchAdapter:
         generation = self._generation
 
         call_args: dict[str, Any] = {"action": "scratch_get", "params": {}}
-        if trace_id is not None:
-            call_args["_trace_id"] = trace_id
 
         try:
-            result = await self._rpc(session, generation, "mem_do", call_args)
+            result = await self._rpc(session, generation, "mem_do", call_args, trace_id=trace_id)
         except self._TRANSPORT_ERRORS as exc:
             logger.warning(
                 "MCP transport error in scratch_list, reconnecting: %s", self._scrub_exc(exc)
@@ -2118,7 +2129,9 @@ class McpClientSearchAdapter:
                 await self._shared_reconnect(generation)
                 retry_session = self._session_after_reconnect()
                 retry_generation = self._generation
-                result = await self._rpc(retry_session, retry_generation, "mem_do", call_args)
+                result = await self._rpc(
+                    retry_session, retry_generation, "mem_do", call_args, trace_id=trace_id
+                )
             except asyncio.CancelledError:
                 raise
             except self._TRANSPORT_ERRORS:
