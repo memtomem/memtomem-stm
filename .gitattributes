@@ -8,3 +8,7 @@ tests/fixtures/hooks/** text eol=lf
 # Toolgraph policy fixtures are a cross-repo byte contract: their SHA-256 is
 # asserted from read_bytes(), so Windows checkouts must preserve canonical LF.
 src/memtomem_stm/data/toolgraph-contract-v1/** text eol=lf
+
+# Navigation bench corpus: meta.json pins raw and cleaned SHA-256, so a
+# Windows checkout must keep LF.
+tests/bench/fixtures/nav/** text eol=lf

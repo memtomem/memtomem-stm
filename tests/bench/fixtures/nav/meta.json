@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "documents": [
+    {
+      "name": "readme",
+      "file": "readme.md",
+      "source_path": "README.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": false,
+      "raw_sha256": "9e3334930311ff76fafd01769c371971100d49fe6d507b2fe6cc2d4a5514d04d",
+      "cleaned_sha256": "20d04249ef2c9ed2947651c1e5931b5160383a9623d7e6f812e9e50693ffc186",
+      "cleaned_chars": 20573,
+      "probes": [
+        {
+          "id": "readme-1",
+          "start": 16,
+          "end": 209,
+          "span_sha256": "9f5530728fae349456646d364a2a7cc73c6c76f1fc30596b8945a5c137221a03",
+          "question": "Where can I find the Korean-language version of the project site?"
+        },
+        {
+          "id": "readme-2",
+          "start": 3819,
+          "end": 3957,
+          "span_sha256": "c68c43374d88cb084dfab06484b9a0523603d2150f0d43a758144402cb0fdc98",
+          "question": "Which interpreter releases are officially backed, and which one is still a trial?"
+        },
+        {
+          "id": "readme-3",
+          "start": 6101,
+          "end": 6240,
+          "span_sha256": "fdd6abf05292830fa6845c59057f7a1023c5b26a46392610c966bdbf3e4384b4",
+          "question": "Does upgrading overwrite my editor's existing setup for the server?"
+        }
+      ]
+    },
+    {
+      "name": "caching",
+      "file": "caching.md",
+      "source_path": "docs/caching.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": false,
+      "raw_sha256": "820c365a89d955ae94099f5a105ff76877b2073d4381ca27f530a3d58510e4d9",
+      "cleaned_sha256": "fadb9a559d7b03998cf83636a792c061e93dd50d012ad93ca33f393bf9ca1e52",
+      "cleaned_chars": 19967,
+      "probes": [
+        {
+          "id": "caching-1",
+          "start": 20,
+          "end": 149,
+          "span_sha256": "30c7a879dc08ed86f4303ce07dd1f308cbb98a4e3a69d72867328f2a1194bf32",
+          "question": "Where is the on-disk layout of the settings described?"
+        },
+        {
+          "id": "caching-2",
+          "start": 13981,
+          "end": 14357,
+          "span_sha256": "7296536501126ce982a38d7379d71cef6b8d2342f61d7efd2f16d3fea5cf2c77",
+          "question": "Which pipeline stages are bypassed when individual parts of a reply carry their own labels?"
+        },
+        {
+          "id": "caching-3",
+          "start": 14359,
+          "end": 14476,
+          "span_sha256": "1a0324fca7c9299c8c84daa93b65fc00e6d00b38a44cc690bbe72baeb648c3d6",
+          "question": "Which issue number introduced folding several labeled pieces together?"
+        }
+      ]
+    },
+    {
+      "name": "selection-telemetry",
+      "file": "selection-telemetry.md",
+      "source_path": "docs/selection-telemetry.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": false,
+      "raw_sha256": "d8e9e7287daaca9cb924f4731f1ee2dcf58eab71f5ff76c007c23eb4cbaf73ba",
+      "cleaned_sha256": "5a0eadca722a1b2f67724fa73d5759049464a5f288c39c91979b464b6a4f514f",
+      "cleaned_chars": 23468,
+      "probes": [
+        {
+          "id": "selection-telemetry-1",
+          "start": 2801,
+          "end": 3188,
+          "span_sha256": "f204fad661209c8a72bfbdeab21cc21448774fd0c152104a1640e868be4f0e26",
+          "question": "How is a half-finished log entry kept from merging into what follows?"
+        },
+        {
+          "id": "selection-telemetry-2",
+          "start": 7048,
+          "end": 7283,
+          "span_sha256": "a4d9a36ceb37c7be4ca9cbb95321dd8d1079a286462bc2d117b1f342f0dbcce6",
+          "question": "What does a human correction entry contain, and which scoring build is it attributed to?"
+        },
+        {
+          "id": "selection-telemetry-3",
+          "start": 10089,
+          "end": 10349,
+          "span_sha256": "90657709550f6433839ab41b2ffd9ce3c96de1a12d3601f77f1e143ccbed3ca3",
+          "question": "Is scoring of the offered functions against each request switched on out of the box?"
+        }
+      ]
+    },
+    {
+      "name": "compression",
+      "file": "compression.md",
+      "source_path": "docs/compression.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": false,
+      "raw_sha256": "206adde763e1b90e2b279f6d05b3481970ad783e16725638bc14407403026686",
+      "cleaned_sha256": "8189c40fc5b274172a6146e252183190c663d49210ffd989b793e3c20f414800",
+      "cleaned_chars": 48647,
+      "probes": [
+        {
+          "id": "compression-1",
+          "start": 2721,
+          "end": 3021,
+          "span_sha256": "78cba94c3451e01a6eced6990ac55aab41e03bb79e3bba77a90ebb67c0526c5d",
+          "question": "What becomes of special floating point numbers such as infinite ones after shrinking?"
+        },
+        {
+          "id": "compression-2",
+          "start": 35384,
+          "end": 35766,
+          "span_sha256": "6cbe2c02b1b2401f2e17fb756c493b4b2f65d555daf733b49ad2770684bc1d3f",
+          "question": "Is the reported shrink only about the opening reply, or the whole exchange?"
+        },
+        {
+          "id": "compression-3",
+          "start": 40305,
+          "end": 40566,
+          "span_sha256": "f77c5858bbafc15ed2c6d215f47ee01dd78920aa98f8e7b6aaf0524161fccfb0",
+          "question": "What error comes back if the installed library is too old for the new output mode?"
+        }
+      ]
+    },
+    {
+      "name": "configuration",
+      "file": "configuration.md",
+      "source_path": "docs/configuration.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": false,
+      "raw_sha256": "ce06b5e7c7b169fe577b7117fb9690a8bb217b7ce9e038839742306cfc22aa08",
+      "cleaned_sha256": "776f690dfab0feba57c6a34dd71247e42d0647963bd8656f0c48d08d5e043ade",
+      "cleaned_chars": 55888,
+      "probes": [
+        {
+          "id": "configuration-1",
+          "start": 39423,
+          "end": 39759,
+          "span_sha256": "4babb776efa38e8186fbeed1341c2c61788de1d6178169b2baf4fa10c2977a5e",
+          "question": "How are differing identifiers between the backend entries of the proxy and an external index of tools reconciled?"
+        },
+        {
+          "id": "configuration-2",
+          "start": 46705,
+          "end": 47035,
+          "span_sha256": "2b4b3d2dde505f4692c5dd410ddc2c2cc2d2f011bcd82a7cbe316e34a9f97a42",
+          "question": "What locale does init pick when run from a script with no flag?"
+        },
+        {
+          "id": "configuration-3",
+          "start": 54807,
+          "end": 55106,
+          "span_sha256": "d1baab0d2dd476083dddc9750a4f6ce256a9b870b17dec6bd6bd725b58c66a28",
+          "question": "Which commands leave the per-server size cap out of what they write?"
+        }
+      ]
+    },
+    {
+      "name": "surfacing",
+      "file": "surfacing.md",
+      "source_path": "docs/surfacing.md",
+      "source_commit": "3010a313ae948f9799296fbe661801888da126d3",
+      "clipped": true,
+      "raw_sha256": "c28e1e885f989fd951d15b221f41a9a6410e1ada496b0615ceb198824404c232",
+      "cleaned_sha256": "2cb539d96c4225b6e674202dc53f94624bff54f178146d3a9f5aa28edfee46fa",
+      "cleaned_chars": 53409,
+      "probes": [
+        {
+          "id": "surfacing-1",
+          "start": 6540,
+          "end": 6815,
+          "span_sha256": "1e34dd90f59941cd18e2e36d21b7cd13fc16e3bcaf36965c578c34cbeb253e5b",
+          "question": "Does submitting a proposal persist anything permanently right away?"
+        },
+        {
+          "id": "surfacing-2",
+          "start": 8812,
+          "end": 9095,
+          "span_sha256": "8ed97aaa568b22350c25f30a90be5a817245223a91371319ff0c95a76aba1c28",
+          "question": "When no explicit hint is given, how are all the call inputs combined into a search?"
+        },
+        {
+          "id": "surfacing-3",
+          "start": 42777,
+          "end": 43122,
+          "span_sha256": "729c6057cd7ba0fcca7d15d00b225229e4ac75d46dad0744206450691315ff6c",
+          "question": "Which sources are filtered out of what gets added to replies, regardless of scoping?"
+        }
+      ]
+    }
+  ]
+}
