@@ -11,6 +11,24 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
+  source-tree utility, not in the wheel) analyse the holdout trial.
+  `--preflight` checks, without reading an arm or an outcome, that the key and
+  frozen stoplist match the trial record, every eligibility flag is 0 or 1,
+  the latest extractor run finished, no assignment predates the freeze, no
+  extractor gap outlasts the recorded stats retention, the frozen target is
+  reached and follow-up has run. `--analyze` refuses unless those pass, then
+  estimates the shown-minus-withheld difference for both outcomes with
+  missing-outcome bounds and a stream bootstrap interval, and prints one
+  document holding a report and a per-stream count export. `--replay`
+  recomputes every number the export determines, with the report's seed,
+  without either database. The estimators live in
+  `memtomem_stm.surfacing.trial_analysis`, and
+  `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for
+  events the outcome resolver skips (#1818).
+
 ## [0.8.3] — 2026-12-19
 
 ### Upgrade notes
