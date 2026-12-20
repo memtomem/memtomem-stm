@@ -448,6 +448,69 @@ def test_analyze_reports_rows_in_a_halted_stream_and_filters_none(
     assert after["derived"] == before["derived"]
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE output_grams SET grams = 'bad'",  # AttributeError while decoding
+        None,  # OSError from a timestamp conversion the platform refuses
+    ],
+)
+def test_any_failure_past_the_preflight_refuses_with_the_class_alone(
+    analysed: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sql: str | None,
+) -> None:
+    if sql is None:
+
+        def refuse(_: Any) -> Any:
+            raise OSError(22, "Invalid argument")
+
+        monkeypatch.setattr(st, "_iso", refuse)
+        expected = "OSError"
+    else:
+        _sql(analysed, sql)
+        expected = "AttributeError"
+    rc = st.main(
+        [
+            "--analyze",
+            "--trial-db",
+            str(analysed["trial"]),
+            "--feedback-db",
+            str(analysed["feedback"]),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1 and captured.out == ""
+    assert expected in captured.err and "Traceback" not in captured.err
+
+
+def test_preflight_refuses_any_failure_with_the_class_alone(
+    env: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ready(env)
+
+    def broken(*_: Any) -> Any:
+        raise AttributeError("feedfacecafe0123")
+
+    monkeypatch.setattr(st, "_preflight", broken)
+    rc = st.main(
+        ["--preflight", "--trial-db", str(env["trial"]), "--feedback-db", str(env["feedback"])]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1 and captured.out == ""
+    assert "AttributeError" in captured.err and "feedface" not in captured.err
+
+
+def test_replay_names_no_key_it_does_not_know(analysed: dict[str, Path]) -> None:
+    doc = json.loads(analysed["analysis"].read_text())
+    doc["report"]["derived"]["x\n\x1b[2Jforged"] = 1
+    analysed["analysis"].write_text(json.dumps(doc))
+    with pytest.raises(st.TrialError, match="1 unexpected field") as raised:
+        st.replay(analysed["analysis"])
+    assert "forged" not in str(raised.value) and "\x1b" not in str(raised.value)
+
+
 def test_analyze_returns_a_report_and_an_aggregate_only_export(analysed: dict[str, Path]) -> None:
     doc = json.loads(analysed["analysis"].read_text())
     assert set(doc) == {"report", "export"}
@@ -860,7 +923,7 @@ def test_damage_past_the_preflight_refuses_with_the_class_alone(
     # a reported timestamp no calendar holds passes the preflight's range checks
     _sql(env, "UPDATE trial_record SET burnin_start = 9e12")
     assert _pre(env)["ok"] is True
-    with pytest.raises(st.TrialError, match="inconsistent past the preflight"):
+    with pytest.raises(st.TrialError, match="inconsistent"):
         st.analyze(env["trial"], env["feedback"])
 
     def lookup(*_: Any, **__: Any) -> Any:

@@ -1536,14 +1536,18 @@ def _open_ro(trial_db: Path) -> sqlite3.Connection:
         raise TrialError(f"cannot open the trial database ({type(exc).__name__})") from None
 
 
-# What a damaged trial database raises once a value reaches Python: a stored type
-# the code does not expect, a missing key, an out-of-range number. The preflight
-# cannot name every such shape, so the reads and the report turn them into one
-# refusal that carries only the class. Past the preflight, outcomes are in
-# memory: a traceback must print neither them nor the pseudonymous identifier a
-# lookup error carries.
-_DAMAGE = (KeyError, TypeError, ValueError, ArithmeticError)
-_UNREADABLE = (sqlite3.Error, KeyError, TypeError, ValueError, ArithmeticError)
+# The trial database is trusted to hold what the extractor wrote; the checks
+# validate what the analysis gates on, not every stored value. A value edited by
+# hand can still fail somewhere past them, with any exception class, so both
+# modes turn every failure into one refusal that carries only the class. Past the
+# preflight, outcomes are in memory: a traceback must print neither them nor the
+# pseudonymous identifier a lookup error carries.
+def _refusal(exc: Exception) -> TrialError:
+    if isinstance(exc, TrialError):
+        return exc
+    if isinstance(exc, sqlite3.Error):
+        return TrialError(f"cannot read the trial database ({type(exc).__name__})")
+    return TrialError(f"the trial database is inconsistent ({type(exc).__name__})")
 
 
 def preflight(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
@@ -1555,8 +1559,8 @@ def preflight(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
             db.execute("BEGIN")
             result, _ = _preflight(db, key)
             db.execute("COMMIT")
-    except _UNREADABLE as exc:
-        raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
+    except Exception as exc:
+        raise _refusal(exc) from None
     return result
 
 
@@ -1783,8 +1787,8 @@ def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
                 " FROM coverage ORDER BY started_at, run_id"
             ).fetchall()
             db.execute("COMMIT")
-    except _UNREADABLE as exc:
-        raise TrialError(f"cannot read the trial database ({type(exc).__name__})") from None
+    except Exception as exc:
+        raise _refusal(exc) from None
     try:
         report, counts = _report(
             record,
@@ -1798,10 +1802,8 @@ def analyze(trial_db: Path, feedback_db: Path) -> dict[str, Any]:
             opportunities,
             runs,
         )
-    except _DAMAGE as exc:
-        raise TrialError(
-            f"the trial database is inconsistent past the preflight ({type(exc).__name__})"
-        ) from None
+    except Exception as exc:
+        raise _refusal(exc) from None
     return {"report": report, "export": export_document(counts)}
 
 
@@ -1851,14 +1853,18 @@ def replay(analysis_path: Path) -> dict[str, Any]:
     fresh = json.loads(json.dumps(derived(rows, seed, BOOTSTRAP_REPS)))
     stored = report["derived"]
     if json.dumps(fresh, sort_keys=True) != json.dumps(stored, sort_keys=True):
-        keys = set(fresh) | (set(stored) if isinstance(stored, dict) else set())
+        # name only the sections replay knows: a key from the file reaches the
+        # terminal otherwise, control characters and all
         differ = sorted(
             k
-            for k in keys
+            for k in fresh
             if not isinstance(stored, dict)
-            or json.dumps(fresh.get(k), sort_keys=True)
+            or json.dumps(fresh[k], sort_keys=True)
             != json.dumps(stored.get(k, "<absent>"), sort_keys=True)
         )
+        unexpected = len(set(stored) - set(fresh)) if isinstance(stored, dict) else 0
+        if unexpected:
+            differ.append(f"{unexpected} unexpected field(s)")
         raise TrialError("the export does not reproduce the report: " + ", ".join(differ))
     notes = []
     if report.get("python") != platform.python_version():
