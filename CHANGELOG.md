@@ -75,7 +75,7 @@ changes inline only. See the deprecation policy in
   `--json --all-time` carries the counts in `hook_surfacing` where it had
   `null`, which it keeps while the table does not agree with the daily rollup.
   In the `mcp` summary it is all zeros instead of `null` right away, whenever
-  the all-time totals are available.
+  the all-time totals are available and the DB has the column.
 - `mms stats --all-time` shows what surfacing added to MCP calls and structured
   deliveries too, trimmed ones included. Calls trimmed before their sizes were
   kept get a line of their own instead of counting as zero (issue #1821).
@@ -85,7 +85,7 @@ changes inline only. See the deprecation policy in
   added` lines, and `--json --all-time` carries the counts in `mcp_surfacing`,
   which stays `null` while the table does not agree with the daily rollup. In
   the `hook` summary it is all zeros instead of `null` right away, whenever the
-  all-time totals are available. `mcp_surfacing` gains `not_kept_calls`, the
+  all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
 ## [0.8.3] — 2026-12-19

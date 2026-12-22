@@ -193,6 +193,11 @@ class TestConservation:
                 )
         finally:
             store.close()
+        _open(path, max_history=1)
+        assert _query(path, "SELECT COUNT(*) FROM proxy_metrics") == [(2,)], "they were trimmed"
+        assert _query(
+            path, f"SELECT SUM(calls) FROM {_TABLE} WHERE kind = {TEXT} AND tool = 'search'"
+        ) == [(5,)]
         assert _all_time(path) == _value(6, 1, 5, 110, 1180, structured=(2, 1, 1, 50))
 
     def test_filters(self, path):
@@ -407,6 +412,9 @@ class TestIntegrity:
         ],
     )
     def test_a_disagreement_hides_the_figure_and_keeps_the_totals(self, trimmed, statements):
+        _add(trimmed, 7, tool="fetch")
+        _sql(trimmed, _TRIM)
+        assert _all_time(trimmed, tool="fetch") == _value(1, 0, 1, 7, 600), "positive control"
         before = read_compression_all_time(trimmed)
         _sql(trimmed, *statements)
         after = read_compression_all_time(trimmed)
@@ -430,6 +438,36 @@ class TestIntegrity:
             create,
             *(sql for (sql,) in triggers),
         )
+
+    def test_the_tool_filter_is_binary_like_the_daily_table(self, trimmed):
+        """A table of outside making may compare its keys without case."""
+        ((create,),) = _query(trimmed, f"SELECT sql FROM sqlite_master WHERE name = '{_TABLE}'")
+        nocase = create.replace("tool TEXT", "tool TEXT COLLATE NOCASE", 1)
+        assert nocase != create
+        self._replace_table(trimmed, nocase)
+        _sql(
+            trimmed,
+            f"DROP TRIGGER {_TRIGGER}",
+            f"INSERT INTO {_TABLE} SELECT * FROM copied",
+            metrics_store_module._MCP_SURFACING_ROLLUP_TRIGGER_DDL,
+        )
+        assert _all_time(trimmed, tool="search") == _TRIMMED, "positive control"
+        assert read_compression_all_time(trimmed, tool="SEARCH")["total_calls"] == 0
+        assert _all_time(trimmed, tool="SEARCH") == _value()
+
+    @pytest.mark.parametrize("name", [_TRIGGER, _RESET])
+    def test_an_undecodable_trigger_hides_only_the_figure(self, trimmed, name):
+        """Its SQL is not valid UTF-8, so fetching it raises."""
+        _sql(
+            trimmed,
+            "PRAGMA writable_schema = ON",
+            "UPDATE sqlite_master SET sql = CAST(CAST(sql AS BLOB) || X'202F2AFF2A2F' AS TEXT) "
+            f"WHERE name = '{name}'",
+        )
+        summary = read_compression_all_time(trimmed)
+        assert (summary["available"], summary["error"]) == (True, None)
+        assert (summary["total_calls"], summary["mcp_surfacing"]) == (5, None)
+        assert _all_time(trimmed, source="hook") == _value()
 
     def test_a_view_under_the_tables_name_is_not_the_table(self, trimmed):
         self._replace_table(trimmed, f"CREATE VIEW {_TABLE} AS SELECT * FROM copied")

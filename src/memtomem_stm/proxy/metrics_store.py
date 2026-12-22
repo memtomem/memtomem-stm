@@ -1040,7 +1040,8 @@ def read_compression_all_time(
     does the same with the rollup of the MCP rows (#1821,
     :func:`_read_rolled_up_mcp_surfacing`) and is zeros under
     ``source='hook'``; its ``not_kept_calls`` are successful trimmed calls whose
-    value was not kept. ``context_query`` is not kept for trimmed rows and is
+    value was not kept. Both are ``None`` on a file without the ``source`` or
+    ``surfacing_added_chars`` column. ``context_query`` is not kept for trimmed rows and is
     always ``None``.
     """
     return _read_compression(
@@ -1247,11 +1248,13 @@ def _rollup_state(db: sqlite3.Connection) -> tuple[set[str], dict[str, object], 
     """
     # SQLite matches these names without regard to ASCII case, so a table
     # renamed to ``PROXY_METRICS_DAILY`` still occupies the daily table's name.
+    # Only the daily trigger's SQL is fetched: that of another object, if it is
+    # not valid UTF-8, would fail the totals along with the figure it feeds.
     names = ("metrics_meta", *_ROLLUP_TRACE_NAMES)
     found = db.execute(
-        "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN "
-        f"({', '.join('?' for _ in names)})",
-        names,
+        "SELECT type, lower(name), CASE WHEN lower(name) = ? THEN sql END "
+        f"FROM sqlite_master WHERE lower(name) IN ({', '.join('?' for _ in names)})",
+        (_ROLLUP_TRIGGER, *names),
     ).fetchall()
     objects: set[str] = set()
     for kind, name, sql in found:
@@ -1667,7 +1670,8 @@ def _read_rolled_up_mcp_surfacing(
     )
     not_kept = 0
     counters = ", ".join(_stored_integer(name) for name in _MCP_SURFACING_COUNTERS)
-    selected = "1" if tool is None else "tool = ?"
+    # BINARY, as the daily table's keys are, whatever an outside table declares.
+    selected = "1" if tool is None else "tool = ? COLLATE BINARY"
     try:
         if not _rollup_objects_intact(
             db, _MCP_SURFACING_DAILY_TABLE, _MCP_SURFACING_TRIGGER_STORED_SQL
