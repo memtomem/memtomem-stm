@@ -1948,8 +1948,8 @@ class TestStatsCache:
         self._seed(
             tmp_path,
             {
-                ("2026-11-20", "c7", "query-docs"): [3, 900, 2, 1],
-                ("2026-11-21", "c7", "resolve"): [1, 100, 0, 0],
+                ("2026-11-20", "c7", "query-docs"): [3, 900, 2, 1, 0, 0, 0],
+                ("2026-11-21", "c7", "resolve"): [1, 100, 0, 0, 0, 0, 0],
             },
         )
 
@@ -1981,10 +1981,11 @@ class TestStatsCache:
         The reader adds whole numbers as ints, so the block renders the exact
         count and --json stays strict JSON with a finite rate."""
         set_home(monkeypatch, tmp_path)
-        db = self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0]})
+        db = self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0, 0, 0, 0]})
         conn = sqlite3.connect(db)
         conn.execute(
-            "INSERT INTO proxy_cache_daily VALUES ('2026-11-21', 's', 'a', 1e308, 0, 0, 0), "
+            "INSERT INTO proxy_cache_daily (day, server, tool, hits, hit_chars, misses, "
+            "unstorable) VALUES ('2026-11-21', 's', 'a', 1e308, 0, 0, 0), "
             "('2026-11-21', 's', 'b', 1e308, 0, 0, 0)"
         )
         conn.commit()
@@ -2009,7 +2010,7 @@ class TestStatsCache:
 
     def test_zero_counts_still_show_the_coverage_start(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0]})
+        self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0, 0, 0, 0]})
         result = runner.invoke(cli, ["stats", "--tool", "no-such-tool"])
         assert result.exit_code == 0, result.output
         block = result.output.split("Proxy / Cache", 1)[1].split("Progressive delivery", 1)[0]
@@ -2024,8 +2025,8 @@ class TestStatsCache:
         self._seed(
             tmp_path,
             {
-                ("2026-11-21", "s", "flip"): [0, 0, 0, 1],
-                ("2026-11-21", "s", "other"): [2, 2, 1, 0],
+                ("2026-11-21", "s", "flip"): [0, 0, 0, 1, 0, 0, 0],
+                ("2026-11-21", "s", "other"): [2, 2, 1, 0, 0, 0, 0],
             },
         )
         result = runner.invoke(cli, ["stats", "--tool", "flip"])
@@ -2037,7 +2038,7 @@ class TestStatsCache:
 
     def test_no_storable_lookups_renders_na(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        self._seed(tmp_path, {("2026-11-21", "s", "t"): [0, 0, 2, 3]})
+        self._seed(tmp_path, {("2026-11-21", "s", "t"): [0, 0, 2, 3, 0, 0, 0]})
         result = runner.invoke(cli, ["stats"])
         assert result.exit_code == 0, result.output
         assert "hit rate: n/a (no storable lookups) of storable lookups" in result.output
@@ -2046,7 +2047,7 @@ class TestStatsCache:
 
     def test_source_hook_omits_the_cache_block(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0]})
+        self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0, 0, 0, 0]})
         result = runner.invoke(cli, ["stats", "--source", "hook"])
         assert result.exit_code == 0, result.output
         assert "Proxy / Cache" not in result.output
@@ -2078,7 +2079,7 @@ class TestStatsCache:
 
     def test_coverage_start_outside_pythons_date_range_renders(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        db = self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0]})
+        db = self._seed(tmp_path, {("2026-11-21", "s", "t"): [1, 1, 0, 0, 0, 0, 0]})
         conn = sqlite3.connect(db)
         conn.execute(
             "UPDATE metrics_meta SET value = '1e300' WHERE key = 'cache_rollup_installed_at'"

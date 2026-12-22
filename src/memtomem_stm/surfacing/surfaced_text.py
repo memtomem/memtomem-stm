@@ -67,6 +67,23 @@ class SurfacedText(str):
         return (_rebuild, self._parts)
 
 
+def added_chars(surfaced: str, response: str) -> int | None:
+    """How many characters STM placed around ``response`` to make ``surfaced``.
+
+    The added text's own length, without the blank-line joiner (as ``mms hook``
+    records it), so it does not depend on how the response was delivered. ``0``
+    when nothing was added. ``None`` when the engine's result does not say: a
+    plain ``str`` that differs from the response, or a ``SurfacedText`` around
+    other text. The size is not guessed from the string.
+    """
+    if isinstance(surfaced, SurfacedText):
+        if surfaced.response != response:
+            return None
+        return len(surfaced.before) + len(surfaced.after)
+    # ``str``'s own comparison, not one a custom engine's subclass overrides.
+    return 0 if str.__eq__(response, surfaced) is True else None
+
+
 def _rendered(part: str) -> str:
     """``part`` as ``f"{part}"`` renders it, as an exact ``str``."""
     return str.__str__(format(part, ""))

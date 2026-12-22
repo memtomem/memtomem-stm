@@ -61,7 +61,7 @@ def _seeded(tmp_path: Path) -> Path:
     """A metrics DB whose cache table holds one valid bucket: one hit."""
     path = tmp_path / "m.db"
     store = _open(path)
-    store.record_cache_counts({("2026-11-21", "s", "t"): [1, 0, 0, 0]})
+    store.record_cache_counts({("2026-11-21", "s", "t"): [1, 0, 0, 0, 0, 0, 0]})
     store.close()
     return path
 
@@ -72,7 +72,10 @@ def _insert(path: Path, *rows: tuple[str, ...]) -> None:
     db = sqlite3.connect(path)
     try:
         for row in rows:
-            db.execute(f"INSERT INTO {_TABLE} VALUES ('2026-11-21', {', '.join(row)})")
+            db.execute(
+                f"INSERT INTO {_TABLE} (day, server, tool, hits, hit_chars, misses, unstorable) "
+                f"VALUES ('2026-11-21', {', '.join(row)})"
+            )
         db.commit()
     finally:
         db.close()
@@ -305,7 +308,7 @@ class TestFailureAndRetry:
 
         tracker.record(_call())  # record() -> False: nothing written
 
-        assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 4, 0, 0]}
+        assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 4, 0, 0, 0, 0, 0]}
         store.initialize()
         tracker.record(_call())
         tracker.record(_call())
@@ -344,7 +347,7 @@ class TestConcurrency:
             try:
                 barrier.wait()
                 for _ in range(rounds):
-                    store.record_cache_counts({("2026-11-21", "s", "t"): [1, 2, 0, 0]})
+                    store.record_cache_counts({("2026-11-21", "s", "t"): [1, 2, 0, 0, 0, 0, 0]})
             except BaseException as exc:  # surfaced below
                 errors.append(exc)
             finally:
@@ -437,12 +440,12 @@ class TestFailureAfterTheSavepoint:
         db.close()
 
         with pytest.raises(sqlite3.IntegrityError, match="cache failure"):
-            store.record(_call(), cache_deltas={(_today(), "s", "t"): [1, 7, 0, 0]})
+            store.record(_call(), cache_deltas={(_today(), "s", "t"): [1, 7, 0, 0, 0, 0, 0]})
 
         tracker = TokenTracker(metrics_store=store)
         tracker.record_cache_hit(chars=7, server="s", tool="t")
         tracker.record(_call())  # swallowed by the tracker, counts kept
-        assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 7, 0, 0]}
+        assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 7, 0, 0, 0, 0, 0]}
         db = sqlite3.connect(path)
         db.execute("DROP TRIGGER cache_rollback")
         db.commit()
@@ -551,7 +554,7 @@ class TestInstallAndReader:
     def test_marker_that_is_not_utf8_leaves_the_counters_readable(self, tmp_path: Path) -> None:
         path = tmp_path / "m.db"
         store = _open(path)
-        store.record_cache_counts({("2026-11-21", "s", "t"): [3, 30, 1, 0]})
+        store.record_cache_counts({("2026-11-21", "s", "t"): [3, 30, 1, 0, 0, 0, 0]})
         store.close()
         db = sqlite3.connect(path)
         db.execute(
@@ -614,7 +617,17 @@ class TestInstallAndReader:
         path = tmp_path / "m.db"
         store = _open(path)
         store.record_cache_counts(
-            {("2026-11-21", "s", "t"): [1, 0, 9_007_199_254_740_993, 9_007_199_254_740_992]}
+            {
+                ("2026-11-21", "s", "t"): [
+                    1,
+                    0,
+                    9_007_199_254_740_993,
+                    9_007_199_254_740_992,
+                    0,
+                    0,
+                    0,
+                ]
+            }
         )
         store.close()
         summary = read_cache_summary(path)
@@ -629,8 +642,8 @@ class TestInstallAndReader:
         store = _open(path)
         store.record_cache_counts(
             {
-                ("2026-11-21", "s", "a"): [9_000_000_000_000_000_000, 0, 0, 0],
-                ("2026-11-21", "s", "b"): [9_000_000_000_000_000_001, 0, 0, 0],
+                ("2026-11-21", "s", "a"): [9_000_000_000_000_000_000, 0, 0, 0, 0, 0, 0],
+                ("2026-11-21", "s", "b"): [9_000_000_000_000_000_001, 0, 0, 0, 0, 0, 0],
             }
         )
         store.close()
@@ -647,8 +660,8 @@ class TestInstallAndReader:
         store = _open(path)
         store.record_cache_counts(
             {
-                ("2026-11-21", "s", "a"): [1, 9_000_000_000_000_000_000, 2**53 + 1, 2**53],
-                ("2026-11-21", "s", "b"): [0, 9_000_000_000_000_000_000, 0, 0],
+                ("2026-11-21", "s", "a"): [1, 9_000_000_000_000_000_000, 2**53 + 1, 2**53, 0, 0, 0],
+                ("2026-11-21", "s", "b"): [0, 9_000_000_000_000_000_000, 0, 0, 0, 0, 0],
             }
         )
         store.close()
@@ -859,7 +872,7 @@ class TestPeriodicFlush:
             started = time.monotonic()
             tracker.flush_cache_counts(periodic=True)
             assert time.monotonic() - started < 1.0
-            assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 5, 0, 0]}
+            assert tracker._cache_deltas == {(_today(), "s", "t"): [1, 5, 0, 0, 0, 0, 0]}
             assert store._db.execute("PRAGMA busy_timeout").fetchone()[0] == before
         finally:
             other.rollback()
@@ -980,14 +993,16 @@ class TestFlushConnection:
         try:
             with pytest.raises(sqlite3.OperationalError):
                 store.record_cache_counts(
-                    {("2026-11-21", "s", "t"): [1, 0, 0, 0]}, busy_timeout_ms=50
+                    {("2026-11-21", "s", "t"): [1, 0, 0, 0, 0, 0, 0]}, busy_timeout_ms=50
                 )
         finally:
             other.rollback()
             other.close()
         assert store._db.execute("PRAGMA busy_timeout").fetchone()[0] == before
         assert store._fast_db is None  # dropped after the failure
-        store.record_cache_counts({("2026-11-21", "s", "t"): [1, 0, 0, 0]}, busy_timeout_ms=50)
+        store.record_cache_counts(
+            {("2026-11-21", "s", "t"): [1, 0, 0, 0, 0, 0, 0]}, busy_timeout_ms=50
+        )
         fast = store._fast_db
         assert fast is not None
         # Tuned like the main connection, with the short budget actually set.
@@ -997,7 +1012,9 @@ class TestFlushConnection:
             == (store._db.execute("PRAGMA synchronous").fetchone()[0])
         )
         # A different budget on reuse is honoured, not the one it opened with.
-        store.record_cache_counts({("2026-11-21", "s", "t"): [0, 0, 0, 0]}, busy_timeout_ms=20)
+        store.record_cache_counts(
+            {("2026-11-21", "s", "t"): [0, 0, 0, 0, 0, 0, 0]}, busy_timeout_ms=20
+        )
         assert store._fast_db is not None
         assert store._fast_db.execute("PRAGMA busy_timeout").fetchone()[0] == 20
         store.close()

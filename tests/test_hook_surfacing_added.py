@@ -329,7 +329,9 @@ class TestRetainedRead:
         }
         assert hook["recorded_calls"] == 1
         row_reads = [sql for sql in statements if "surfacing_added_chars" in sql]
-        assert len(row_reads) == 1, "only the hook read fetches the rows"
+        assert ["source = 'hook'" in sql for sql in row_reads] == [False, True], (
+            "each filter reads its own source's rows and no other's"
+        )
 
     def test_a_row_committed_between_the_two_statements_is_in_neither(self, tmp_path, monkeypatch):
         """Status not requested, WAL file: the totals and the hook-surfacing

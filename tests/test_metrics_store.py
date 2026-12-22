@@ -1157,7 +1157,7 @@ class TestInitializeFastPath:
         fingerprint`` is satisfied by ``trace_id``, so a substring check would
         pass even for a column the fingerprint omits.
         """
-        epoch, columns, indexes, rollup = _SCHEMA_FINGERPRINT.split("|")
+        epoch, columns, indexes, rollup, cache = _SCHEMA_FINGERPRINT.split("|")
         assert epoch.isdigit()
         assert set(columns.split(",")) == set(_MIGRATIONS) | set(_BASE_COLUMNS)
         assert set(indexes.split(",")) == set(_INDEX_NAMES)
@@ -1168,6 +1168,15 @@ class TestInitializeFastPath:
             "proxy_metrics_hook_status_rollup_on_delete_v1",
             "proxy_metrics_hook_status_follow_daily_delete_v1",
             "proxy_cache_daily",
+        ]
+        assert cache.split(",") == [
+            "hits",
+            "hit_chars",
+            "misses",
+            "unstorable",
+            "surfacing_recorded_hits",
+            "surfacing_adding_hits",
+            "surfacing_added_chars",
         ]
 
     def test_base_columns_match_the_create_statement(self):

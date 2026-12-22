@@ -1,6 +1,7 @@
-"""``mms stats``: the line on what surfacing added to hook calls.
+"""``mms stats``: the lines on what surfacing added to hook calls, MCP calls
+and cache hits.
 
-The line hangs under the hook figure it describes and reads that figure's own
+Each line hangs under the figure it describes and reads that figure's own
 summary, so it never mixes two reads.
 """
 
@@ -41,13 +42,19 @@ def _hook(original: int, compressed: int, added: int | None, host: str = "claude
     )
 
 
-def _mcp(original: int, compressed: int) -> CallMetrics:
+def _mcp(
+    original: int,
+    compressed: int,
+    added: int | None = None,
+    accounting: str = "initial_response_v1",
+) -> CallMetrics:
     return CallMetrics(
         server="docs",
         tool="search",
         original_chars=original,
         compressed_chars=compressed,
-        compression_accounting="initial_response_v1",
+        compression_accounting=accounting,
+        surfacing_added_chars=added,
     )
 
 
@@ -161,18 +168,103 @@ class TestText:
             "    surfacing added: not recorded on 2 hook calls"
         ]
 
-    @pytest.mark.parametrize("args", [("--all-time",), ("--source", "mcp")])
-    def test_left_out(self, runner, tmp_path, monkeypatch, args):
+    @pytest.mark.parametrize("source", [(), ("--source", "mcp"), ("--source", "hook")])
+    def test_left_out_under_all_time(self, runner, tmp_path, monkeypatch, source):
         set_home(monkeypatch, tmp_path)
-        _seed(tmp_path, [_mcp(10_000, 2_000), _hook(20_000, 10_000, 1_200)])
+        _seed(tmp_path, [_mcp(10_000, 2_000, 50), _hook(20_000, 10_000, 1_200)])
 
-        assert _surfacing_lines(_lines(runner, *args)) == []
+        assert _surfacing_lines(_lines(runner, "--all-time", *source)) == []
 
-    def test_no_hook_rows(self, runner, tmp_path, monkeypatch):
+    def test_a_source_filter_leaves_the_other_sources_line_out(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        _seed(tmp_path, [_mcp(10_000, 2_000)])
+        _seed(tmp_path, [_mcp(10_000, 2_000, 50), _hook(20_000, 10_000, 1_200)])
+
+        assert _surfacing_lines(_lines(runner, "--source", "mcp")) == [
+            "    surfacing added 50 chars on 1 of 1 recorded MCP call; net 7,950 saved on that call"
+        ]
+        assert _surfacing_lines(_lines(runner, "--source", "hook")) == [
+            "    surfacing added 1,200 chars on 1 of 1 recorded hook call; "
+            "net 8,800 saved on that call"
+        ]
+
+    def test_error_rows_alone_print_no_line(self, runner, tmp_path, monkeypatch):
+        set_home(monkeypatch, tmp_path)
+        error = CallMetrics(
+            server="docs", tool="search", original_chars=0, compressed_chars=0, is_error=True
+        )
+        _seed(tmp_path, [error])
 
         assert _surfacing_lines(_lines(runner)) == []
+
+    def test_the_mcp_line_follows_the_mcp_source_line(self, runner, tmp_path, monkeypatch):
+        set_home(monkeypatch, tmp_path)
+        _seed(
+            tmp_path,
+            [
+                _mcp(10_000, 2_000, 1_500),
+                _mcp(1_000, 1_000, 0),
+                _mcp(500, 100),
+                _hook(20_000, 10_000, 1_200),
+            ],
+        )
+
+        lines = _lines(runner)
+
+        mcp = next(i for i, line in enumerate(lines) if line.startswith("    mcp   calls: 3"))
+        assert lines[mcp + 1] == (
+            "      surfacing added 1,500 chars on 1 of 2 recorded MCP calls; "
+            "net 6,500 saved on those calls (1 MCP call did not record it)"
+        )
+
+    def test_structured_deliveries_have_their_own_line_without_a_net(
+        self, runner, tmp_path, monkeypatch
+    ):
+        set_home(monkeypatch, tmp_path)
+        structured = "initial_structured_v1"
+        _seed(
+            tmp_path,
+            [
+                _mcp(10_000, 2_000, 300, structured),
+                _mcp(10_000, 2_000, 0, structured),
+                _mcp(10_000, 2_000, None, structured),
+            ],
+        )
+
+        lines = _lines(runner)
+
+        at = next(i for i, line in enumerate(lines) if line.startswith("  Structured delivery: 3"))
+        assert lines[at + 1] == (
+            "    surfacing added 300 chars on 1 of 2 recorded structured calls "
+            "(before JSON escaping) (1 structured call did not record it)"
+        )
+        assert _surfacing_lines(lines) == [lines[at + 1]]
+
+    @pytest.mark.parametrize(
+        ("counts", "expected"),
+        [
+            (
+                [3, 900, 0, 0, 2, 1, 400],
+                "    surfacing added 400 chars on 1 of 2 recorded hits (1 hit did not record it)",
+            ),
+            ([1, 900, 0, 0, 1, 1, 400], "    surfacing added 400 chars on 1 of 1 recorded hit"),
+            ([2, 900, 0, 0, 0, 0, 0], "    surfacing added: not recorded on 2 hits"),
+            ([0, 0, 4, 0, 0, 0, 0], None),
+        ],
+    )
+    @pytest.mark.parametrize("args", [(), ("--all-time",)])
+    def test_cache_hits(self, runner, tmp_path, monkeypatch, counts, expected, args):
+        set_home(monkeypatch, tmp_path)
+        store = MetricsStore(_seed(tmp_path, []))
+        store.initialize()
+        store.record_cache_counts({("2026-12-01", "docs", "search"): counts})
+        store.close()
+
+        lines = _lines(runner, *args)
+
+        at = next(i for i, line in enumerate(lines) if line.startswith("  served from cache:"))
+        assert _surfacing_lines(lines) == ([expected] if expected else [])
+        if expected:
+            assert lines[at + 1] == expected
 
     def test_a_row_written_after_the_totals_were_read_is_not_in_the_line_under_them(
         self, runner, tmp_path, monkeypatch
@@ -218,7 +310,7 @@ class TestText:
         from memtomem_stm.proxy import metrics_store
 
         set_home(monkeypatch, tmp_path)
-        _seed(tmp_path, [_mcp(10_000, 2_000), _hook(20_000, 10_000, 1_000)])
+        _seed(tmp_path, [_mcp(10_000, 2_000, 0), _hook(20_000, 10_000, 1_000)])
         real = metrics_store.read_compression_summary
         reads: list[object] = []
 
@@ -239,9 +331,40 @@ class TestText:
         assert "hook" in reads[1:]
         assert any(line.startswith("    hook  calls: 2") for line in lines)
         assert _surfacing_lines(lines) == [
+            "      surfacing added 0 chars on 0 of 1 recorded MCP call; net 8,000 saved on that call",
             "      surfacing added 8,000 chars on 2 of 2 recorded hook calls; "
-            "net 42,000 saved on those calls"
+            "net 42,000 saved on those calls",
         ]
+
+    def test_under_the_mcp_source_line_it_reads_the_mcp_summary(
+        self, runner, tmp_path, monkeypatch
+    ):
+        """An MCP row lands between the aggregate read and the MCP one: the
+        line under the MCP figure counts it, as that figure does."""
+        from memtomem_stm.proxy import metrics_store
+
+        set_home(monkeypatch, tmp_path)
+        _seed(tmp_path, [_mcp(10_000, 2_000, 100), _hook(20_000, 10_000, 1_000)])
+        real = metrics_store.read_compression_summary
+        reads: list[object] = []
+
+        def _write_after_first_read(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not reads:
+                _seed(tmp_path, [_mcp(5_000, 1_000, 700)])
+            reads.append(kwargs.get("source"))
+            return result
+
+        monkeypatch.setattr(metrics_store, "read_compression_summary", _write_after_first_read)
+
+        lines = _lines(runner)
+
+        assert reads[0] is None
+        mcp = next(i for i, line in enumerate(lines) if line.startswith("    mcp   calls: 2"))
+        assert lines[mcp + 1] == (
+            "      surfacing added 800 chars on 2 of 2 recorded MCP calls; "
+            "net 11,200 saved on those calls"
+        )
 
 
 class TestJson:
@@ -262,6 +385,16 @@ class TestJson:
         assert data["compression"]["hook_surfacing"] == expected
         assert data["compression_by_source"]["hook"]["hook_surfacing"] == expected
         assert data["compression_by_source"]["mcp"]["hook_surfacing"] == dict.fromkeys(expected, 0)
+        mcp = data["compression_by_source"]["mcp"]["mcp_surfacing"]
+        assert data["compression"]["mcp_surfacing"] == mcp
+        assert (mcp["recorded_calls"], mcp["unrecorded_calls"]) == (0, 1)
+        assert mcp["structured"]["unrecorded_calls"] == 0
+        assert data["cache"]["surfacing"] == {
+            "recorded_hits": 0,
+            "unrecorded_hits": 0,
+            "adding_hits": 0,
+            "added_chars": 0,
+        }
 
     def test_null_under_all_time(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
@@ -271,3 +404,4 @@ class TestJson:
 
         assert data["compression"]["available"] is True
         assert data["compression"]["hook_surfacing"] is None
+        assert data["compression"]["mcp_surfacing"] is None

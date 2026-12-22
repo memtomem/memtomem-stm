@@ -95,10 +95,11 @@ def _mixed_metrics() -> list[CallMetrics]:
 def _comparable(summary: dict[str, Any]) -> dict[str, Any]:
     """The keys both readers share, with per-tool rows order-independent.
 
-    ``context_query`` and ``hook_surfacing`` are left out like ``tuner_calls``
-    below: they are counted from the retained rows only and are not rolled up.
+    ``context_query`` and the two surfacing-size objects are left out like
+    ``tuner_calls`` below: they are counted from the retained rows only and are
+    not rolled up.
     """
-    retained_only = ("path", "rollup", "context_query", "hook_surfacing")
+    retained_only = ("path", "rollup", "context_query", "hook_surfacing", "mcp_surfacing")
     out = {k: v for k, v in summary.items() if k not in retained_only}
     out["by_tool"] = sorted(
         ({k: v for k, v in row.items() if k != "tuner_calls"} for row in out["by_tool"]),
@@ -444,7 +445,7 @@ class TestInstallation:
         path = tmp_path / "m.db"
         _record_all(path, _mixed_metrics(), max_history=1_000_000)
         store = _open(path)
-        store.record_cache_counts({("2026-11-21", "s", "t"): [2, 20, 1, 0]})
+        store.record_cache_counts({("2026-11-21", "s", "t"): [2, 20, 1, 0, 0, 0, 0]})
         store.close()
         first = _meta(path)
         before = read_compression_summary(path)
