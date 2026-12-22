@@ -192,6 +192,23 @@ def test_a_header_change_still_changes_the_fingerprint(tmp_path: Path) -> None:
     )
 
 
+def test_the_block_style_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    """The daemon renders the block, so a hook that asks for another style
+    must not reach it. Leaving the setting unset asks for ``full``."""
+    _write_key(tmp_path, _KEY_A)
+    unset, full, compact = _config(tmp_path), _config(tmp_path), _config(tmp_path)
+    full.surfacing.block_style = "full"
+    compact.surfacing.block_style = "compact"
+
+    fp_unset, fp_full, fp_compact = (
+        discovery.config_fingerprint(config, create_key=False) for config in (unset, full, compact)
+    )
+
+    assert fp_unset is not None
+    assert fp_unset == fp_full
+    assert fp_unset != fp_compact
+
+
 def test_a_reader_gets_none_and_creates_nothing(tmp_path: Path) -> None:
     data_dir = tmp_path / "fresh"
 

@@ -150,6 +150,31 @@ class SurfacingConfig(BaseModel):
     # see memories first.
     injection_mode: Literal["prepend", "append", "section"] = "append"
     section_header: str = "## Relevant Memories"
+    block_style: Literal["full", "compact"] = "full"
+    """How much the injected block carries besides the memory previews.
+
+    ``full`` (default) renders, when a rating handle is advertised, the
+    rating options and a per-memory rating example under the
+    ``_surfacing_id`` line; the memory id on each retrieved bullet whose id
+    can be shown; and a namespace badge on every bullet outside
+    ``default_namespace``.
+
+    ``compact`` keeps the header, the untrusted-data line, the
+    ``_surfacing_id`` line, the relevance bucket and the previews, and changes
+    three things. The rating lines become one copyable
+    ``stm_surfacing_feedback`` call. Bullets carry no memory id, so a block
+    with a rating handle can be rated as a whole and shows no id to rate one
+    memory with. A retrieved bullet's namespace
+    badge is left off when the call's repository scope searched that
+    namespace (``project_scope_from_cwd``). Any other badge that ``full``
+    would show is kept and written ``[ns:<namespace>]``, so that it cannot be
+    read as a relevance bucket; a call without a repository scope keeps them
+    all. Pinned Context bullets render as in ``full``.
+
+    Under a tight ``max_injection_chars`` the shorter bullets can keep a
+    memory that ``full`` would have dropped, so the two styles can deliver
+    different memories for the same results.
+    Env: ``MEMTOMEM_STM_SURFACING__BLOCK_STYLE``."""
     default_namespace: str | None = None
     exclude_namespaces: list[str] = Field(default_factory=lambda: ["claude-plans", "codex"])
     """fnmatch patterns over a retrieved result's namespace; matching results
@@ -307,8 +332,9 @@ class SurfacingConfig(BaseModel):
     renders as ``0.02`` and passes a ``0.017`` floor. Only pin ``compact``
     for cores that predate the structured format.
 
-    Per-memory feedback fidelity (EN-2/3): the formatter renders each
-    memory's ``chunk.id`` so the agent can rate memories individually via
+    Per-memory feedback fidelity (EN-2/3): under ``block_style="full"`` the
+    formatter renders the ``chunk.id`` of each retrieved memory whose id can
+    be shown, so the agent can rate memories individually via
     ``stm_surfacing_feedback(ratings=[{"memory_id": ..., "rating": ...}])``.
     Under ``compact`` that id is a content-derived surrogate
     (``sha256(content)[:16]``, see ``mcp_client.py``) rather than the real

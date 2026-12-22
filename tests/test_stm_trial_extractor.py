@@ -223,6 +223,56 @@ def test_parse_injection_foreign_record() -> None:
     assert "\\_x" in parsed.text  # never unsanitized
 
 
+@pytest.mark.parametrize("block_style", ["full", "compact"])
+def test_parse_injection_reads_a_rendered_block_of_either_style(block_style: str) -> None:
+    """The event id, the header digest and the grams of every stored snippet
+    are in the block whichever ``surfacing.block_style`` rendered it. That is
+    about reading a block; the styles differ in the rest of what the agent
+    sees, so one trial's arms have to be rendered in one style."""
+    from types import SimpleNamespace
+
+    from memtomem_stm.surfacing.config import SurfacingConfig
+    from memtomem_stm.surfacing.formatter import SurfacingFormatter
+    from memtomem_stm.surfacing.grams import snippet_grams
+
+    key = b"k" * 32
+    contents = [
+        "call `jwt_handler` before the <refresh> token expires again",
+        "rotate the *signing* keys every ninety days at least",
+    ]
+    results = [
+        SimpleNamespace(
+            chunk=SimpleNamespace(
+                id=f"memory-{index}",
+                content=content,
+                metadata=SimpleNamespace(
+                    source_file=Path("/m/memory/note.md"), namespace="claude:-repo"
+                ),
+            ),
+            score=0.9,
+        )
+        for index, content in enumerate(contents)
+    ]
+    manifest = SurfacingFormatter(SurfacingConfig(block_style=block_style)).render(
+        "response", results, "query", surfacing_id=EVENT_ID, home_namespaces=("claude:-repo",)
+    )
+    assert "\\u0060" in manifest.text.after  # the previews do carry formatter escapes
+
+    parsed = st.parse_injection([manifest.text.after])
+
+    assert parsed.event_id == EVENT_ID
+    assert parsed.stm_wrapped is True
+    assert parsed.header_sha256 == hashlib.sha256(b"## Relevant Memories").hexdigest()
+    block_grams = gram_hashes(parsed.text, key)
+    assert len(manifest.delivered_previews) == 2
+    for preview in manifest.delivered_previews:
+        stored = snippet_grams(preview, key)
+        assert stored
+        assert set(stored) <= block_grams
+    absent = snippet_grams("words that this block never rendered anywhere", key)
+    assert absent and not set(absent) & block_grams
+
+
 # ── extraction ─────────────────────────────────────────────────────────
 
 

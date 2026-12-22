@@ -2293,6 +2293,7 @@ class SurfacingEngine:
         *,
         scope: _TimerScope,
         host: _HostCall = _NO_HOST_CALL,
+        project_scope: ProjectScope = INACTIVE,
     ) -> str:
         """Render a cached surfacing result into the response_text, or pass
         the response through unchanged if the cache entry is an empty list
@@ -2398,6 +2399,7 @@ class SurfacingEngine:
             query,
             surfacing_id=advertised_id,
             score_floor=score_floor,
+            home_namespaces=project_scope.namespaces,
         )
         delivered_ids = list(manifest.delivered_ids)
         delivered_set = set(delivered_ids)
@@ -2469,6 +2471,7 @@ class SurfacingEngine:
                         cached,
                         query,
                         score_floor=score_floor,
+                        home_namespaces=project_scope.namespaces,
                     )
         # Counted once the call is past the point it can be cancelled at: a
         # hit whose event write was still queued when the client hung up
@@ -2547,7 +2550,14 @@ class SurfacingEngine:
             # so ``ltm_attempted`` stays false and ``surface()`` gives the slot
             # back (#1000).
             return await self._render_cached(
-                cached, response_text, query, server, tool, scope=scope, host=host
+                cached,
+                response_text,
+                query,
+                server,
+                tool,
+                scope=scope,
+                host=host,
+                project_scope=project_scope,
             )
 
         async with self._key_locks.hold(cache_key):
@@ -2557,7 +2567,14 @@ class SurfacingEngine:
             if cached is not None:
                 self._observability.record_cache("hit")
                 return await self._render_cached(
-                    cached, response_text, query, server, tool, scope=scope, host=host
+                    cached,
+                    response_text,
+                    query,
+                    server,
+                    tool,
+                    scope=scope,
+                    host=host,
+                    project_scope=project_scope,
                 )
             self._observability.record_cache("miss")
             # Recorded before the window check below: the lookup happened
@@ -3076,6 +3093,7 @@ class SurfacingEngine:
             surfacing_id=advertised_id,
             scratch_items=scratch_items,
             score_floor=min_score,
+            home_namespaces=project_scope.namespaces,
         )
         delivered_ids = list(manifest.delivered_ids)
         delivered_set = set(delivered_ids)
@@ -3166,6 +3184,7 @@ class SurfacingEngine:
                         query,
                         scratch_items=scratch_items,
                         score_floor=min_score,
+                        home_namespaces=project_scope.namespaces,
                     )
 
         if arm == _WITHHELD:

@@ -6352,3 +6352,170 @@ class TestSurfaceCarriesTheBoundary:
             self._check(out)
             assert "mem content" in out
             assert ("surfacing_id" in out) is not record_fails
+
+
+# ── Compact block style: the namespace badge follows the repository scope ────
+
+_INSIDE_UNBADGED = "- **notes/test.md** [related]: inside memory"
+_INSIDE_BADGED = "- **notes/test.md** [ns:claude:-r] [related]: inside memory"
+_OUTSIDE_BADGED = "- **notes/test.md** [ns:claude:-elsewhere] [related]: outside memory"
+
+
+def _compact_engine(adapter, **engine_kwargs) -> SurfacingEngine:
+    config = _make_config(block_style="compact", **engine_kwargs.pop("config", {}))
+    engine = SurfacingEngine(config=config, mcp_adapter=adapter, **engine_kwargs)
+    engine._project_scopes = _StubScopes({"/r": _scope(*_REPO_SCOPE)})
+    return engine
+
+
+def _inside_and_outside() -> list[FakeSearchResult]:
+    """One memory from a namespace the ``/r`` scope searches, one from outside it."""
+    return [
+        _ns_result("inside memory", "claude:-r"),
+        _ns_result("outside memory", "claude:-elsewhere"),
+    ]
+
+
+def _failing_tracker() -> MagicMock:
+    tracker = MagicMock()
+    tracker.record_surfacing = MagicMock(side_effect=RuntimeError("DB locked"))
+    tracker.store = MagicMock()
+    tracker.store.mark_surfaced = MagicMock()
+    tracker.store.get_seen_ids = MagicMock(return_value=[])
+    return tracker
+
+
+class TestCompactBlockFollowsTheRepositoryScope:
+    """Every render the engine makes for a scoped hook call leaves the badge
+    off a memory the scope searched and keeps it on one it did not."""
+
+    @staticmethod
+    def _check_scoped(out: str) -> None:
+        assert _INSIDE_UNBADGED in out
+        assert _OUTSIDE_BADGED in out
+        assert "claude:-r]" not in out
+
+    async def test_miss_and_cache_hit(self):
+        adapter = _make_mcp_adapter(_inside_and_outside())
+        engine = _compact_engine(adapter)
+
+        miss = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+        hit = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+
+        assert adapter.search.await_count == 1  # the second call was a cache hit
+        self._check_scoped(miss)
+        assert hit == miss  # no tracker, so no event id differs between the two
+
+    async def test_renders_made_after_a_failed_event_write(self, caplog):
+        """A failed event write renders the block again without the rating
+        handle, on the miss and on the hit."""
+        adapter = _make_mcp_adapter(_inside_and_outside())
+        engine = _compact_engine(adapter, feedback_tracker=_failing_tracker())
+
+        miss = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+        assert "Failed to record surfacing event" in caplog.text
+        caplog.clear()
+        hit = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+        assert "Failed to record cached surfacing event" in caplog.text
+
+        assert adapter.search.await_count == 1
+        for out in (miss, hit):
+            assert "surfacing_id" not in out  # this is the second render
+            self._check_scoped(out)
+
+    async def test_hit_found_while_waiting_for_the_same_query(self):
+        """Two identical calls at once: the second finds the first one's
+        answer only after waiting for it, through the second cache lookup."""
+        results = _inside_and_outside()
+        adapter = AsyncMock()
+        searching, release = asyncio.Event(), asyncio.Event()
+
+        async def held_search(**_kwargs):
+            searching.set()
+            await release.wait()
+            return (results, [], "ok")
+
+        adapter.search = AsyncMock(side_effect=held_search)
+        engine = _compact_engine(adapter)
+        lookups: list[bool] = []
+        cache_get = engine._cache.get
+
+        def recording_get(key):
+            found = cache_get(key)
+            lookups.append(found is not None)
+            return found
+
+        engine._cache.get = recording_get
+
+        tasks: list[asyncio.Task[str]] = []
+
+        def call() -> asyncio.Task[str]:
+            tasks.append(
+                asyncio.create_task(
+                    engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+                )
+            )
+            return tasks[-1]
+
+        try:
+            async with asyncio.timeout(5.0):  # a regression fails here instead of hanging
+                call()
+                await searching.wait()
+                call()
+                while len(lookups) < 3:  # first: two misses; second: its miss before the lock
+                    await asyncio.sleep(0)
+                release.set()
+                outs = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert lookups == [False, False, False, True]  # the hit is the lookup under the lock
+
+        assert adapter.search.await_count == 1  # one of the two was served from the cache
+        for out in outs:
+            self._check_scoped(out)
+
+    @pytest.mark.parametrize(
+        ("config", "server", "tool", "args", "cwd"),
+        [
+            ({}, "gh", "read_file", VALID_ARGS, None),  # a proxied call carries no cwd
+            ({}, "builtin", "Read", _READ_ARGS, "/elsewhere"),  # no scope for this cwd
+            ({"project_scope_from_cwd": False}, "builtin", "Read", _READ_ARGS, "/r"),
+        ],
+    )
+    async def test_a_call_without_a_scope_keeps_every_badge(self, config, server, tool, args, cwd):
+        adapter = _make_mcp_adapter(_inside_and_outside())
+        engine = _compact_engine(adapter, config=config)
+
+        out = await engine.surface(server, tool, args, LONG_RESPONSE, cwd=cwd)
+
+        assert _INSIDE_BADGED in out
+        assert _OUTSIDE_BADGED in out
+
+    async def test_a_pinned_namespace_hides_only_its_own_badge(self):
+        """A pinned namespace switches the repository scope off, and the
+        existing rule for ``default_namespace`` still applies."""
+        results = [*_inside_and_outside(), _ns_result("shared memory", "shared:r")]
+        adapter = _make_mcp_adapter(results)
+        engine = _compact_engine(adapter, config={"default_namespace": "claude:-r"})
+        stub = engine._project_scopes
+
+        out = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+
+        assert stub.asked == []
+        assert _INSIDE_UNBADGED in out
+        assert _OUTSIDE_BADGED in out
+        # ``shared:r`` is in the ``/r`` scope, which this call did not use.
+        assert "- **notes/test.md** [ns:shared:r] [related]: shared memory" in out
+
+    async def test_full_style_ignores_the_scope(self):
+        adapter = _make_mcp_adapter(_inside_and_outside())
+        engine = SurfacingEngine(config=_make_config(), mcp_adapter=adapter)
+        engine._project_scopes = _StubScopes({"/r": _scope(*_REPO_SCOPE)})
+
+        out = await engine.surface("builtin", "Read", _READ_ARGS, LONG_RESPONSE, cwd="/r")
+
+        assert "[claude:-r] `" in out
+        assert "[claude:-elsewhere] `" in out
