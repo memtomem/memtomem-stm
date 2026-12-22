@@ -619,8 +619,8 @@ _STATUS_SEED = (
 # Only *recorded* rows reach it, by the rule ``_read_added_by_surfacing``
 # applies to retained ones (``_recorded_terms``). The unrecorded calls are not
 # stored: they are the daily hook bucket's ``legacy_calls`` minus
-# ``recorded_calls``. So calls trimmed before this table existed count as
-# unrecorded with nothing to seed, and so does a call this trigger missed.
+# ``recorded_calls``. So calls the daily rollup counted before this table existed
+# are unrecorded with nothing to seed, and so is a call this trigger missed.
 #
 # The price is a weaker check than the status rollup's, which counts every
 # call: a missed trim leaves no deficit to see, and rows that outlived a reset
@@ -915,7 +915,8 @@ def read_compression_all_time(
 
     ``hook_surfacing`` adds the trimmed hook rows from their own rollup (#1812)
     and is ``None`` while that one cannot be shown to agree with the daily
-    rollup (:func:`_read_rolled_up_hook_surfacing`). ``mcp_surfacing`` and
+    rollup (:func:`_read_rolled_up_hook_surfacing`); under ``source='mcp'`` it
+    is zeros without that check. ``mcp_surfacing`` and
     ``context_query`` are not kept for trimmed rows and are always ``None``.
     """
     return _read_compression(
@@ -1449,8 +1450,9 @@ def _read_rolled_up_hook_surfacing(
 
     None when the rollup (#1812) cannot be shown to agree with the daily one:
     its table or a trigger is missing, a trigger is not this version's, a row
-    has no daily hook bucket, a bucket holds counts its trigger could not have
-    left beside the daily ``legacy_calls``, or SQLite fails on the comparison.
+    has no daily hook bucket or shares one, a bucket holds counts its trigger
+    could not have left beside the daily ``legacy_calls``, or SQLite fails on
+    the comparison.
     The check is file-wide; ``tool`` only selects what is added up.
 
     A counter leaves SQLite only when stored as an integer, so a fractional,
@@ -1459,20 +1461,27 @@ def _read_rolled_up_hook_surfacing(
 
     Called inside the caller's read transaction, like the retained half.
     """
-    found = db.execute(
-        "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN (?, ?, ?)",
-        (_SURFACING_DAILY_TABLE, *_SURFACING_TRIGGER_STORED_SQL),
-    ).fetchall()
-    if not any(kind == "table" and name == _SURFACING_DAILY_TABLE for kind, name, _ in found):
-        return None
-    for trigger, stored in _SURFACING_TRIGGER_STORED_SQL.items():
-        if ("trigger", trigger, stored) not in found:
-            return None
     values = dict.fromkeys((*_SURFACING_COUNTERS, "unrecorded_calls"), 0)
     same_bucket = "d.day = s.day AND d.server = s.server AND d.tool = s.tool"
     counters = ", ".join(_stored_integer(f"s.{name}") for name in _SURFACING_COUNTERS)
     selected = "1" if tool is None else "d.tool = ?"
     try:
+        found = db.execute(
+            "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN (?, ?, ?)",
+            (_SURFACING_DAILY_TABLE, *_SURFACING_TRIGGER_STORED_SQL),
+        ).fetchall()
+        if not any(kind == "table" and name == _SURFACING_DAILY_TABLE for kind, name, _ in found):
+            return None
+        for trigger, stored in _SURFACING_TRIGGER_STORED_SQL.items():
+            if ("trigger", trigger, stored) not in found:
+                return None
+        # No key guards a table STM did not create: two rows of one bucket would
+        # each fit it alone and count its calls twice.
+        if db.execute(
+            f"SELECT 1 FROM {_SURFACING_DAILY_TABLE} "
+            "GROUP BY day, server, tool HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone():
+            return None
         if db.execute(
             f"SELECT 1 FROM {_SURFACING_DAILY_TABLE} s WHERE NOT EXISTS "
             f"(SELECT 1 FROM {_DAILY_TABLE} d WHERE d.source = 'hook' COLLATE BINARY "
@@ -1546,7 +1555,8 @@ def _read_compression(
         # What surfacing added on the hook rows and on the MCP rows among these
         # totals, read with them (see ``_read_added_by_surfacing``). ``None``
         # unless the read of a file with the column completed. Under all time
-        # the hook value also needs its rollup to agree with the daily one,
+        # the hook value also needs its rollup to agree with the daily one
+        # (except under ``source='mcp'``, which has no hook rows to count),
         # and the MCP value is always ``None``: it is not rolled up.
         "hook_surfacing": None,
         "mcp_surfacing": None,

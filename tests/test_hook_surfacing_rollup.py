@@ -184,18 +184,26 @@ class TestConservation:
         assert _all_time(trimmed) is None
         assert _all_time(trimmed, source="mcp") == _value(0, 0, 0, 0, 0)
 
-    @pytest.mark.parametrize("when", ["row", "trim"])
-    def test_one_snapshot(self, path, monkeypatch, when):
-        """A write committed just before the rollup is read: a new recorded
-        call is in neither half, a trim neither drops nor doubles a call."""
+    @pytest.mark.parametrize(
+        ("when", "before"),
+        [
+            ("row", "typeof(original_chars)"),  # after the totals, before the retained rows
+            ("row", f"JOIN {_TABLE}"),  # after the retained rows, before the rollup
+            ("trim", f"JOIN {_TABLE}"),
+        ],
+        ids=["row-before-retained", "row-before-rollup", "trim-before-rollup"],
+    )
+    def test_one_snapshot(self, path, monkeypatch, when, before):
+        """A write committed between two of the reads: a new recorded call is
+        in neither half, a trim neither drops nor doubles a call."""
         _add(path, 100)
         _add(path, 10)
         writer = sqlite3.connect(path)
         landed: list[str] = []
         real = sqlite3.connect
 
-        def _write_before_the_rollup_read(sql: str) -> None:
-            if f"JOIN {_TABLE}" in sql and not landed:
+        def _write_between_the_reads(sql: str) -> None:
+            if before in sql and not landed:
                 landed.append(when)
                 if when == "row":
                     writer.execute(
@@ -208,7 +216,7 @@ class TestConservation:
 
         def _traced(*args: Any, **kwargs: Any) -> sqlite3.Connection:
             db = real(*args, **kwargs)
-            db.set_trace_callback(_write_before_the_rollup_read)
+            db.set_trace_callback(_write_between_the_reads)
             return db
 
         monkeypatch.setattr(sqlite3, "connect", _traced)
@@ -385,6 +393,36 @@ class TestIntegrity:
             f"CREATE TABLE {_TABLE} AS SELECT day, server, tool, recorded_calls, adding_calls, "
             "added_chars FROM copied",
         )
+        summary = read_compression_all_time(trimmed)
+        assert summary["hook_surfacing"] is None
+        assert (summary["error"], summary["total_calls"]) == (None, 3)
+
+    def test_a_table_holding_a_bucket_twice_hides_the_figure(self, trimmed):
+        """Without the key each copy fits the bucket alone; joined, they would
+        count its calls twice."""
+        self._replace_table(
+            trimmed,
+            f"CREATE TABLE {_TABLE} AS SELECT * FROM copied UNION ALL SELECT * FROM copied",
+        )
+        assert len(_table(trimmed)) == 2, "positive control: two copies of one bucket"
+        assert _all_time(trimmed) is None
+
+    def test_a_failed_schema_lookup_hides_only_the_figure(self, trimmed, monkeypatch):
+        real = sqlite3.connect
+
+        class _FailsOnLookup:
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                self._conn = conn
+
+            def execute(self, sql: str, *args: Any) -> Any:
+                if "sqlite_master" in sql and _TABLE in str(args) and _DAILY not in args[0]:
+                    raise sqlite3.OperationalError("injected")
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._conn, name)
+
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: _FailsOnLookup(real(*a, **k)))
         summary = read_compression_all_time(trimmed)
         assert summary["hook_surfacing"] is None
         assert (summary["error"], summary["total_calls"]) == (None, 3)

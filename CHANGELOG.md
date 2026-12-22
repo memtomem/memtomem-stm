@@ -44,14 +44,15 @@ changes inline only. See the deprecation policy in
   `--all-time`; the cache line is all-time.
 - `mms stats --all-time` shows what surfacing added to hook calls, trimmed
   ones included. Their sizes are kept in a new daily table fed by a delete
-  trigger; calls trimmed before it existed are counted apart, as having no
-  usable value, not as zero (#1812).
+  trigger; calls the daily rollup had already counted by then are counted
+  apart, as having no usable value, not as zero (#1812).
   **Behavior change**: the next time the MCP server, `mms tune` or `mms hook`
   opens the metrics DB it creates `proxy_metrics_hook_surfacing_daily` and two
   triggers. After that `--all-time` prints the hook `surfacing added` line, and
-  `--json --all-time` carries `hook_surfacing` where it had `null`: the counts,
-  zeros in the `mcp` summary, or `null` while the table does not agree with the
-  daily rollup. The MCP lines are still left out.
+  `--json --all-time` carries the counts in `hook_surfacing` where it had
+  `null`, which it keeps while the table does not agree with the daily rollup.
+  In the `mcp` summary it is all zeros instead of `null` right away. The MCP
+  lines are still left out.
 
 ## [0.8.3] — 2026-12-19
 
