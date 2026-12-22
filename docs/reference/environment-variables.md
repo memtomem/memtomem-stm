@@ -175,6 +175,7 @@ Status meanings:
 | `MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS` | positive finite float | `3.0` | LTM search deadline. `inf` is refused. | Bundled |
 | `MEMTOMEM_STM_SURFACING__INJECTION_MODE` | `prepend / append / section` | `append` | Memory-block placement. | Bundled |
 | `MEMTOMEM_STM_SURFACING__SECTION_HEADER` | string | `## Relevant Memories` | Header for section-mode injection. | Bundled |
+| `MEMTOMEM_STM_SURFACING__BLOCK_STYLE` | `full / compact` | `full` | How much the injected block carries besides the memory previews. | Bundled |
 | `MEMTOMEM_STM_SURFACING__DEFAULT_NAMESPACE` | string or `null` | — | Default Core namespace. | Bundled |
 | `MEMTOMEM_STM_SURFACING__EXCLUDE_NAMESPACES` | JSON string array | `["claude-plans","codex"]` | Namespace patterns never injected by surfacing. | Bundled |
 | `MEMTOMEM_STM_SURFACING__PROJECT_SCOPE_FROM_CWD` | boolean | `true` | Limit hook-call search to the current repository's namespaces. | Bundled |

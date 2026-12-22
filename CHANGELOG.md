@@ -28,6 +28,29 @@ changes inline only. See the deprecation policy in
   `memtomem_stm.surfacing.trial_analysis`, and
   `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for
   events the outcome resolver skips (#1818).
+- `surfacing.block_style` (`MEMTOMEM_STM_SURFACING__BLOCK_STYLE`, default
+  `full`) chooses how much the injected memory block carries besides the
+  previews. `compact` replaces the rating lines with one copyable
+  `stm_surfacing_feedback` call, leaves the memory id off each bullet, and
+  leaves the namespace badge off a retrieved memory whose namespace the
+  call's repository scope searched; a badge it keeps is written
+  `[ns:<namespace>]`. A compact block with a rating handle lets the agent
+  rate the block as a whole and gives it no id to rate one memory with, and
+  under a tight
+  `max_injection_chars` compact can keep a memory that `full` cuts. `full` renders the block it rendered before.
+  **Behavior change**: the setting is part of the daemon's config
+  fingerprint, so after upgrading, a hook (or a proxy with
+  `surfacing.use_daemon`) no longer reaches a daemon an earlier build
+  started, whether or not the setting is set. With the defaults
+  (`hook.auto_spawn`, `hook.fallback=skip`) the first hook call that finds
+  no daemon has a new one started and gets no memories itself. The earlier
+  daemon exits once idle (`daemon.idle_timeout_seconds`, 900 by default; `0`
+  never). To stop it sooner, follow the
+  [Upgrading runbook](docs/guides/operations.md#upgrading): on macOS and
+  Linux `mms daemon stop --all` targets the daemons of every config under
+  the data directory, the current one included; on Windows it does not
+  signal a daemon under another fingerprint, so end that process from Task
+  Manager.
 - `mms stats` shows what surfacing added on the MCP path, not only on hook
   calls: a `surfacing added` line under the MCP figure with the net over the
   calls that recorded it, one under `Structured delivery` without a net, and
