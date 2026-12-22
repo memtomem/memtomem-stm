@@ -71,6 +71,15 @@ def _seed(home: Path, rows: list[CallMetrics]) -> Path:
     return path
 
 
+def _execute(db: Path, statement: str) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(statement)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _lines(runner: CliRunner, *args: str) -> list[str]:
     result = runner.invoke(cli, ["stats", *args])
     assert result.exit_code == 0, result.output
@@ -79,6 +88,13 @@ def _lines(runner: CliRunner, *args: str) -> list[str]:
 
 def _surfacing_lines(lines: list[str]) -> list[str]:
     return [line for line in lines if "surfacing added" in line]
+
+
+_BOTH_READERS = pytest.mark.parametrize(
+    ("reader", "flags"),
+    [("read_compression_summary", []), ("read_compression_all_time", ["--all-time"])],
+    ids=["retained", "all-time"],
+)
 
 
 class TestText:
@@ -168,12 +184,67 @@ class TestText:
             "    surfacing added: not recorded on 2 hook calls"
         ]
 
-    @pytest.mark.parametrize("source", [(), ("--source", "mcp"), ("--source", "hook")])
-    def test_left_out_under_all_time(self, runner, tmp_path, monkeypatch, source):
+    @pytest.mark.parametrize("source", [[], ["--source", "hook"], ["--source", "mcp"]])
+    def test_all_time_counts_trimmed_hook_calls_and_leaves_mcp_out(
+        self, runner, tmp_path, monkeypatch, source
+    ):
         set_home(monkeypatch, tmp_path)
-        _seed(tmp_path, [_mcp(10_000, 2_000, 50), _hook(20_000, 10_000, 1_200)])
+        db = _seed(tmp_path, [_mcp(10_000, 2_000, 50), _hook(20_000, 10_000, 1_200)])
+        _execute(db, "DELETE FROM proxy_metrics")
+        _seed(tmp_path, [_hook(5_000, 5_000, 300)])
 
-        assert _surfacing_lines(_lines(runner, "--all-time", *source)) == []
+        indent = "    " if source else "      "
+        assert _surfacing_lines(_lines(runner, "--all-time", *source)) == (
+            []
+            if source == ["--source", "mcp"]
+            else [
+                f"{indent}surfacing added 1,500 chars on 2 of 2 recorded hook calls; "
+                "net 8,500 saved on those calls"
+            ]
+        )
+
+    @pytest.mark.parametrize("with_mcp", [False, True])
+    @pytest.mark.parametrize(
+        ("added", "expected"),
+        [
+            (
+                [100, None],
+                "surfacing added 100 chars on 1 of 1 recorded hook call; net 900 saved on that "
+                "call (no usable value for 1 hook call)",
+            ),
+            (
+                [100, 0, None, None],
+                "surfacing added 100 chars on 1 of 2 recorded hook calls; net 1,900 saved on "
+                "those calls (no usable value for 2 hook calls)",
+            ),
+            ([None], "surfacing added: no usable value for 1 hook call"),
+            ([None, None], "surfacing added: no usable value for 2 hook calls"),
+        ],
+    )
+    def test_all_time_does_not_say_a_trimmed_call_recorded_nothing(
+        self, runner, tmp_path, monkeypatch, added, expected, with_mcp
+    ):
+        set_home(monkeypatch, tmp_path)
+        rows = [_hook(2_000, 1_000, value) for value in added]
+        db = _seed(tmp_path, [*rows, *([_mcp(10, 10)] if with_mcp else [])])
+        _execute(db, "DELETE FROM proxy_metrics")
+
+        lines = _lines(runner, "--all-time")
+
+        assert [line.strip() for line in _surfacing_lines(lines)] == [expected]
+
+    def test_left_out_under_all_time_when_its_rollup_does_not_add_up(
+        self, runner, tmp_path, monkeypatch
+    ):
+        set_home(monkeypatch, tmp_path)
+        db = _seed(tmp_path, [_hook(20_000, 10_000, 1_200)])
+        assert len(_surfacing_lines(_lines(runner, "--all-time"))) == 1
+        _execute(db, "DROP TRIGGER proxy_metrics_hook_surfacing_rollup_on_delete_v1")
+
+        lines = _lines(runner, "--all-time")
+
+        assert _surfacing_lines(lines) == []
+        assert "  calls: 1  (errors: 0)" in lines
 
     def test_a_source_filter_leaves_the_other_sources_line_out(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
@@ -266,8 +337,9 @@ class TestText:
         if expected:
             assert lines[at + 1] == expected
 
+    @_BOTH_READERS
     def test_a_row_written_after_the_totals_were_read_is_not_in_the_line_under_them(
-        self, runner, tmp_path, monkeypatch
+        self, runner, tmp_path, monkeypatch, reader, flags
     ):
         """Hook-only file, one host: the line hangs under the aggregate, so it
         must come from the aggregate's read, not from the later hook read."""
@@ -275,7 +347,7 @@ class TestText:
 
         set_home(monkeypatch, tmp_path)
         db = _seed(tmp_path, [_hook(20_000, 10_000, 1_000)])
-        real = metrics_store.read_compression_summary
+        real = getattr(metrics_store, reader)
         reads: list[object] = []
 
         def _write_after_first_read(*args, **kwargs):
@@ -285,9 +357,9 @@ class TestText:
             reads.append(kwargs.get("source"))
             return result
 
-        monkeypatch.setattr(metrics_store, "read_compression_summary", _write_after_first_read)
+        monkeypatch.setattr(metrics_store, reader, _write_after_first_read)
 
-        lines = _lines(runner)
+        lines = _lines(runner, *flags)
 
         assert reads[0] is None  # the aggregate was read first, then the row landed
         conn = sqlite3.connect(db)
@@ -301,8 +373,9 @@ class TestText:
             "net 9,000 saved on that call"
         ]
 
+    @_BOTH_READERS
     def test_under_the_hook_source_line_it_reads_the_hook_summary(
-        self, runner, tmp_path, monkeypatch
+        self, runner, tmp_path, monkeypatch, reader, flags
     ):
         """Both sources present: the hook line comes from the later hook read,
         so the surfacing line under it must too — not from the aggregate read
@@ -311,7 +384,7 @@ class TestText:
 
         set_home(monkeypatch, tmp_path)
         _seed(tmp_path, [_mcp(10_000, 2_000, 0), _hook(20_000, 10_000, 1_000)])
-        real = metrics_store.read_compression_summary
+        real = getattr(metrics_store, reader)
         reads: list[object] = []
 
         def _write_after_first_read(*args, **kwargs):
@@ -323,15 +396,16 @@ class TestText:
             reads.append(kwargs.get("source"))
             return result
 
-        monkeypatch.setattr(metrics_store, "read_compression_summary", _write_after_first_read)
+        monkeypatch.setattr(metrics_store, reader, _write_after_first_read)
 
-        lines = _lines(runner)
+        lines = _lines(runner, *flags)
 
         assert reads[0] is None
         assert "hook" in reads[1:]
         assert any(line.startswith("    hook  calls: 2") for line in lines)
+        mcp = "surfacing added 0 chars on 0 of 1 recorded MCP call; net 8,000 saved on that call"
         assert _surfacing_lines(lines) == [
-            "      surfacing added 0 chars on 0 of 1 recorded MCP call; net 8,000 saved on that call",
+            *([] if flags else [f"      {mcp}"]),
             "      surfacing added 8,000 chars on 2 of 2 recorded hook calls; "
             "net 42,000 saved on those calls",
         ]
@@ -396,12 +470,28 @@ class TestJson:
             "added_chars": 0,
         }
 
-    def test_null_under_all_time(self, runner, tmp_path, monkeypatch):
+    def test_all_time(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
-        _seed(tmp_path, [_hook(20_000, 10_000, 1_200)])
+        db = _seed(tmp_path, [_mcp(10_000, 2_000, 50), _hook(20_000, 10_000, 1_200)])
+        _execute(db, "DELETE FROM proxy_metrics")
 
         data = json.loads(runner.invoke(cli, ["stats", "--json", "--all-time"]).output)
 
+        expected = {
+            "recorded_calls": 1,
+            "unrecorded_calls": 0,
+            "adding_calls": 1,
+            "added_chars": 1_200,
+            "saved_chars": 10_000,
+            "net_saved_chars": 8_800,
+        }
+        by_source = data["compression_by_source"]
+        assert data["compression"]["hook_surfacing"] == expected
+        assert by_source["hook"]["hook_surfacing"] == expected
+        assert by_source["mcp"]["hook_surfacing"] == dict.fromkeys(expected, 0)
+        assert data["compression"]["mcp_surfacing"] is None
+
+        _execute(db, "DROP TRIGGER proxy_metrics_hook_surfacing_rollup_on_delete_v1")
+        data = json.loads(runner.invoke(cli, ["stats", "--json", "--all-time"]).output)
         assert data["compression"]["available"] is True
         assert data["compression"]["hook_surfacing"] is None
-        assert data["compression"]["mcp_surfacing"] is None

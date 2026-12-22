@@ -3740,7 +3740,7 @@ def _surfacing_counts(value: Any, unit: str) -> tuple[int, int, int, int] | None
     """``(recorded, unrecorded, adding, added chars)`` of a surfacing-size object.
 
     ``unit`` is the plural its keys count in (``calls`` or ``hits``). ``None``
-    when it was not read (all-time, a file without the columns) or describes
+    when it was not read (not kept all-time, a file without the columns) or describes
     nothing.
     """
     if not isinstance(value, dict):
@@ -3754,13 +3754,21 @@ def _surfacing_counts(value: Any, unit: str) -> tuple[int, int, int, int] | None
 
 
 def _surfacing_added_line(
-    value: Any, indent: str, noun: str, *, unit: str = "calls", note: str = ""
+    value: Any,
+    indent: str,
+    noun: str,
+    *,
+    unit: str = "calls",
+    note: str = "",
+    all_time: bool = False,
 ) -> str | None:
     """What surfacing added on the calls (or cache hits) *value* describes.
 
     *value* was read in the transaction of the summary it belongs to, so the
     caller passes the one whose line this hangs under. ``noun`` is the singular
     of what is counted. The net is printed only for a value that carries one.
+    Under ``all_time`` an unrecorded call may have recorded a value that was
+    trimmed before the rollup kept it, so the line does not say it recorded none.
     """
     counts = _surfacing_counts(value, unit)
     if counts is None:
@@ -3768,7 +3776,8 @@ def _surfacing_added_line(
     recorded, unrecorded, adding, added = counts
     missing = f"{unrecorded:,} {noun if unrecorded == 1 else noun + 's'}"
     if recorded == 0:
-        return f"{indent}surfacing added: not recorded on {missing}"
+        reason = "no usable value for" if all_time else "not recorded on"
+        return f"{indent}surfacing added: {reason} {missing}"
     line = (
         f"{indent}surfacing added {added:,} chars on {adding:,} of {recorded:,} recorded "
         f"{noun if recorded == 1 else noun + 's'}{note}"
@@ -3778,7 +3787,9 @@ def _surfacing_added_line(
         outcome = f"net {net:,} saved" if net >= 0 else f"net {-net:,} added"
         line += f"; {outcome} on {'that call' if recorded == 1 else 'those calls'}"
     if unrecorded:
-        line += f" ({missing} did not record it)"
+        line += (
+            f" (no usable value for {missing})" if all_time else f" ({missing} did not record it)"
+        )
     return line
 
 
@@ -3863,7 +3874,7 @@ def _render_compression_block(
                 ):
                     click.echo(host_line)
                 if surfacing_line := _surfacing_added_line(
-                    s.get("hook_surfacing"), "      ", "hook call"
+                    s.get("hook_surfacing"), "      ", "hook call", all_time=rollup is not None
                 ):
                     click.echo(surfacing_line)
             else:
@@ -3883,7 +3894,9 @@ def _render_compression_block(
         if query_line := _context_query_line(summary, "    "):
             click.echo(query_line)
         for key, noun in (("hook_surfacing", "hook call"), ("mcp_surfacing", "MCP call")):
-            if surfacing_line := _surfacing_added_line(summary.get(key), "    ", noun):
+            if surfacing_line := _surfacing_added_line(
+                summary.get(key), "    ", noun, all_time=rollup is not None
+            ):
                 click.echo(surfacing_line)
     click.echo("  MCP rows measure initial text before surfacing; follow-up reads are excluded.")
     if rollup is not None:
@@ -4210,8 +4223,9 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
     "Progressive delivery and surfacing likewise count "
     "purged rows since their rollups were installed; surfacing faults keep their 7-day window. "
-    "The lines on what surfacing added to hook and MCP calls are not kept for trimmed rows, "
-    "so they are left out.",
+    "The line on what surfacing added to hook calls counts trimmed rows while its own rollup "
+    "agrees with the daily one, and is left out otherwise; the lines for MCP calls are not "
+    "kept for trimmed rows, so they are left out.",
 )
 @click.option(
     "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."

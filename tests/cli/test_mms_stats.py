@@ -1767,10 +1767,18 @@ class TestMmsStatsAllTime:
         self, runner, tmp_path, monkeypatch
     ):
         set_home(monkeypatch, tmp_path)
+        from memtomem_stm.proxy.metrics_store import _ROLLUP_OBJECT_NAMES
+
         db = _seed_metrics(tmp_path)
         raw = sqlite3.connect(str(db))
-        raw.execute("DROP TRIGGER proxy_metrics_rollup_on_delete_v1")
-        raw.execute("DROP TABLE proxy_metrics_daily")
+        # Triggers first: a trigger whose table is gone fails every delete.
+        for kind in ("trigger", "table"):
+            for (name,) in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type = ?", (kind,)
+            ).fetchall():
+                if name in _ROLLUP_OBJECT_NAMES:
+                    raw.execute(f"DROP {kind} {name}")
+        raw.execute("DELETE FROM metrics_meta")
         raw.commit()
         raw.close()
 

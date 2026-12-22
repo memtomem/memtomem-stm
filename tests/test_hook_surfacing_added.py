@@ -1,4 +1,5 @@
 """``surfacing_added_chars`` on hook rows: the column, and the retained read.
+Trimmed rows: ``test_hook_surfacing_rollup.py``.
 
 The hook records, on its own ``proxy_metrics`` row, how many characters of
 surfaced context it had for the call. ``read_compression_summary`` reports
@@ -84,9 +85,16 @@ def _values(path: Path) -> list[tuple[str, object]]:
 def _without_this_column(monkeypatch) -> str:
     """Make this process the release before the column; returns its stamp.
 
-    Only this migration is removed, so everything older stays as it is.
+    Only this migration and the rollup built on the column (#1812) are removed,
+    so everything older stays as it is.
     """
     monkeypatch.delitem(metrics_store_module._MIGRATIONS, _COL)
+    monkeypatch.setattr(
+        metrics_store_module,
+        "_ROLLUP_OBJECT_NAMES",
+        tuple(n for n in metrics_store_module._ROLLUP_OBJECT_NAMES if "hook_surfacing" not in n),
+    )
+    monkeypatch.setattr(MetricsStore, "_install_surfacing_rollup", staticmethod(lambda db: None))
     old = metrics_store_module._schema_fingerprint()
     monkeypatch.setattr(metrics_store_module, "_SCHEMA_FINGERPRINT", old)
     return old
@@ -408,15 +416,6 @@ class TestNotRead:
         _record(path, [_hook(100, 50, 10)])
 
         summary = read_compression_summary(path, tool="bad\udcff")
-
-        assert summary["available"] is True
-        assert summary["hook_surfacing"] is None
-
-    def test_all_time(self, tmp_path):
-        path = tmp_path / "m.db"
-        _record(path, [_hook(100, 50, 10)])
-
-        summary = read_compression_all_time(path)
 
         assert summary["available"] is True
         assert summary["hook_surfacing"] is None

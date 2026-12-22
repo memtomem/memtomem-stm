@@ -40,6 +40,16 @@ _STATUS_DAILY = "proxy_metrics_hook_status_daily"
 _STATUS_TRIGGER = "proxy_metrics_hook_status_rollup_on_delete_v1"
 _STATUS_RESET_TRIGGER = "proxy_metrics_hook_status_follow_daily_delete_v1"
 _CACHE_DAILY = "proxy_cache_daily"
+_SURFACING_DAILY = "proxy_metrics_hook_surfacing_daily"
+_SURFACING_TRIGGER = "proxy_metrics_hook_surfacing_rollup_on_delete_v1"
+_SURFACING_RESET_TRIGGER = "proxy_metrics_hook_surfacing_follow_daily_delete_v1"
+_ALL_TRIGGERS = {
+    _TRIGGER,
+    _STATUS_TRIGGER,
+    _STATUS_RESET_TRIGGER,
+    _SURFACING_TRIGGER,
+    _SURFACING_RESET_TRIGGER,
+}
 
 # The per-source trim exactly as an older STM build issues it. Copied, not
 # imported: an old binary has its own copy, and the point is that the rollup
@@ -95,11 +105,10 @@ def _mixed_metrics() -> list[CallMetrics]:
 def _comparable(summary: dict[str, Any]) -> dict[str, Any]:
     """The keys both readers share, with per-tool rows order-independent.
 
-    ``context_query`` and the two surfacing-size objects are left out like
-    ``tuner_calls`` below: they are counted from the retained rows only and are
-    not rolled up.
+    ``context_query`` and ``mcp_surfacing`` are left out like ``tuner_calls``
+    below: they are counted from the retained rows only and are not rolled up.
     """
-    retained_only = ("path", "rollup", "context_query", "hook_surfacing", "mcp_surfacing")
+    retained_only = ("path", "rollup", "context_query", "mcp_surfacing")
     out = {k: v for k, v in summary.items() if k not in retained_only}
     out["by_tool"] = sorted(
         ({k: v for k, v in row.items() if k != "tuner_calls"} for row in out["by_tool"]),
@@ -151,9 +160,9 @@ def _strip_rollup(path: Path) -> None:
     db = sqlite3.connect(str(path))
     try:
         # Triggers first: a trigger whose table is gone fails every delete.
-        db.execute(f"DROP TRIGGER IF EXISTS {_STATUS_RESET_TRIGGER}")
-        db.execute(f"DROP TRIGGER IF EXISTS {_STATUS_TRIGGER}")
-        db.execute(f"DROP TRIGGER IF EXISTS {_TRIGGER}")
+        for trigger in _ALL_TRIGGERS:
+            db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        db.execute(f"DROP TABLE IF EXISTS {_SURFACING_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_STATUS_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_CACHE_DAILY}")
@@ -167,8 +176,9 @@ def _strip_status_rollup(path: Path) -> None:
     """Turn a current DB into one an earlier build stamped: v1 rollup only."""
     db = sqlite3.connect(str(path))
     try:
-        db.execute(f"DROP TRIGGER IF EXISTS {_STATUS_RESET_TRIGGER}")
-        db.execute(f"DROP TRIGGER IF EXISTS {_STATUS_TRIGGER}")
+        for trigger in _ALL_TRIGGERS - {_TRIGGER}:
+            db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        db.execute(f"DROP TABLE IF EXISTS {_SURFACING_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_STATUS_DAILY}")
         db.execute("UPDATE metrics_meta SET value = 'older' WHERE key = 'schema_fingerprint'")
         db.commit()
@@ -427,6 +437,9 @@ class TestInstallation:
         assert ("table", _STATUS_DAILY) not in objects
         assert ("trigger", _STATUS_TRIGGER) not in objects
         assert ("trigger", _STATUS_RESET_TRIGGER) not in objects
+        assert ("table", _SURFACING_DAILY) not in objects
+        assert ("trigger", _SURFACING_TRIGGER) not in objects
+        assert ("trigger", _SURFACING_RESET_TRIGGER) not in objects
         assert ("table", _CACHE_DAILY) not in objects
         assert ("table", "metrics_meta") not in objects
 
@@ -437,6 +450,9 @@ class TestInstallation:
             ("table", _STATUS_DAILY),
             ("trigger", _STATUS_TRIGGER),
             ("trigger", _STATUS_RESET_TRIGGER),
+            ("table", _SURFACING_DAILY),
+            ("trigger", _SURFACING_TRIGGER),
+            ("trigger", _SURFACING_RESET_TRIGGER),
             ("table", _CACHE_DAILY),
         } <= _objects(path)
         assert "cache_rollup_installed_at" in _meta(path)
@@ -462,7 +478,7 @@ class TestInstallation:
         assert after["rollup_installed_at"] == first["rollup_installed_at"]
         assert after["cache_rollup_installed_at"] == first["cache_rollup_installed_at"]
         assert after["rollup_rows_lost_before_install"] == "0"
-        assert _triggers(path) == {_TRIGGER, _STATUS_TRIGGER, _STATUS_RESET_TRIGGER}
+        assert _triggers(path) == _ALL_TRIGGERS
         db = sqlite3.connect(str(path))
         assert db.execute(f"SELECT hits, hit_chars FROM {_CACHE_DAILY}").fetchall() == [(2, 20)]
         db.close()
@@ -493,7 +509,7 @@ class TestInstallation:
             "SELECT COUNT(*) FROM metrics_meta WHERE key = 'rollup_installed_at'"
         ).fetchone()[0]
         db.close()
-        assert (_triggers(path), markers) == ({_TRIGGER, _STATUS_TRIGGER, _STATUS_RESET_TRIGGER}, 1)
+        assert (_triggers(path), markers) == (_ALL_TRIGGERS, 1)
 
     def test_install_under_a_held_write_lock_fails_fast_then_recovers(self, tmp_path):
         """The best-effort hook opener (250 ms busy timeout) must not stall on the
@@ -1087,19 +1103,23 @@ class TestRollupDamageRepair:
             _STATUS_DAILY,
             _STATUS_TRIGGER,
             _CACHE_DAILY,
+            _SURFACING_DAILY,
+            _SURFACING_TRIGGER,
         ],
     )
     def test_a_surviving_trace_is_not_a_first_installation(self, tmp_path, kept):
         """``seq - COUNT(*)`` would count the rows already rolled up as lost.
 
-        Each case keeps exactly one trace. The status reset trigger is not a
-        case of its own: it lives on the daily table and goes with it."""
+        Each case keeps exactly one trace. The two reset triggers are not cases
+        of their own: they live on the daily table and go with it."""
         path = tmp_path / "m.db"
         self._running(path)
         objects = {
             _STATUS_TRIGGER: f"DROP TRIGGER {_STATUS_TRIGGER}",
             _STATUS_DAILY: f"DROP TABLE {_STATUS_DAILY}",
             _CACHE_DAILY: f"DROP TABLE {_CACHE_DAILY}",
+            _SURFACING_TRIGGER: f"DROP TRIGGER {_SURFACING_TRIGGER}",
+            _SURFACING_DAILY: f"DROP TABLE {_SURFACING_DAILY}",
         }
         statements = [f"DROP TRIGGER {_TRIGGER}"]
         statements += [sql for name, sql in objects.items() if name != kept]
@@ -1120,6 +1140,9 @@ class TestRollupDamageRepair:
             _STATUS_TRIGGER,
             _STATUS_RESET_TRIGGER,
             _CACHE_DAILY,
+            _SURFACING_DAILY,
+            _SURFACING_TRIGGER,
+            _SURFACING_RESET_TRIGGER,
         }
         assert names & traces == {kept}, "positive control: exactly one trace survives"
 
@@ -1494,7 +1517,7 @@ class TestHookStatusRollup:
             for i in range(2):
                 _insert_raw(path, created_at=1_000_000.0 + i, source="hook")
             _open(path, max_history=1).close()  # reconcile trims one hook row
-        assert _triggers(path) == {_TRIGGER}
+        assert _triggers(path) == _ALL_TRIGGERS - {_STATUS_TRIGGER, _STATUS_RESET_TRIGGER}
         assert read_compression_summary(path)["total_calls"] == 1
         assert read_compression_all_time(path)["total_calls"] == 2, "the trim succeeded"
 
