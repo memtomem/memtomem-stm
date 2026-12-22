@@ -50,7 +50,7 @@ changes inline only. See the deprecation policy in
   Linux `mms daemon stop --all` targets the daemons of every config under
   the data directory, the current one included; on Windows it does not
   signal a daemon under another fingerprint, so end that process from Task
-  Manager.
+  Manager (#1820).
 - `mms stats` shows what surfacing added on the MCP path, not only on hook
   calls: a `surfacing added` line under the MCP figure with the net over the
   calls that recorded it, one under `Structured delivery` without a net, and
