@@ -32,7 +32,7 @@ changes inline only. See the deprecation policy in
   calls: a `surfacing added` line under the MCP figure with the net over the
   calls that recorded it, one under `Structured delivery` without a net, and
   one in the cache block for responses served from the cache, which are
-  surfaced again but write no metrics row (issue #1811).
+  surfaced again but write no metrics row (#1819, issue #1811).
   **Behavior change**: successful MCP rows now store `surfacing_added_chars`,
   and `proxy_cache_daily` gains three columns the next time the MCP server,
   `mms tune` or `mms hook` opens the metrics DB. `mms stats` prints the new
