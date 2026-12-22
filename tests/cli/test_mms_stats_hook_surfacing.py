@@ -336,6 +336,36 @@ class TestText:
             "net 42,000 saved on those calls",
         ]
 
+    def test_under_the_mcp_source_line_it_reads_the_mcp_summary(
+        self, runner, tmp_path, monkeypatch
+    ):
+        """An MCP row lands between the aggregate read and the MCP one: the
+        line under the MCP figure counts it, as that figure does."""
+        from memtomem_stm.proxy import metrics_store
+
+        set_home(monkeypatch, tmp_path)
+        _seed(tmp_path, [_mcp(10_000, 2_000, 100), _hook(20_000, 10_000, 1_000)])
+        real = metrics_store.read_compression_summary
+        reads: list[object] = []
+
+        def _write_after_first_read(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not reads:
+                _seed(tmp_path, [_mcp(5_000, 1_000, 700)])
+            reads.append(kwargs.get("source"))
+            return result
+
+        monkeypatch.setattr(metrics_store, "read_compression_summary", _write_after_first_read)
+
+        lines = _lines(runner)
+
+        assert reads[0] is None
+        mcp = next(i for i, line in enumerate(lines) if line.startswith("    mcp   calls: 2"))
+        assert lines[mcp + 1] == (
+            "      surfacing added 800 chars on 2 of 2 recorded MCP calls; "
+            "net 11,200 saved on those calls"
+        )
+
 
 class TestJson:
     def test_the_object_rides_with_each_summary(self, runner, tmp_path, monkeypatch):

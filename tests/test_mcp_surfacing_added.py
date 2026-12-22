@@ -204,6 +204,11 @@ class TestAddedChars:
 
 
 class TestRow:
+    @pytest.fixture(autouse=True)
+    def _day(self, monkeypatch):
+        """One UTC day, so a run crossing midnight cannot split a bucket."""
+        monkeypatch.setattr(metrics_module, "_utc_day", lambda: _DAY)
+
     @pytest.mark.parametrize("mode", ["append", "prepend"])
     async def test_the_real_formatters_block_cold_and_warm(self, build, mode):
         mgr, store = build(engine=_FormatterEngine(mode))
@@ -426,15 +431,19 @@ class TestBuffer:
         tracker.flush_cache_counts()
         assert _buckets(tmp_path / "m.db") == [(_DAY, "a", 1, 0, 0, 0), (_DAY, "b", 1, 0, 0, 0)]
 
-    def test_a_size_is_refused_while_events_fill_the_buffer(self, tracker, tmp_path):
+    @pytest.mark.parametrize("event", ["hit", "miss", "unstorable"])
+    def test_a_size_is_refused_while_events_fill_the_buffer(self, tracker, tmp_path, event):
         a = self._hit(tracker, "a")
         tracker.flush_cache_counts()
-        self._hit(tracker, "b")
+        getattr(tracker, f"record_cache_{event}")(server="s", tool="b")
         tracker.record_cache_hit_surfacing(a, 9)
         assert [key[2] for key in tracker._cache_deltas] == ["b"]
         assert self._hit(tracker, "c") is None, "an event bucket is never dropped for another"
         tracker.flush_cache_counts()
-        assert _buckets(tmp_path / "m.db") == [(_DAY, "a", 1, 0, 0, 0), (_DAY, "b", 1, 0, 0, 0)]
+        assert _buckets(tmp_path / "m.db") == [
+            (_DAY, "a", 1, 0, 0, 0),
+            (_DAY, "b", int(event == "hit"), 0, 0, 0),
+        ]
 
     def test_a_hit_that_was_not_buffered_records_no_size(self):
         tracker = TokenTracker()
@@ -463,7 +472,9 @@ class TestBuffer:
 
     def test_overlapping_writers_add_all_seven(self, tmp_path):
         path = tmp_path / "many.db"
-        MetricsStore(path).initialize()
+        setup = MetricsStore(path)
+        setup.initialize()
+        setup.close()
         barrier = threading.Barrier(4, timeout=10)
         errors: list[BaseException] = []
 

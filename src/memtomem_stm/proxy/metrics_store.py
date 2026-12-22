@@ -829,7 +829,9 @@ def _cache_surfacing(hits: int, cells: Sequence[object]) -> tuple[int, int, int]
     hits than hits, more adding hits than recorded ones, or characters that do
     not fit the adding hits), add nothing, so the bucket's hits count as
     unrecorded: not as a recorded zero, and not contradicting the lookups
-    printed above them.
+    printed above them. Only the values as stored now are checked: the UPSERT
+    adds to a damaged cell as it does for the other counters, so a later write
+    can leave it looking whole.
     """
     recorded, adding, added = counts = [_cache_cell(cell) for cell in cells]
     whole = (

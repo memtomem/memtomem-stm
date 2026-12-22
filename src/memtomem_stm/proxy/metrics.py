@@ -708,9 +708,10 @@ class TokenTracker:
         """Credit what surfacing added to a hit ``record_cache_hit`` counted (#1811).
 
         ``bucket`` is that call's return value, so the size lands on the hit's
-        own day even when surfacing ran past midnight or past a flush. Nothing
-        is recorded when either value is ``None``; the hit then stays counted
-        and unrecorded, as it does when a new bucket finds the buffer full.
+        own day even when surfacing ran past midnight or past a flush. A
+        ``None`` bucket is a hit that was counted in memory only, so there is
+        nothing on disk to describe. When ``added`` is ``None``, or a new
+        bucket finds the buffer full, the persisted hit stays unrecorded.
         """
         if bucket is None or added is None:
             return
