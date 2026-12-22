@@ -128,8 +128,8 @@ def test_week_bounds_sources_and_old_data(tmp_path, monkeypatch):
             )
         metrics.record_cache_counts(
             {
-                (today.isoformat(), "srv", "read"): [3, 300, 0, 0],
-                (early.isoformat(), "srv", "read"): [9, 900, 0, 0],
+                (today.isoformat(), "srv", "read"): [3, 300, 0, 0, 0, 0, 0],
+                (early.isoformat(), "srv", "read"): [9, 900, 0, 0, 0, 0, 0],
             }
         )
     finally:

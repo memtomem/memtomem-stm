@@ -434,13 +434,10 @@ class TestSummary:
         seen = summary["total_calls"]
         assert summary["context_query"] == {"observed": seen, "agent": seen}
         assert seen >= 3
-        if filters == {"source": "mcp"}:
-            # The totals are the last statement here, so without the
-            # transaction they would see every row written (``seen == written``).
-            # In the other cases the hook-surfacing statement runs after them
-            # and writes one more row either way; the transaction is pinned for
-            # that statement in ``tests/test_hook_surfacing_added.py``.
-            assert seen < written
+        # The surfacing-size statement runs after the totals, and a row lands
+        # before it: without the transaction it would count that row too.
+        added = summary["mcp_surfacing"]
+        assert added["recorded_calls"] + added["unrecorded_calls"] == seen
 
     def test_a_db_without_the_column_reads_zero_and_is_left_alone(self, tmp_path):
         path = tmp_path / "legacy.db"

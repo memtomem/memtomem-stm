@@ -28,6 +28,19 @@ changes inline only. See the deprecation policy in
   `memtomem_stm.surfacing.trial_analysis`, and
   `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for
   events the outcome resolver skips (#1818).
+- `mms stats` shows what surfacing added on the MCP path, not only on hook
+  calls: a `surfacing added` line under the MCP figure with the net over the
+  calls that recorded it, one under `Structured delivery` without a net, and
+  one in the cache block for responses served from the cache, which are
+  surfaced again but write no metrics row (issue #1811).
+  **Behavior change**: successful MCP rows now store `surfacing_added_chars`,
+  and `proxy_cache_daily` gains three columns the next time the MCP server,
+  `mms tune` or `mms hook` opens the metrics DB. `mms stats` prints the new
+  lines when there are MCP calls or cache hits to describe (`surfacing added:
+  not recorded on …` for those from before the upgrade), and `--json` gains
+  `mcp_surfacing` in each compression summary and `surfacing` in `cache`. The
+  MCP and structured lines cover retained rows only and are left out under
+  `--all-time`; the cache line is all-time.
 
 ## [0.8.3] — 2026-12-19
 

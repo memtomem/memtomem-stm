@@ -3736,37 +3736,50 @@ def _context_query_line(summary: dict[str, Any], indent: str) -> str | None:
     )
 
 
-def _hook_surfacing_line(value: Any, indent: str) -> str | None:
-    """What surfacing added on the hook calls of the summary *value* came from.
+def _surfacing_counts(value: Any, unit: str) -> tuple[int, int, int, int] | None:
+    """``(recorded, unrecorded, adding, added chars)`` of a surfacing-size object.
 
-    *value* is that summary's ``hook_surfacing``, read in the statement's
-    transaction, so the caller passes the one whose line this hangs under.
-    ``None`` when it was not read (all-time, a file without the column) or
-    there is no hook call to describe.
+    ``unit`` is the plural its keys count in (``calls`` or ``hits``). ``None``
+    when it was not read (all-time, a file without the columns) or describes
+    nothing.
     """
     if not isinstance(value, dict):
         return None
-    recorded = int(value.get("recorded_calls") or 0)
-    unrecorded = int(value.get("unrecorded_calls") or 0)
+    recorded = int(value.get(f"recorded_{unit}") or 0)
+    unrecorded = int(value.get(f"unrecorded_{unit}") or 0)
     if recorded + unrecorded == 0:
         return None
+    adding = int(value.get(f"adding_{unit}") or 0)
+    return recorded, unrecorded, adding, int(value.get("added_chars") or 0)
+
+
+def _surfacing_added_line(
+    value: Any, indent: str, noun: str, *, unit: str = "calls", note: str = ""
+) -> str | None:
+    """What surfacing added on the calls (or cache hits) *value* describes.
+
+    *value* was read in the transaction of the summary it belongs to, so the
+    caller passes the one whose line this hangs under. ``noun`` is the singular
+    of what is counted. The net is printed only for a value that carries one.
+    """
+    counts = _surfacing_counts(value, unit)
+    if counts is None:
+        return None
+    recorded, unrecorded, adding, added = counts
+    missing = f"{unrecorded:,} {noun if unrecorded == 1 else noun + 's'}"
     if recorded == 0:
-        return f"{indent}surfacing added: not recorded on {_hook_calls(unrecorded)}"
-    net = int(value.get("net_saved_chars") or 0)
-    outcome = f"net {net:,} saved" if net >= 0 else f"net {-net:,} added"
+        return f"{indent}surfacing added: not recorded on {missing}"
     line = (
-        f"{indent}surfacing added {int(value.get('added_chars') or 0):,} chars on "
-        f"{int(value.get('adding_calls') or 0):,} of {recorded:,} recorded "
-        f"{'hook call' if recorded == 1 else 'hook calls'}; "
-        f"{outcome} on {'that call' if recorded == 1 else 'those calls'}"
+        f"{indent}surfacing added {added:,} chars on {adding:,} of {recorded:,} recorded "
+        f"{noun if recorded == 1 else noun + 's'}{note}"
     )
+    if "net_saved_chars" in value:
+        net = int(value["net_saved_chars"] or 0)
+        outcome = f"net {net:,} saved" if net >= 0 else f"net {-net:,} added"
+        line += f"; {outcome} on {'that call' if recorded == 1 else 'those calls'}"
     if unrecorded:
-        line += f" ({_hook_calls(unrecorded)} did not record it)"
+        line += f" ({missing} did not record it)"
     return line
-
-
-def _hook_calls(count: int) -> str:
-    return f"{count:,} hook call" if count == 1 else f"{count:,} hook calls"
 
 
 def _render_compression_block(
@@ -3817,6 +3830,13 @@ def _render_compression_block(
             f"{structured['serialized_base_chars']} serialized base chars; "
             f"{structured['wire_bytes']} measured MCP bytes (separate accounting)"
         )
+        if structured_line := _surfacing_added_line(
+            (summary.get("mcp_surfacing") or {}).get("structured"),
+            "    ",
+            "structured call",
+            note=" (before JSON escaping)",
+        ):
+            click.echo(structured_line)
     click.echo(f"  calls: {summary['total_calls']}  (errors: {summary['error_count']})")
     click.echo(f"  chars: {orig:,} -> {comp:,}  (saved {summary['saved_chars']:,}, {ratio:.1f}%)")
     # A blended ratio is dominated by whichever source records the most text,
@@ -3842,10 +3862,17 @@ def _render_compression_block(
                     hook_by_host, "      ", hook_status, rollup is not None
                 ):
                     click.echo(host_line)
-                if surfacing_line := _hook_surfacing_line(s.get("hook_surfacing"), "      "):
+                if surfacing_line := _surfacing_added_line(
+                    s.get("hook_surfacing"), "      ", "hook call"
+                ):
                     click.echo(surfacing_line)
-            elif query_line := _context_query_line(s, "      "):
-                click.echo(query_line)
+            else:
+                if query_line := _context_query_line(s, "      "):
+                    click.echo(query_line)
+                if surfacing_line := _surfacing_added_line(
+                    s.get("mcp_surfacing"), "      ", "MCP call"
+                ):
+                    click.echo(surfacing_line)
     else:
         # No per-source lines (``--source hook``, or the hook is the only
         # source with rows), so the hosts hang off the total.
@@ -3855,8 +3882,9 @@ def _render_compression_block(
             click.echo(host_line)
         if query_line := _context_query_line(summary, "    "):
             click.echo(query_line)
-        if surfacing_line := _hook_surfacing_line(summary.get("hook_surfacing"), "    "):
-            click.echo(surfacing_line)
+        for key, noun in (("hook_surfacing", "hook call"), ("mcp_surfacing", "MCP call")):
+            if surfacing_line := _surfacing_added_line(summary.get(key), "    ", noun):
+                click.echo(surfacing_line)
     click.echo("  MCP rows measure initial text before surfacing; follow-up reads are excluded.")
     if rollup is not None:
         for line in _all_time_coverage_lines(rollup):
@@ -3919,6 +3947,10 @@ def _render_cache_block(summary: dict[str, Any], *, collecting: bool) -> None:
         rate_text = f"{float(rate) * 100:.1f}%" if rate is not None else "n/a (no storable lookups)"
         click.echo(f"  hit rate: {rate_text} of storable lookups")
         click.echo(f"  served from cache: {int(summary.get('hit_chars') or 0):,} chars")
+        if surfacing_line := _surfacing_added_line(
+            summary.get("surfacing"), "    ", "hit", unit="hits"
+        ):
+            click.echo(surfacing_line)
     else:
         click.echo("  No cache lookups recorded yet.")
     since = "an unknown start"
@@ -4178,8 +4210,8 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
     "Progressive delivery and surfacing likewise count "
     "purged rows since their rollups were installed; surfacing faults keep their 7-day window. "
-    "The line on what surfacing added to hook calls is not kept for trimmed rows, so it is "
-    "left out.",
+    "The lines on what surfacing added to hook and MCP calls are not kept for trimmed rows, "
+    "so they are left out.",
 )
 @click.option(
     "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."

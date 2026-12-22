@@ -34,11 +34,16 @@ LATENCY_WINDOW = 10_000
 
 # Response-cache counts waiting for the next metrics write (#1329), keyed by
 # ``(UTC day, server, tool)``; the value is ``[hits, hit_chars, misses,
-# unstorable]``, the column order of ``proxy_cache_daily``. The cap bounds a
+# unstorable, surfacing_recorded_hits, surfacing_adding_hits,
+# surfacing_added_chars]``, the column order of ``proxy_cache_daily``. The last
+# three describe hits counted by the first, and may reach the bucket after a
+# flush has already taken those hits (#1811). The cap bounds a
 # process whose store keeps failing: a bucket beyond it is dropped (live
 # counters still count) rather than growing without limit.
 CacheBucketKey = tuple[str, str, str]
 CacheDeltas = dict[CacheBucketKey, list[int]]
+CACHE_EVENT_COUNTERS = 4
+CACHE_COUNTERS = CACHE_EVENT_COUNTERS + 3
 MAX_CACHE_BUCKETS = 1024
 
 # How often a running proxy tries to write cache counts that no metrics write
@@ -388,11 +393,13 @@ class CallMetrics:
     # "no query".
     # Only the fact is kept; this row never holds the query's text.
     context_query_source: str | None = None
-    # ``source='hook'`` rows only: the length of the surfaced context the hook
-    # had when it wrote the row (``0`` when it had none). ``None`` on MCP rows
-    # and on any row written by a version without the column, which readers
-    # count as not recorded. Not ``surfaced_chars`` above: on MCP rows that is
-    # the whole post-surfacing text, not what surfacing added.
+    # The length of the text surfacing added, without the joiner around it
+    # (``0`` when it added none). On hook rows, the surfaced context the hook
+    # had when it wrote the row; on successful MCP rows, ``added_chars(...)``
+    # of the engine's result (#1811). ``None`` means unknown, never zero: error
+    # rows, an engine result that does not report its parts, and rows written
+    # by a version that did not record it. Not ``surfaced_chars`` above: on MCP
+    # rows that is the whole post-surfacing text, not what surfacing added.
     surfacing_added_chars: int | None = None
 
 
@@ -617,6 +624,8 @@ class TokenTracker:
         bucket = self._cache_deltas.get(key)
         if bucket is None:
             if len(self._cache_deltas) >= MAX_CACHE_BUCKETS:
+                self._drop_size_only_bucket()
+            if len(self._cache_deltas) >= MAX_CACHE_BUCKETS:
                 if not self._cache_cap_warned:
                     self._cache_cap_warned = True
                     logger.warning(
@@ -625,8 +634,18 @@ class TokenTracker:
                         MAX_CACHE_BUCKETS,
                     )
                 return None
-            bucket = self._cache_deltas[key] = [0, 0, 0, 0]
+            bucket = self._cache_deltas[key] = [0] * CACHE_COUNTERS
         return bucket
+
+    def _drop_size_only_bucket(self) -> None:
+        """Free one slot held only by surfacing sizes, if there is one.
+
+        Such a bucket's hits are already on disk; dropping it leaves them
+        unrecorded, while refusing the caller would lose a cache event."""
+        for key, counts in self._cache_deltas.items():
+            if not any(counts[:CACHE_EVENT_COUNTERS]):
+                del self._cache_deltas[key]
+                return
 
     def _buffer_cache(
         self,
@@ -637,8 +656,11 @@ class TokenTracker:
         hit_chars: int = 0,
         misses: int = 0,
         unstorable: int = 0,
-    ) -> None:
+    ) -> CacheBucketKey | None:
         """Add to the persisted cache counts — a dict update, no store call.
+
+        Returns the bucket the event was counted in, ``None`` when it was not
+        buffered.
 
         The only side effect beyond the dict is the one overflow warning per
         tracker that ``_cache_bucket`` logs when the bucket cap is reached.
@@ -648,17 +670,20 @@ class TokenTracker:
         key path) stay in memory only, so one bad label cannot hold back the
         batch it would join."""
         if self._metrics_store is None or server is None or tool is None:
-            return
+            return None
         if has_lone_surrogate(server) or has_lone_surrogate(tool):
-            return
-        bucket = self._cache_bucket((_utc_day(), server, tool))
-        if bucket is not None:
-            for i, value in enumerate((hits, hit_chars, misses, unstorable)):
-                bucket[i] += value
+            return None
+        key = (_utc_day(), server, tool)
+        bucket = self._cache_bucket(key)
+        if bucket is None:
+            return None
+        for i, value in enumerate((hits, hit_chars, misses, unstorable)):
+            bucket[i] += value
+        return key
 
     def record_cache_hit(
         self, chars: int = 0, *, server: str | None = None, tool: str | None = None
-    ) -> None:
+    ) -> CacheBucketKey | None:
         """Record a response served from the cache.
 
         Cache hits are deliberately NOT folded into ``record()``: ``_total_calls``
@@ -671,11 +696,28 @@ class TokenTracker:
         total_errors``.
 
         ``server``/``tool`` attribute the hit for the persisted daily counts
-        (#1329); without them it is counted in memory only.
+        (#1329); without them it is counted in memory only. Returns the bucket
+        the hit was counted in, for ``record_cache_hit_surfacing``.
         """
         self._cache_hits += 1
         self._cache_hit_chars += chars
-        self._buffer_cache(server, tool, hits=1, hit_chars=chars)
+        return self._buffer_cache(server, tool, hits=1, hit_chars=chars)
+
+    def record_cache_hit_surfacing(self, bucket: CacheBucketKey | None, added: int | None) -> None:
+        """Credit what surfacing added to a hit ``record_cache_hit`` counted (#1811).
+
+        ``bucket`` is that call's return value, so the size lands on the hit's
+        own day even when surfacing ran past midnight or past a flush. Nothing
+        is recorded when either value is ``None``; the hit then stays counted
+        and unrecorded, as it does when a new bucket finds the buffer full.
+        """
+        if bucket is None or added is None:
+            return
+        if bucket not in self._cache_deltas and len(self._cache_deltas) >= MAX_CACHE_BUCKETS:
+            return
+        counts = self._cache_deltas.setdefault(bucket, [0] * CACHE_COUNTERS)
+        for i, value in enumerate((1, int(added > 0), added), start=CACHE_EVENT_COUNTERS):
+            counts[i] += value
 
     def record_cache_miss(self, *, server: str | None = None, tool: str | None = None) -> None:
         self._cache_misses += 1

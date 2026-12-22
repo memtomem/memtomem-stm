@@ -7,9 +7,9 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from memtomem_stm.proxy.metrics import (
     CONTEXT_QUERY_AGENT,
@@ -136,9 +136,10 @@ _MIGRATIONS: dict[str, str] = {
     "context_query_source": (
         "ALTER TABLE proxy_metrics ADD COLUMN context_query_source TEXT DEFAULT NULL"
     ),
-    # ``CallMetrics.surfacing_added_chars``; written by ``mms hook`` only. NULL
-    # means not recorded (MCP rows, and rows from writers without the column),
-    # never zero.
+    # ``CallMetrics.surfacing_added_chars``; written on hook rows and on
+    # successful MCP rows. NULL means not recorded (error rows, an engine
+    # result that does not report its parts, and rows from writers without the
+    # value), never zero.
     "surfacing_added_chars": (
         "ALTER TABLE proxy_metrics ADD COLUMN surfacing_added_chars INTEGER DEFAULT NULL"
     ),
@@ -173,7 +174,7 @@ _SCHEMA_FINGERPRINT_KEY = "schema_fingerprint"
 # would stamp "current" over a schema it never changed. Those need a real
 # migration step first — a pre-existing limit of this store, not one the
 # fingerprint introduces.
-_SCHEMA_EPOCH = 2
+_SCHEMA_EPOCH = 3
 
 # ── Daily rollup (#1316) ────────────────────────────────────────────────────
 #
@@ -343,7 +344,7 @@ def _structured_predicate(cols: Collection[str], prefix: str = "") -> str:
     """SQL that is true for a row accounted as a structured delivery.
 
     Every other row is a legacy text row: the rows whose sizes make up
-    ``saved_chars``. Shared by :func:`_row_terms` and the hook-surfacing read
+    ``saved_chars``. Shared by :func:`_row_terms` and the surfacing-size read
     in :func:`_read_compression`, so the two cannot disagree on which rows
     those are.
     """
@@ -620,9 +621,21 @@ _STATUS_SEED = (
 # transaction that first creates the table. A table that already exists without
 # it (the marker was erased) keeps an unknown start: writing "now" would claim
 # its rows began later than they did.
+#
+# The three ``surfacing_*`` counters (#1811) describe the hits in ``hits``: how
+# many recorded what surfacing added to them, how many of those added anything,
+# and the characters added. A table from before them gains the columns with
+# ``ADD COLUMN``; its hits, and those an older binary keeps adding through its
+# own UPSERT, count as unrecorded.
 _CACHE_DAILY_TABLE = "proxy_cache_daily"
 _CACHE_INSTALLED_KEY = "cache_rollup_installed_at"
-_CACHE_COUNTERS = ("hits", "hit_chars", "misses", "unstorable")
+_CACHE_SURFACING_COUNTERS = (
+    "surfacing_recorded_hits",
+    "surfacing_adding_hits",
+    "surfacing_added_chars",
+)
+_CACHE_EVENT_COUNTERS = ("hits", "hit_chars", "misses", "unstorable")
+_CACHE_COUNTERS = (*_CACHE_EVENT_COUNTERS, *_CACHE_SURFACING_COUNTERS)
 
 _CACHE_DAILY_CREATE = (
     f"CREATE TABLE IF NOT EXISTS {_CACHE_DAILY_TABLE} (\n"
@@ -655,7 +668,8 @@ def _schema_fingerprint() -> str:
     """Describe the schema ``initialize`` would produce, as a stable string.
 
     Covers exactly what the slow path can apply: the set of column *names*, the
-    index names and the rollup objects, plus the epoch. Derived from ``_MIGRATIONS`` rather than
+    index names, the rollup objects and the cache table's counters, plus the
+    epoch. Derived from ``_MIGRATIONS`` rather than
     hand-maintained, so adding a column invalidates every stamped DB on its own
     with no version to bump — see ``_SCHEMA_EPOCH`` for what it deliberately
     does not cover. Plain text, not a hash, so a stale stamp is readable with
@@ -663,7 +677,8 @@ def _schema_fingerprint() -> str:
     """
     columns = ",".join(sorted(_BASE_COLUMNS | set(_MIGRATIONS)))
     rollup = ",".join(_ROLLUP_OBJECT_NAMES)
-    return f"{_SCHEMA_EPOCH}|{columns}|{','.join(_INDEX_NAMES)}|{rollup}"
+    cache = ",".join(_CACHE_COUNTERS)
+    return f"{_SCHEMA_EPOCH}|{columns}|{','.join(_INDEX_NAMES)}|{rollup}|{cache}"
 
 
 _SCHEMA_FINGERPRINT = _schema_fingerprint()
@@ -806,6 +821,20 @@ def _cache_cell(value: object) -> int:
     return 0
 
 
+def _cache_surfacing(row: Sequence[int]) -> tuple[int, int, int]:
+    """One bucket's ``(recorded hits, adding hits, added chars)``.
+
+    ``row`` holds the bucket's counters in ``_CACHE_COUNTERS`` order. Figures
+    no writer can leave together (more recorded hits than hits, more adding
+    hits than recorded ones, or characters that do not fit the adding hits) add
+    nothing, so the bucket's hits count as unrecorded instead of contradicting
+    the lookups printed above them.
+    """
+    hits, (recorded, adding, added) = row[0], row[-3:]
+    whole = adding <= recorded <= hits and adding <= added and (adding > 0 or added == 0)
+    return (recorded, adding, added) if whole else (0, 0, 0)
+
+
 def _locate_readable_db(db_path: Path, summary: dict[str, object]) -> Path | None:
     """The resolved DB path for a read-only reader, or ``None`` to return *summary* as is.
 
@@ -845,6 +874,11 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
     :func:`_cache_cell`. That does not make a total exact when storage already
     rounded it: a bucket the UPSERT pushed past int64 is kept as REAL (adding 2
     to ``2**63 - 1`` stores ``2**63``).
+
+    ``surfacing`` is what surfacing added to those hits (#1811):
+    ``recorded_hits``, ``unrecorded_hits``, ``adding_hits`` and
+    ``added_chars``. ``None`` when nothing was read or the table predates the
+    counters (no writer of this version has opened the file).
     """
     summary: dict[str, object] = {
         "path": str(db_path),
@@ -855,6 +889,7 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
         "misses": 0,
         "unstorable": 0,
         "storable_hit_rate": None,
+        "surfacing": None,
         "error": None,
     }
     resolved = _locate_readable_db(db_path, summary)
@@ -896,20 +931,35 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
         # float that rounds past 2**53 or reaches inf, and either choice is made
         # for every column at once. The CASE only keeps text and blobs (which
         # may not even decode) from being fetched.
+        present_columns = {row[1] for row in db.execute(f"PRAGMA table_info({_CACHE_DAILY_TABLE})")}
+        with_surfacing = present_columns.issuperset(_CACHE_SURFACING_COUNTERS)
+        counters = _CACHE_COUNTERS if with_surfacing else _CACHE_EVENT_COUNTERS
         cells = ", ".join(
-            f"CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} ELSE 0 END"
-            for c in _CACHE_COUNTERS
+            f"CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} ELSE 0 END" for c in counters
         )
         sql = f"SELECT {cells} FROM {_CACHE_DAILY_TABLE}"
         params: tuple[str, ...] = ()
         if tool is not None:
             sql += " WHERE tool = ?"
             params = (tool,)
-        totals = [0] * len(_CACHE_COUNTERS)
+        totals = [0] * len(_CACHE_EVENT_COUNTERS)
+        surfacing = [0] * len(_CACHE_SURFACING_COUNTERS)
         for row in db.execute(sql, params):
-            for i, value in enumerate(row):
-                totals[i] += _cache_cell(value)
+            values = [_cache_cell(value) for value in row]
+            for i, value in enumerate(values[: len(totals)]):
+                totals[i] += value
+            if with_surfacing:
+                for i, value in enumerate(_cache_surfacing(values)):
+                    surfacing[i] += value
         hits, hit_chars, misses, unstorable = totals
+        if with_surfacing:
+            recorded, adding, added = surfacing
+            summary["surfacing"] = {
+                "recorded_hits": recorded,
+                "unrecorded_hits": hits - recorded,
+                "adding_hits": adding,
+                "added_chars": added,
+            }
         summary.update(hits=hits, hit_chars=hit_chars, misses=misses, unstorable=unstorable)
         storable = hits + max(0, misses - unstorable)
         summary["storable_hit_rate"] = hits / storable if storable else None
@@ -1181,18 +1231,21 @@ def _read_hook_status(
     return result
 
 
-def _read_hook_surfacing(
+def _read_added_by_surfacing(
     db: sqlite3.Connection,
     cols: Collection[str],
     where: str,
     params: list[object],
     *,
     source: str | None,
-) -> dict[str, int]:
-    """What surfacing added on the hook text rows selected by ``where``.
+    row_source: Literal["hook", "mcp"],
+) -> dict[str, Any]:
+    """What surfacing added on the ``row_source`` rows selected by ``where``.
 
-    A hook text row is a ``source='hook'`` row outside structured delivery —
-    the rows whose sizes ``saved_chars`` sums. It is *recorded* when its sizes
+    The counts and sums describe that source's text rows: those outside
+    structured delivery, whose sizes ``saved_chars`` sums, and for ``'mcp'``
+    only successful ones, since an error is never surfaced. A row is
+    *recorded* when its sizes
     and ``surfacing_added_chars`` are stored as integers and the added value is
     not negative; NULL (a writer without the column), text, a blob, a real or
     a negative value leave it *unrecorded*. Only integers or NULL leave SQLite,
@@ -1203,11 +1256,16 @@ def _read_hook_surfacing(
     could make these values approximate.
 
     Called inside the caller's read transaction, after its totals, so both
-    describe one snapshot. Under ``source='mcp'`` no row can match and nothing
-    is read. Requires both the ``source`` and ``surfacing_added_chars``
-    columns.
+    describe one snapshot. When ``source`` selects the other source no row can
+    match and nothing is read. Requires both the ``source`` and
+    ``surfacing_added_chars`` columns.
+
+    For ``'mcp'`` a ``structured`` entry counts the structured deliveries
+    apart, without a saving: their sizes are serialized ones that
+    ``saved_chars`` leaves out. Only the added value decides whether such a
+    row is recorded.
     """
-    values = {
+    values: dict[str, Any] = {
         "recorded_calls": 0,
         "unrecorded_calls": 0,
         "adding_calls": 0,
@@ -1215,25 +1273,44 @@ def _read_hook_surfacing(
         "saved_chars": 0,
         "net_saved_chars": 0,
     }
-    if source == "mcp":
+    structured_values = {
+        "recorded_calls": 0,
+        "unrecorded_calls": 0,
+        "adding_calls": 0,
+        "added_chars": 0,
+    }
+    if row_source == "mcp":
+        values["structured"] = structured_values
+    if source not in (None, row_source):
         return values
     structured = _structured_predicate(cols)
-    hook_rows = f"source = 'hook' AND NOT ({structured})"
-    condition = f"{where} AND {hook_rows}" if where else f" WHERE {hook_rows}"
+    selected = f"source = '{row_source}'"
+    if row_source == "hook":
+        selected += f" AND NOT ({structured})"
+    elif "is_error" in cols:
+        selected += " AND is_error = 0"
+    condition = f"{where} AND {selected}" if where else f" WHERE {selected}"
     original_total = compressed_total = 0
 
     def integer(column: str, value: str) -> str:
         return f"CASE WHEN typeof({column}) = 'integer' THEN {value} END"
 
     added_column = "surfacing_added_chars"
-    for original, compressed, added in db.execute(
+    for original, compressed, added, is_structured in db.execute(
         f"SELECT {integer('original_chars', _finite('original_chars'))}, "
         f"{integer('compressed_chars', _finite('compressed_chars'))}, "
-        f"{integer(added_column, f'CASE WHEN {added_column} >= 0 THEN {added_column} END')} "
-        f"FROM proxy_metrics{condition}",
+        f"{integer(added_column, f'CASE WHEN {added_column} >= 0 THEN {added_column} END')}, "
+        f"{structured} FROM proxy_metrics{condition}",
         params,
     ):
-        if original is not None and compressed is not None and added is not None:
+        if is_structured:
+            if added is not None:
+                structured_values["recorded_calls"] += 1
+                structured_values["adding_calls"] += added > 0
+                structured_values["added_chars"] += added
+            else:
+                structured_values["unrecorded_calls"] += 1
+        elif original is not None and compressed is not None and added is not None:
             values["recorded_calls"] += 1
             values["adding_calls"] += added > 0
             values["added_chars"] += added
@@ -1281,10 +1358,11 @@ def _read_compression(
         # figure does not exist — all time (it is not rolled up) and a hook
         # summary — or was not read.
         "context_query": None,
-        # What surfacing added on the hook rows among these totals, read with
-        # them (see ``_read_hook_surfacing``). ``None`` unless a retained read
-        # of a file with the column completed.
+        # What surfacing added on the hook rows and on the MCP rows among these
+        # totals, read with them (see ``_read_added_by_surfacing``). ``None``
+        # unless a retained read of a file with the column completed.
         "hook_surfacing": None,
+        "mcp_surfacing": None,
     }
     rollup: dict[str, object] = {
         "installed": False,
@@ -1313,7 +1391,7 @@ def _read_compression(
         return summary
 
     try:
-        # One read transaction, so the status groups, the hook-surfacing rows
+        # One read transaction, so the status groups, the surfacing-size rows
         # and the rollup's coverage below describe the same rows as the totals
         # even while a writer appends, trims or rebuilds the rollup.
         db.execute("BEGIN")
@@ -1459,11 +1537,14 @@ def _read_compression(
             if "integer overflow" not in str(exc):
                 raise
             rows = db.execute(statement.replace("{agg}", "TOTAL"), inner_params).fetchall()
-        hook_surfacing = (
-            _read_hook_surfacing(db, cols, where, params, source=source)
-            if not all_time and has_source and "surfacing_added_chars" in cols
-            else None
-        )
+        hook_surfacing = mcp_surfacing = None
+        if not all_time and has_source and "surfacing_added_chars" in cols:
+            hook_surfacing = _read_added_by_surfacing(
+                db, cols, where, params, source=source, row_source="hook"
+            )
+            mcp_surfacing = _read_added_by_surfacing(
+                db, cols, where, params, source=source, row_source="mcp"
+            )
         hook_status = _read_hook_status(db, cols, tool, all_time=all_time) if want_status else None
     except sqlite3.Error as exc:
         summary["error"] = exception_summary(exc)
@@ -1546,6 +1627,7 @@ def _read_compression(
     summary["saved_ratio"] = _saved_ratio(total_orig, total_comp)
     summary["by_tool"] = by_tool
     summary["hook_surfacing"] = hook_surfacing
+    summary["mcp_surfacing"] = mcp_surfacing
     if not all_time and source != "hook":
         summary["context_query"] = {"observed": query_observed, "agent": query_agent}
     if with_hook_status:
@@ -1834,7 +1916,9 @@ class MetricsStore:
     @staticmethod
     def _install_cache_rollup(db: sqlite3.Connection) -> None:
         """Create ``proxy_cache_daily`` (#1329) inside the caller's transaction,
-        and stamp its coverage start only when this transaction creates it."""
+        and stamp its coverage start only when this transaction creates it. A
+        table from before a counter existed gains its column; the coverage
+        start is not moved, since the hits it dates are still there."""
         first = (
             db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -1843,6 +1927,12 @@ class MetricsStore:
             is None
         )
         db.execute(_CACHE_DAILY_CREATE)
+        present = {row[1] for row in db.execute(f"PRAGMA table_info({_CACHE_DAILY_TABLE})")}
+        for counter in _CACHE_SURFACING_COUNTERS:
+            if counter not in present:
+                db.execute(
+                    f"ALTER TABLE {_CACHE_DAILY_TABLE} ADD COLUMN {counter} INTEGER DEFAULT 0"
+                )
         if first:
             db.execute(
                 "INSERT INTO metrics_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",

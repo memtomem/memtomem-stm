@@ -205,7 +205,7 @@ from memtomem_stm.proxy.toolgraph_provider import (
     ToolgraphUnreachableError,
     validate_toolgraph_identifier,
 )
-from memtomem_stm.surfacing.surfaced_text import SurfacedText
+from memtomem_stm.surfacing.surfaced_text import SurfacedText, added_chars
 from memtomem_stm.utils.anyio_shutdown import is_only_cancellation
 from memtomem_stm.utils.circuit_breaker import CircuitBreaker
 from memtomem_stm.utils.display import _disp
@@ -6216,7 +6216,9 @@ class ProxyManager:
         post-lock double-check so concurrent duplicate requests return
         through the same hit pipeline as a single call would.
         """
-        self.tracker.record_cache_hit(chars=len(cached), server=server, tool=tool)
+        # Counted before the await, so a hit cancelled while surfacing still
+        # counts; what surfacing added is credited to the same bucket after it.
+        hit_bucket = self.tracker.record_cache_hit(chars=len(cached), server=server, tool=tool)
         context_query = arguments.get("_context_query") if arguments else None
         with traced("proxy_call_cache_hit", metadata={"server": server, "tool": tool}):
             surfaced = await self._apply_surfacing(
@@ -6233,6 +6235,7 @@ class ProxyManager:
                 context_query=context_query if isinstance(context_query, str) else None,
                 cfg_snap=cfg_snap,
             )
+            self.tracker.record_cache_hit_surfacing(hit_bucket, added_chars(surfaced, cached))
             structured_content = getattr(cached, "structured_content", None)
             result_meta = getattr(cached, "meta", None)
             block_metadata = getattr(cached, "text_block_metadata", None)
@@ -9071,6 +9074,7 @@ class ProxyManager:
                     strategy_auto_selected=False,
                     compression_accounting="initial_response_v1",
                     context_query_source=context_query_source(context_query),
+                    surfacing_added_chars=0,
                 )
             )
             self._invalidate_disabled_cache(
@@ -9103,6 +9107,7 @@ class ProxyManager:
                     original_chars=0,
                     compressed_chars=0,
                     trace_id=trace_id,
+                    surfacing_added_chars=0,
                 )
             )
             self._invalidate_disabled_cache(
@@ -9420,6 +9425,11 @@ class ProxyManager:
                 surfacing_on_progressive_ok=surfacing_on_progressive_ok,
                 surface_error=surface_error,
                 context_query_source=context_query_source(context_query),
+                # Structured delivery surfaces around ``""``; the envelope
+                # stays in ``comp.compressed``.
+                surfacing_added_chars=added_chars(
+                    surfaced, "" if structured_delivery else comp.compressed
+                ),
             )
         )
         if pending_cache_write is not None:
