@@ -51,8 +51,8 @@ changes inline only. See the deprecation policy in
   triggers. After that `--all-time` prints the hook `surfacing added` line, and
   `--json --all-time` carries the counts in `hook_surfacing` where it had
   `null`, which it keeps while the table does not agree with the daily rollup.
-  In the `mcp` summary it is all zeros instead of `null` right away. The MCP
-  lines are still left out.
+  In the `mcp` summary it is all zeros instead of `null` right away, whenever
+  the all-time totals are available. The MCP lines are still left out.
 
 ## [0.8.3] — 2026-12-19
 

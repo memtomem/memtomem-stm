@@ -916,7 +916,7 @@ def read_compression_all_time(
     ``hook_surfacing`` adds the trimmed hook rows from their own rollup (#1812)
     and is ``None`` while that one cannot be shown to agree with the daily
     rollup (:func:`_read_rolled_up_hook_surfacing`); under ``source='mcp'`` it
-    is zeros without that check. ``mcp_surfacing`` and
+    is zeros without that check, once the totals are available. ``mcp_surfacing`` and
     ``context_query`` are not kept for trimmed rows and are always ``None``.
     """
     return _read_compression(
