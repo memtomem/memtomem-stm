@@ -45,7 +45,7 @@ changes inline only. See the deprecation policy in
 - `mms stats --all-time` shows what surfacing added to hook calls, trimmed
   ones included. Their sizes are kept in a new daily table fed by a delete
   trigger; calls the daily rollup had already counted by then are counted
-  apart, as having no usable value, not as zero (#1812).
+  apart, as having no usable value, not as zero (#1822, issue #1812).
   **Behavior change**: the next time the MCP server, `mms tune` or `mms hook`
   opens the metrics DB it creates `proxy_metrics_hook_surfacing_daily` and two
   triggers. After that `--all-time` prints the hook `surfacing added` line, and
