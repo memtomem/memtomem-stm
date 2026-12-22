@@ -331,9 +331,9 @@ _surfacing_id: 0123456789abcdef_
 </surfaced-memories>
 ```
 
-The bullets are shorter, so under a tight `max_injection_chars` `compact` can keep a memory that `full` would have cut. The two styles can therefore deliver, and record, different memories for the same results.
+The bullets are usually shorter, so under a tight `max_injection_chars` `compact` can keep a memory that `full` would have cut. The two styles can therefore deliver, and record, different memories for the same results.
 
-Like the other surfacing settings, `block_style` is part of the hook daemon's config fingerprint: a hook and a daemon set to different styles do not reach each other, so every host that should share one daemon needs the same value.
+Like the other surfacing settings except `use_daemon`, `block_style` is part of the hook daemon's config fingerprint: a hook and a daemon set to different styles do not reach each other, so every host that should share one daemon needs the same value.
 
 A [holdout](#holdout-opt-in) trial compares calls rendered in one style. Its extractor reads the same event id, header digest and preview text from either style, but the rest of what the agent sees differs, so keep the style fixed while a trial is collecting.
 
