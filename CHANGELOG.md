@@ -37,7 +37,8 @@ changes inline only. See the deprecation policy in
   and `proxy_cache_daily` gains three columns the next time the MCP server,
   `mms tune` or `mms hook` opens the metrics DB. `mms stats` prints the new
   lines when there are MCP calls or cache hits to describe (`surfacing added:
-  not recorded on …` for those from before the upgrade), and `--json` gains
+  not recorded on …` for those from before the upgrade; for cache hits, once
+  the table has the columns), and `--json` gains
   `mcp_surfacing` in each compression summary and `surfacing` in `cache`. The
   MCP and structured lines cover retained rows only and are left out under
   `--all-time`; the cache line is all-time.

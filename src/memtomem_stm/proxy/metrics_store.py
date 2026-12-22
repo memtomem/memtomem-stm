@@ -821,17 +821,23 @@ def _cache_cell(value: object) -> int:
     return 0
 
 
-def _cache_surfacing(row: Sequence[int]) -> tuple[int, int, int]:
+def _cache_surfacing(hits: int, cells: Sequence[object]) -> tuple[int, int, int]:
     """One bucket's ``(recorded hits, adding hits, added chars)``.
 
-    ``row`` holds the bucket's counters in ``_CACHE_COUNTERS`` order. Figures
-    no writer can leave together (more recorded hits than hits, more adding
-    hits than recorded ones, or characters that do not fit the adding hits) add
-    nothing, so the bucket's hits count as unrecorded instead of contradicting
-    the lookups printed above them.
+    ``cells`` holds the bucket's stored ``_CACHE_SURFACING_COUNTERS``. A cell
+    that is not a count, or figures no writer can leave together (more recorded
+    hits than hits, more adding hits than recorded ones, or characters that do
+    not fit the adding hits), add nothing, so the bucket's hits count as
+    unrecorded: not as a recorded zero, and not contradicting the lookups
+    printed above them.
     """
-    hits, (recorded, adding, added) = row[0], row[-3:]
-    whole = adding <= recorded <= hits and adding <= added and (adding > 0 or added == 0)
+    recorded, adding, added = counts = [_cache_cell(cell) for cell in cells]
+    whole = (
+        counts == list(cells)
+        and adding <= recorded <= hits
+        and adding <= added
+        and (adding > 0 or added == 0)
+    )
     return (recorded, adding, added) if whole else (0, 0, 0)
 
 
@@ -935,7 +941,7 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
         with_surfacing = present_columns.issuperset(_CACHE_SURFACING_COUNTERS)
         counters = _CACHE_COUNTERS if with_surfacing else _CACHE_EVENT_COUNTERS
         cells = ", ".join(
-            f"CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} ELSE 0 END" for c in counters
+            f"CASE WHEN typeof({c}) IN ('integer', 'real') THEN {c} END" for c in counters
         )
         sql = f"SELECT {cells} FROM {_CACHE_DAILY_TABLE}"
         params: tuple[str, ...] = ()
@@ -945,11 +951,11 @@ def read_cache_summary(db_path: Path, *, tool: str | None = None) -> dict[str, o
         totals = [0] * len(_CACHE_EVENT_COUNTERS)
         surfacing = [0] * len(_CACHE_SURFACING_COUNTERS)
         for row in db.execute(sql, params):
-            values = [_cache_cell(value) for value in row]
-            for i, value in enumerate(values[: len(totals)]):
-                totals[i] += value
+            for i, value in enumerate(row[: len(totals)]):
+                totals[i] += _cache_cell(value)
             if with_surfacing:
-                for i, value in enumerate(_cache_surfacing(values)):
+                sizes = _cache_surfacing(_cache_cell(row[0]), row[len(totals) :])
+                for i, value in enumerate(sizes):
                     surfacing[i] += value
         hits, hit_chars, misses, unstorable = totals
         if with_surfacing:

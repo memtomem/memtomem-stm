@@ -400,8 +400,8 @@ class TestSummary:
         the totals from one snapshot reports the same number three times,
         however many rows landed first; one that reads them apart does not.
         The retained read is one transaction, so rows written once its
-        snapshot is taken are in none of the three. Only the ``source-mcp``
-        case can tell that from no transaction (see the last assertion)."""
+        snapshot is taken are in none of the three; the last assertion tells
+        that from no transaction."""
         path = tmp_path / "m.db"
         store = MetricsStore(path)
         store.initialize()

@@ -29,7 +29,12 @@ from memtomem_stm.proxy.config import (
     ProxyConfig,
     UpstreamServerConfig,
 )
-from memtomem_stm.proxy.metrics import CallMetrics, TokenTracker
+from memtomem_stm.proxy.metrics import (
+    METADATA_BYPASS_STRATEGY,
+    STRUCTURED_BYPASS_STRATEGY,
+    CallMetrics,
+    TokenTracker,
+)
 from memtomem_stm.proxy.metrics_store import (
     MetricsStore,
     read_cache_summary,
@@ -180,6 +185,23 @@ class TestAddedChars:
     def test_zero_and_unknown_are_told_apart(self, surfaced, expected):
         assert added_chars(surfaced, "r") == expected
 
+    def test_a_custom_engines_own_equality_is_not_used(self):
+        class _Raises(str):
+            def __eq__(self, other):
+                raise RuntimeError("eq")
+
+            __hash__ = str.__hash__
+
+        class _Always(str):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = str.__hash__
+
+        assert added_chars(_Raises("r"), "r") == 0
+        assert added_chars(_Raises("r more"), "r") is None
+        assert added_chars(_Always("r more"), "r") is None
+
 
 class TestRow:
     @pytest.mark.parametrize("mode", ["append", "prepend"])
@@ -283,29 +305,41 @@ class TestRow:
             (None, {}, 0),
             (_Returns(lambda text: text), {}, 0),
             (_Returns(_raise), {}, 0),
-            (_Engine(after=_MEM), {"surfacing": False}, 0),
+            (_Engine(after=_MEM), {"surfacing_enabled": False}, 0),
             (_Returns(lambda text: f"{text}\n\n{_MEM}"), {}, None),
             (_Returns(lambda _: SurfacedText("other", after=_MEM)), {}, None),
         ],
         ids=["no-engine", "nothing-added", "raises", "off-upstream", "plain-str", "other-text"],
     )
     async def test_zero_is_known_and_null_is_unknown(self, build, engine, server, expected):
-        mgr, store = build(engine=engine)
-        if server:
-            mgr._surfacing_enabled_for = lambda *_a, **_k: False
+        mgr, store = build(engine=engine, **server)
         await mgr.call_tool("srv", "t", {})
         assert _added(store) == [expected]
 
     async def test_rows_that_run_no_surfacing(self, build):
-        """Both bypasses and an empty result add nothing; an error is unknown."""
-        engine = _Engine(after=_MEM)
+        """Both bypasses and a result with no text add nothing; an error is
+        unknown."""
+        image = mcp_types.ImageContent(type="image", data="aGk=", mime_type="image/png")
         metadata = [_text("first", _meta={"audience": "a"}), _text("second")]
-        for content in (metadata, []):
-            mgr, store = build(engine=engine, content=content)
-            await mgr.call_tool("srv", "t", {})
-        mgr, store = build(engine=engine, is_error=True)
-        await mgr.call_tool("srv", "t", {})
-        assert _added(store) == [0, 0, None]
+        for tool, case in {
+            "metadata": {"content": metadata},
+            "native": {"content": [_text("x"), image], "delivery_format": "structured"},
+            "image": {"content": [image]},
+            "empty": {"content": []},
+            "error": {"is_error": True},
+        }.items():
+            mgr, store = build(engine=_Engine(after=_MEM), **case)
+            await mgr.call_tool("srv", tool, {})
+        rows = store._db.execute(
+            f"SELECT tool, compression_strategy, {_COL} FROM proxy_metrics ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            ("metadata", METADATA_BYPASS_STRATEGY, 0),
+            ("native", STRUCTURED_BYPASS_STRATEGY, 0),
+            ("image", None, 0),
+            ("empty", None, 0),
+            ("error", None, None),
+        ]
 
 
 class TestHit:
@@ -417,6 +451,8 @@ class TestBuffer:
         with monkeypatch.context() as patch:
             patch.setattr(MetricsStore, "_upsert_cache_counts", lambda *_: _raise(""))
             tracker.flush_cache_counts()
+        assert _buckets(tmp_path / "m.db") == []
+        assert tracker._cache_deltas == {(_DAY, "s", "a"): [1, 5, 1, 1, 1, 1, 9]}
         self._hit(tracker, "a")
         tracker.flush_cache_counts()
         db = sqlite3.connect(tmp_path / "m.db")
@@ -672,6 +708,10 @@ class TestCacheTable:
             (2, 1, 2, 9),  # more adding hits than recorded ones
             (2, 2, 0, 9),  # characters no hit added
             (2, 2, 2, 1),  # fewer characters than adding hits
+            (1, 1, 0, -1),  # cells that are not counts
+            (1, 1, 0, None),
+            (1, 1, 0, 1.5),
+            (1, 1, "x", 0),
         ],
     )
     def test_a_bucket_that_contradicts_itself_counts_as_unrecorded(self, tmp_path, damaged):

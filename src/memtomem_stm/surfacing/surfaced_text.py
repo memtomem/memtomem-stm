@@ -80,7 +80,8 @@ def added_chars(surfaced: str, response: str) -> int | None:
         if surfaced.response != response:
             return None
         return len(surfaced.before) + len(surfaced.after)
-    return 0 if surfaced == response else None
+    # ``str``'s own comparison, not one a custom engine's subclass overrides.
+    return 0 if str.__eq__(response, surfaced) is True else None
 
 
 def _rendered(part: str) -> str:

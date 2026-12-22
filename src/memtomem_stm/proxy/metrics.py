@@ -398,8 +398,9 @@ class CallMetrics:
     # had when it wrote the row; on successful MCP rows, ``added_chars(...)``
     # of the engine's result (#1811). ``None`` means unknown, never zero: error
     # rows, an engine result that does not report its parts, and rows written
-    # by a version that did not record it. Not ``surfaced_chars`` above: on MCP
-    # rows that is the whole post-surfacing text, not what surfacing added.
+    # by a version that did not record it. Not ``surfaced_chars`` above, which
+    # is not stored: on a legacy MCP delivery that is the whole post-surfacing
+    # text, not what surfacing added.
     surfacing_added_chars: int | None = None
 
 
