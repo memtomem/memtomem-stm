@@ -39,7 +39,12 @@ explicit.
 
 Run `mms try` to read the same bundled issue directly and through STM. It
 counts the characters in every returned text block, including the follow-up
-that retrieves the final decision, and checks the supporting sentence.
+that retrieves the final decision, and checks the supporting sentence. Memory
+surfacing is off for that count. It then reads the issue once more with
+surfacing on, against a bundled stand-in for the LTM server that returns one
+fixed memory, and prints the memory STM added to that response. The stand-in
+shows where a memory goes, not how one is found: to surface your own, see
+[Surfacing](surfacing.md#ltm-connection).
 The temporary proxy and its local stores are discarded at exit.
 
 To use your own server, run `mms add --import` from the project you use in

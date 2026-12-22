@@ -13,6 +13,14 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `mms try` shows memory surfacing. After the compression comparison it reads
+  the bundled issue once more with surfacing on, against a bundled stand-in
+  for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
+  that returns one fixed memory), and prints the memory STM added to that
+  response. The character counts are still measured with surfacing off.
+  **Behavior change**: the output has two more lines before the last one, and
+  the command now also fails with `Local comparison failed` when that
+  response carries no memory block.
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
