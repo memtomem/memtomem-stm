@@ -3740,8 +3740,8 @@ def _surfacing_counts(value: Any, unit: str) -> tuple[int, int, int, int] | None
     """``(recorded, unrecorded, adding, added chars)`` of a surfacing-size object.
 
     ``unit`` is the plural its keys count in (``calls`` or ``hits``). ``None``
-    when it was not read (not kept all-time, a file without the columns) or describes
-    nothing.
+    when it was not read (an all-time rollup that does not add up, a file without
+    the columns) or describes nothing.
     """
     if not isinstance(value, dict):
         return None
