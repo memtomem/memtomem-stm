@@ -20,7 +20,7 @@ changes inline only. See the deprecation policy in
   response. The character counts are still measured with surfacing off.
   **Behavior change**: the output has two more lines before the last one, and
   the command now also fails with `Local comparison failed` when that
-  response carries no memory block.
+  response carries no memory block (#1823).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
