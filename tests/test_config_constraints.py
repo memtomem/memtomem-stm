@@ -1161,3 +1161,23 @@ class TestHookDeadlineBudgetConstraint:
 
     def test_ordinary_budget_accepted(self) -> None:
         assert HookConfig(daemon_timeout_seconds=2.5).daemon_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize("raw", ["full", "compact"])
+def test_block_style_is_read_from_the_environment(
+    raw: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__BLOCK_STYLE", raw)
+
+    assert STMConfig().surfacing.block_style == raw
+
+
+def test_an_unknown_block_style_fails_config_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__BLOCK_STYLE", "dense")
+
+    with pytest.raises(ValidationError) as excinfo:
+        STMConfig()
+
+    assert [(e["loc"], e["type"]) for e in excinfo.value.errors()] == [
+        (("surfacing", "block_style"), "literal_error")
+    ]

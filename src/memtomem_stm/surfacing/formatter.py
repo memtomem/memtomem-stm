@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -153,10 +154,15 @@ class SurfacingFormatter:
             return str(source_file)
         return "/".join(path_parts[-2:])
 
-    def _format_namespace_badge(self, namespace: str | None) -> str:
+    def _format_namespace_badge(self, namespace: str | None, *, labelled: bool = False) -> str:
+        """``labelled`` writes ``[ns:<namespace>]``. ``compact`` bullets carry
+        no memory id between the badge and the relevance bucket, so an
+        unlabelled badge for a namespace named ``strong`` would read as the
+        bucket of a result whose own bucket is suppressed."""
         if not namespace or namespace == self._config.default_namespace:
             return ""
-        return f" [{self._sanitize(namespace)}]"
+        prefix = "ns:" if labelled else ""
+        return f" [{prefix}{self._sanitize(namespace)}]"
 
     def inject(
         self,
@@ -166,6 +172,7 @@ class SurfacingFormatter:
         surfacing_id: str | None = None,
         scratch_items: list[dict] | None = None,
         score_floor: float | None = None,
+        home_namespaces: Collection[str] = (),
     ) -> str:
         """Inject surfaced memories into ``response_text``.
 
@@ -182,6 +189,7 @@ class SurfacingFormatter:
             surfacing_id=surfacing_id,
             scratch_items=scratch_items,
             score_floor=score_floor,
+            home_namespaces=home_namespaces,
         ).text
 
     def render(
@@ -192,10 +200,17 @@ class SurfacingFormatter:
         surfacing_id: str | None = None,
         scratch_items: list[dict] | None = None,
         score_floor: float | None = None,
+        home_namespaces: Collection[str] = (),
     ) -> RenderManifest:
-        """Render memories and report only IDs present in the final block."""
+        """Render memories and report only IDs present in the final block.
+
+        ``home_namespaces`` are the namespaces the call's repository scope
+        searched, empty when the call had none. Only ``block_style="compact"``
+        reads them, to leave the badge off a bullet from one of them.
+        """
         if not results and not scratch_items:
             return RenderManifest(response_text, (), ())
+        compact = self._config.block_style == "compact"
 
         # #350: surfacing_id + rating spec live above the bullet list so they
         # survive ``effective_max_injection_chars`` truncation. The previous
@@ -216,24 +231,31 @@ class SurfacingFormatter:
             options_list = " | ".join(f'"{r}"' for r in VALID_RATINGS)
             example_rating = VALID_RATINGS[0]
             lines.append(f"_surfacing_id: {surfacing_id}_")
-            lines.append(
-                f"> Rate (one of {options_list}): "
+            rate_call = (
                 f"`stm_surfacing_feedback(surfacing_id={surfacing_id!r}, "
                 f"rating={example_rating!r})`"
             )
-            # EN-2/3: per-memory feedback. Every bullet below carries its
-            # ``memory_id`` (the backticked token after the namespace badge);
-            # the batched form rates them individually so ``not_relevant`` /
-            # ``already_known`` invalidate exactly those memories on the next
-            # cache hit instead of the whole event. The single-call line above
-            # stays first so the AST-scraped rating example keeps exactly one
-            # literal ``rating=`` (the batched call uses ``ratings=`` instead).
-            lines.append(
-                f"> Or rate specific memories: "
-                f"`stm_surfacing_feedback(surfacing_id={surfacing_id!r}, "
-                f'ratings=[{{"memory_id": "<id from a bullet below>", '
-                f'"rating": "{example_rating}"}}])`'
-            )
+            if compact:
+                # One copyable call. The other ratings are listed in the
+                # tool's own description, and the bullets below carry no
+                # memory id for the per-memory form to name.
+                lines.append(f"> Rate: {rate_call}")
+            else:
+                lines.append(f"> Rate (one of {options_list}): {rate_call}")
+                # EN-2/3: per-memory feedback. Every bullet below carries its
+                # ``memory_id`` (the backticked token after the namespace
+                # badge); the batched form rates them individually so
+                # ``not_relevant`` / ``already_known`` invalidate exactly those
+                # memories on the next cache hit instead of the whole event.
+                # The single-call line above stays first so the AST-scraped
+                # rating example keeps exactly one literal ``rating=`` (the
+                # batched call uses ``ratings=`` instead).
+                lines.append(
+                    f"> Or rate specific memories: "
+                    f"`stm_surfacing_feedback(surfacing_id={surfacing_id!r}, "
+                    f'ratings=[{{"memory_id": "<id from a bullet below>", '
+                    f'"rating": "{example_rating}"}}])`'
+                )
         lines.append("")
         # Everything appended above is the preamble (header + feedback spec);
         # it is pinned through truncation below. Bullets/scratch are the body.
@@ -246,7 +268,18 @@ class SurfacingFormatter:
             meta = getattr(chunk, "metadata", None)
             namespace = getattr(meta, "namespace", None)
             source_file = getattr(meta, "source_file", None)
-            ns_badge = self._format_namespace_badge(namespace)
+            pinned = bool(getattr(r, "pinned", False))
+            if not compact or pinned:
+                # Pinned Context keeps its badge in both styles: what it holds
+                # is Core's pinned ``scope``, not a namespace a search covered.
+                ns_badge = self._format_namespace_badge(namespace)
+            elif isinstance(namespace, str) and namespace in home_namespaces:
+                # The call searched this namespace as part of its own
+                # repository, so the badge would name what the agent is
+                # already working in. A result from anywhere else keeps it.
+                ns_badge = ""
+            else:
+                ns_badge = self._format_namespace_badge(namespace, labelled=True)
             source = self._sanitize(self._format_source(source_file)) if source_file else ""
 
             ctx = getattr(r, "context", None)
@@ -256,7 +289,7 @@ class SurfacingFormatter:
             # A naive front-slice of the joined preview can drop the chunk
             # entirely when window_before is large.
             preview = self._sanitize(chunk.content, max_chars=preview_cap)
-            if getattr(r, "pinned", False):
+            if pinned:
                 lines.append(f"- **Pinned · {source or 'context'}**{ns_badge}: {preview}")
                 # Pinned Context is an operator-owned always-include contract,
                 # not a retrieval hit. It intentionally has no feedback ID or
@@ -314,9 +347,12 @@ class SurfacingFormatter:
             # (a content surrogate under compact, the real chunk_id under
             # structured), but a chunk without one degrades to the id-less
             # bullet rather than crashing the whole injection.
+            # ``compact`` shows no id: its one rating line rates the whole
+            # block. The id is still reported in ``delivered_ids`` below.
             cid = getattr(chunk, "id", None)
             cid_text = str(cid) if cid is not None else ""
-            id_token = f" `{cid_text}`" if _MEMORY_ID_RE.fullmatch(cid_text) else ""
+            show_id = not compact and _MEMORY_ID_RE.fullmatch(cid_text)
+            id_token = f" `{cid_text}`" if show_id else ""
             lines.append(f"- **{source}**{ns_badge}{id_token}{bucket_token}: {preview}")
             body_ids.append(cid_text or None)
             body_previews.append(preview)
