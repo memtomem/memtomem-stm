@@ -1781,15 +1781,24 @@ def test_record_hook_metrics_degrades_when_the_rollup_install_meets_a_lock(tmp_p
     import sqlite3
     import time
 
-    from memtomem_stm.proxy.metrics_store import MetricsStore, read_compression_all_time
+    from memtomem_stm.proxy.metrics_store import (
+        _ROLLUP_OBJECT_NAMES,
+        MetricsStore,
+        read_compression_all_time,
+    )
 
     db = tmp_path / "metrics.db"
     seed = MetricsStore(db)
     seed.initialize()
     seed.close()
     raw = sqlite3.connect(str(db))
-    raw.execute("DROP TRIGGER proxy_metrics_rollup_on_delete_v1")
-    raw.execute("DROP TABLE proxy_metrics_daily")
+    # Triggers first: a trigger whose table is gone fails every delete.
+    for kind in ("trigger", "table"):
+        for (name,) in raw.execute(
+            "SELECT name FROM sqlite_master WHERE type = ?", (kind,)
+        ).fetchall():
+            if name in _ROLLUP_OBJECT_NAMES:
+                raw.execute(f"DROP {kind} {name}")
     raw.execute("DELETE FROM metrics_meta")
     raw.commit()
     raw.close()

@@ -1168,6 +1168,9 @@ class TestInitializeFastPath:
             "proxy_metrics_hook_status_rollup_on_delete_v1",
             "proxy_metrics_hook_status_follow_daily_delete_v1",
             "proxy_cache_daily",
+            "proxy_metrics_hook_surfacing_daily",
+            "proxy_metrics_hook_surfacing_rollup_on_delete_v1",
+            "proxy_metrics_hook_surfacing_follow_daily_delete_v1",
         ]
         assert cache.split(",") == [
             "hits",
@@ -2240,8 +2243,8 @@ def _read_meta(db_path) -> dict[str, str]:
 def _without_status_column(monkeypatch) -> str:
     """Make this process the binary before the column: returns its fingerprint.
 
-    That binary also predates the status rollup (#1442), so it neither names
-    those objects in its stamp nor installs them.
+    That binary also predates the status rollup (#1442) and the surfacing one
+    (#1812), so it neither names those objects in its stamp nor installs them.
     """
     monkeypatch.delitem(metrics_store_module._MIGRATIONS, _STATUS_COL)
     monkeypatch.setattr(
@@ -2250,6 +2253,7 @@ def _without_status_column(monkeypatch) -> str:
         (metrics_store_module._DAILY_TABLE, metrics_store_module._ROLLUP_TRIGGER),
     )
     monkeypatch.setattr(MetricsStore, "_install_status_rollup", staticmethod(lambda db: None))
+    monkeypatch.setattr(MetricsStore, "_install_surfacing_rollup", staticmethod(lambda db: None))
     old = metrics_store_module._schema_fingerprint()
     monkeypatch.setattr(metrics_store_module, "_SCHEMA_FINGERPRINT", old)
     return old
@@ -2366,6 +2370,8 @@ class TestHookCompressionStatus:
             "proxy_metrics_rollup_on_delete_v1",
             "proxy_metrics_hook_status_rollup_on_delete_v1",
             "proxy_metrics_hook_status_follow_daily_delete_v1",
+            "proxy_metrics_hook_surfacing_rollup_on_delete_v1",
+            "proxy_metrics_hook_surfacing_follow_daily_delete_v1",
         }
         assert _read_meta(db_path)["rollup_installed_at"] == installed
         after = read_compression_all_time(db_path, source="hook", with_hook_status=True)

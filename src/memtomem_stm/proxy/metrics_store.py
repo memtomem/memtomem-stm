@@ -7,7 +7,7 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -606,6 +606,116 @@ _STATUS_SEED = (
     "ON CONFLICT (day, server, tool, kind, status) DO NOTHING"
 )
 
+# ── Hook surfacing rollup (#1812) ───────────────────────────────────────────
+#
+# ``proxy_metrics_daily`` does not keep ``surfacing_added_chars`` either, so a
+# third table and trigger keep what surfacing added on the trimmed hook rows
+# that recorded it, per ``(UTC day, server, tool)``. Beside the daily rollup
+# rather than in it for the reasons given for the hook status, and under the
+# same contract: rolled up on delete, unable to fail, never ``DROP`` the table
+# while its trigger exists, cleared with the daily buckets by a trigger of its
+# own.
+#
+# Only *recorded* rows reach it, by the rule ``_read_added_by_surfacing``
+# applies to retained ones (``_recorded_terms``). The unrecorded calls are not
+# stored: they are the daily hook bucket's ``legacy_calls`` minus
+# ``recorded_calls``. So calls trimmed before this table existed count as
+# unrecorded with nothing to seed, and so does a call this trigger missed.
+#
+# The price is a weaker check than the status rollup's, which counts every
+# call: a missed trim leaves no deficit to see, and rows that outlived a reset
+# (its trigger was missing) are credited to later calls of the same bucket once
+# enough of them are trimmed. Both take a change from outside STM.
+_SURFACING_DAILY_TABLE = "proxy_metrics_hook_surfacing_daily"
+_SURFACING_ROLLUP_TRIGGER = "proxy_metrics_hook_surfacing_rollup_on_delete_v1"
+_SURFACING_RESET_TRIGGER = "proxy_metrics_hook_surfacing_follow_daily_delete_v1"
+_SURFACING_COLUMN = "surfacing_added_chars"
+_SURFACING_COUNTERS = ("recorded_calls", "adding_calls", "added_chars", "saved_chars")
+
+_SURFACING_DAILY_CREATE = (
+    f"CREATE TABLE IF NOT EXISTS {_SURFACING_DAILY_TABLE} (\n"
+    "    day TEXT NOT NULL,\n"
+    "    server TEXT NOT NULL,\n"
+    "    tool TEXT NOT NULL,\n"
+    # Nullable on purpose — see the rollup notes above.
+    + "".join(f"    {name} INTEGER DEFAULT 0,\n" for name in _SURFACING_COUNTERS)
+    + "    PRIMARY KEY (day, server, tool)\n"
+    ") WITHOUT ROWID"
+)
+
+
+def _stored_integer(column: str, value: str | None = None) -> str:
+    """SQL for ``value`` (default: the column) when ``column`` holds an integer, else NULL."""
+    return f"CASE WHEN typeof({column}) = 'integer' THEN {value or column} END"
+
+
+def _recorded_terms(prefix: str = "") -> tuple[str, str, str]:
+    """``(original, compressed, added)`` of a row, each NULL when unusable.
+
+    A text row *recorded* what surfacing added when none of the three is NULL.
+    Shared by the retained read and the delete trigger, so a trimmed row counts
+    as it did while it was retained.
+    """
+    original, compressed, added = (
+        f"{prefix}original_chars",
+        f"{prefix}compressed_chars",
+        f"{prefix}{_SURFACING_COLUMN}",
+    )
+    return (
+        _stored_integer(original, _finite(original)),
+        _stored_integer(compressed, _finite(compressed)),
+        _stored_integer(added, f"CASE WHEN {added} >= 0 THEN {added} END"),
+    )
+
+
+def _surfacing_rollup_trigger_ddl() -> str:
+    day, _epoch = _created_at_terms("OLD.")
+    structured = _structured_predicate(_BASE_COLUMNS | set(_MIGRATIONS), "OLD.")
+    original, compressed, added = _recorded_terms("OLD.")
+    values = ", ".join(
+        (
+            day,
+            "COALESCE(OLD.server, '')",
+            "COALESCE(OLD.tool, '')",
+            "1",
+            f"({added}) > 0",
+            added,
+            f"({original}) - ({compressed})",
+        )
+    )
+    increments = ", ".join(
+        f"{name} = COALESCE({name}, 0) + excluded.{name}" for name in _SURFACING_COUNTERS
+    )
+    return (
+        f"CREATE TRIGGER IF NOT EXISTS {_SURFACING_ROLLUP_TRIGGER} "
+        "AFTER DELETE ON proxy_metrics FOR EACH ROW "
+        f"WHEN OLD.source = 'hook' COLLATE BINARY AND NOT ({structured}) "
+        f"AND ({original}) IS NOT NULL AND ({compressed}) IS NOT NULL "
+        f"AND ({added}) IS NOT NULL BEGIN "
+        f"INSERT INTO {_SURFACING_DAILY_TABLE} "
+        f"(day, server, tool, {', '.join(_SURFACING_COUNTERS)}) VALUES ({values}) "
+        f"ON CONFLICT (day, server, tool) DO UPDATE SET {increments}; END"
+    )
+
+
+_SURFACING_ROLLUP_TRIGGER_DDL = _surfacing_rollup_trigger_ddl()
+
+_SURFACING_RESET_TRIGGER_DDL = (
+    f"CREATE TRIGGER IF NOT EXISTS {_SURFACING_RESET_TRIGGER} "
+    f"AFTER DELETE ON {_DAILY_TABLE} FOR EACH ROW "
+    "WHEN OLD.source = 'hook' COLLATE BINARY BEGIN "
+    f"DELETE FROM {_SURFACING_DAILY_TABLE} "
+    "WHERE day = OLD.day AND server = OLD.server AND tool = OLD.tool; END"
+)
+
+_SURFACING_TRIGGER_STORED_SQL = {
+    name: ddl.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+    for name, ddl in (
+        (_SURFACING_ROLLUP_TRIGGER, _SURFACING_ROLLUP_TRIGGER_DDL),
+        (_SURFACING_RESET_TRIGGER, _SURFACING_RESET_TRIGGER_DDL),
+    )
+}
+
 # ── Response-cache counts (#1329) ──────────────────────────────────────────
 #
 # Cache hits, misses and unstorable misses never become ``proxy_metrics`` rows
@@ -661,6 +771,9 @@ _ROLLUP_OBJECT_NAMES = (
     _STATUS_ROLLUP_TRIGGER,
     _STATUS_RESET_TRIGGER,
     _CACHE_DAILY_TABLE,
+    _SURFACING_DAILY_TABLE,
+    _SURFACING_ROLLUP_TRIGGER,
+    _SURFACING_RESET_TRIGGER,
 )
 
 
@@ -799,6 +912,11 @@ def read_compression_all_time(
     totals themselves are available, it reports the retained rows, under
     ``"scope": "retained"``, which can then count fewer calls than the totals
     beside them.
+
+    ``hook_surfacing`` adds the trimmed hook rows from their own rollup (#1812)
+    and is ``None`` while that one cannot be shown to agree with the daily
+    rollup (:func:`_read_rolled_up_hook_surfacing`). ``mcp_surfacing`` and
+    ``context_query`` are not kept for trimmed rows and are always ``None``.
     """
     return _read_compression(
         db_path, tool=tool, source=source, all_time=True, with_hook_status=with_hook_status
@@ -1266,7 +1384,8 @@ def _read_added_by_surfacing(
     Called inside the caller's read transaction, after its totals, so both
     describe one snapshot. When ``source`` selects the other source no row can
     match and nothing is read. Requires both the ``source`` and
-    ``surfacing_added_chars`` columns.
+    ``surfacing_added_chars`` columns. Trimmed rows are not here: for the hook
+    under all time, :func:`_read_rolled_up_hook_surfacing` counts them.
 
     For ``'mcp'`` a ``structured`` entry counts the structured deliveries
     apart, without a saving: their sizes are serialized ones that
@@ -1299,16 +1418,8 @@ def _read_added_by_surfacing(
         selected += " AND is_error = 0"
     condition = f"{where} AND {selected}" if where else f" WHERE {selected}"
     original_total = compressed_total = 0
-
-    def integer(column: str, value: str) -> str:
-        return f"CASE WHEN typeof({column}) = 'integer' THEN {value} END"
-
-    added_column = "surfacing_added_chars"
     for original, compressed, added, is_structured in db.execute(
-        f"SELECT {integer('original_chars', _finite('original_chars'))}, "
-        f"{integer('compressed_chars', _finite('compressed_chars'))}, "
-        f"{integer(added_column, f'CASE WHEN {added_column} >= 0 THEN {added_column} END')}, "
-        f"{structured} FROM proxy_metrics{condition}",
+        f"SELECT {', '.join(_recorded_terms())}, {structured} FROM proxy_metrics{condition}",
         params,
     ):
         if is_structured:
@@ -1328,6 +1439,72 @@ def _read_added_by_surfacing(
             values["unrecorded_calls"] += 1
     values["saved_chars"] = original_total - compressed_total
     values["net_saved_chars"] = values["saved_chars"] - values["added_chars"]
+    return values
+
+
+def _read_rolled_up_hook_surfacing(
+    db: sqlite3.Connection, tool: str | None
+) -> dict[str, int] | None:
+    """What surfacing added on the trimmed hook text rows, or None.
+
+    None when the rollup (#1812) cannot be shown to agree with the daily one:
+    its table or a trigger is missing, a trigger is not this version's, a row
+    has no daily hook bucket, a bucket holds counts its trigger could not have
+    left beside the daily ``legacy_calls``, or SQLite fails on the comparison.
+    The check is file-wide; ``tool`` only selects what is added up.
+
+    A counter leaves SQLite only when stored as an integer, so a fractional,
+    text or non-finite one fails the check, and the sums are Python integers.
+    A bucket sum past int64, which the trigger's ``+`` turns REAL, fails it too.
+
+    Called inside the caller's read transaction, like the retained half.
+    """
+    found = db.execute(
+        "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN (?, ?, ?)",
+        (_SURFACING_DAILY_TABLE, *_SURFACING_TRIGGER_STORED_SQL),
+    ).fetchall()
+    if not any(kind == "table" and name == _SURFACING_DAILY_TABLE for kind, name, _ in found):
+        return None
+    for trigger, stored in _SURFACING_TRIGGER_STORED_SQL.items():
+        if ("trigger", trigger, stored) not in found:
+            return None
+    values = dict.fromkeys((*_SURFACING_COUNTERS, "unrecorded_calls"), 0)
+    same_bucket = "d.day = s.day AND d.server = s.server AND d.tool = s.tool"
+    counters = ", ".join(_stored_integer(f"s.{name}") for name in _SURFACING_COUNTERS)
+    selected = "1" if tool is None else "d.tool = ?"
+    try:
+        if db.execute(
+            f"SELECT 1 FROM {_SURFACING_DAILY_TABLE} s WHERE NOT EXISTS "
+            f"(SELECT 1 FROM {_DAILY_TABLE} d WHERE d.source = 'hook' COLLATE BINARY "
+            f"AND {same_bucket}) LIMIT 1"
+        ).fetchone():
+            return None
+        for wanted, calls, has_row, recorded, adding, added, saved in db.execute(
+            f"SELECT {selected}, {_stored_integer('d.legacy_calls')}, s.day IS NOT NULL, "
+            f"{counters} FROM {_DAILY_TABLE} d LEFT JOIN {_SURFACING_DAILY_TABLE} s "
+            f"ON {same_bucket} WHERE d.source = 'hook' COLLATE BINARY",
+            () if tool is None else (tool,),
+        ):
+            if calls is None or calls < 0:
+                return None
+            if not has_row:
+                recorded = adding = added = saved = 0
+            elif (
+                None in (recorded, adding, added, saved)
+                or not 1 <= recorded <= calls
+                or not 0 <= adding <= recorded
+                or added < adding
+                or (added == 0) != (adding == 0)
+            ):
+                return None
+            if wanted:
+                values["recorded_calls"] += recorded
+                values["unrecorded_calls"] += calls - recorded
+                values["adding_calls"] += adding
+                values["added_chars"] += added
+                values["saved_chars"] += saved
+    except sqlite3.Error:
+        return None
     return values
 
 
@@ -1368,7 +1545,9 @@ def _read_compression(
         "context_query": None,
         # What surfacing added on the hook rows and on the MCP rows among these
         # totals, read with them (see ``_read_added_by_surfacing``). ``None``
-        # unless a retained read of a file with the column completed.
+        # unless the read of a file with the column completed. Under all time
+        # the hook value also needs its rollup to agree with the daily one,
+        # and the MCP value is always ``None``: it is not rolled up.
         "hook_surfacing": None,
         "mcp_surfacing": None,
     }
@@ -1546,13 +1725,24 @@ def _read_compression(
                 raise
             rows = db.execute(statement.replace("{agg}", "TOTAL"), inner_params).fetchall()
         hook_surfacing = mcp_surfacing = None
-        if not all_time and has_source and "surfacing_added_chars" in cols:
+        if has_source and _SURFACING_COLUMN in cols:
             hook_surfacing = _read_added_by_surfacing(
                 db, cols, where, params, source=source, row_source="hook"
             )
-            mcp_surfacing = _read_added_by_surfacing(
-                db, cols, where, params, source=source, row_source="mcp"
-            )
+            if not all_time:
+                mcp_surfacing = _read_added_by_surfacing(
+                    db, cols, where, params, source=source, row_source="mcp"
+                )
+            elif source in (None, "hook"):
+                trimmed = _read_rolled_up_hook_surfacing(db, tool)
+                if trimmed is None:
+                    hook_surfacing = None
+                else:
+                    for name, value in trimmed.items():
+                        hook_surfacing[name] += value
+                    hook_surfacing["net_saved_chars"] = (
+                        hook_surfacing["saved_chars"] - hook_surfacing["added_chars"]
+                    )
         hook_status = _read_hook_status(db, cols, tool, all_time=all_time) if want_status else None
     except sqlite3.Error as exc:
         summary["error"] = exception_summary(exc)
@@ -1829,6 +2019,7 @@ class MetricsStore:
             db.execute(_ROLLUP_TRIGGER_DDL)
             MetricsStore._install_status_rollup(db)
             MetricsStore._install_cache_rollup(db)
+            MetricsStore._install_surfacing_rollup(db)
             values: dict[str, str] = {}
             if whole:
                 if _ROLLUP_COMPLETE_FROM_KEY not in markers:
@@ -1912,14 +2103,36 @@ class MetricsStore:
         # is replaced. Under the caller's transaction no trim lands between the
         # drop and the create. Rows are left as they are: what they disagree on
         # is evidence, and ``_status_rollup_whole`` keeps the reader off them.
-        for name, sql in db.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(name) IN (?, ?)",
-            tuple(_STATUS_TRIGGER_STORED_SQL),
-        ).fetchall():
-            if sql != _STATUS_TRIGGER_STORED_SQL.get(str(name).lower()):
-                db.execute(f'DROP TRIGGER IF EXISTS "{str(name).replace(chr(34), chr(34) * 2)}"')
+        MetricsStore._drop_other_triggers(db, _STATUS_TRIGGER_STORED_SQL)
         db.execute(_STATUS_ROLLUP_TRIGGER_DDL)
         db.execute(_STATUS_RESET_TRIGGER_DDL)
+
+    @staticmethod
+    def _drop_other_triggers(db: sqlite3.Connection, stored: Mapping[str, str]) -> None:
+        """Drop each trigger named in ``stored`` whose SQL is not the one given there."""
+        for name, sql in db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            f"AND lower(name) IN ({', '.join('?' for _ in stored)})",
+            tuple(stored),
+        ).fetchall():
+            if sql != stored.get(str(name).lower()):
+                db.execute(f'DROP TRIGGER IF EXISTS "{str(name).replace(chr(34), chr(34) * 2)}"')
+
+    @staticmethod
+    def _install_surfacing_rollup(db: sqlite3.Connection) -> None:
+        """Create the hook surfacing rollup (#1812) inside the caller's transaction.
+
+        As :meth:`_install_status_rollup`, without a seed: calls trimmed before
+        the table existed are the daily ones it does not count. A table already
+        there keeps its rows; ``_read_rolled_up_hook_surfacing`` judges them.
+        """
+        columns = {row[1] for row in db.execute("PRAGMA table_info(proxy_metrics)")}
+        if _SURFACING_COLUMN not in columns:
+            return
+        db.execute(_SURFACING_DAILY_CREATE)
+        MetricsStore._drop_other_triggers(db, _SURFACING_TRIGGER_STORED_SQL)
+        db.execute(_SURFACING_ROLLUP_TRIGGER_DDL)
+        db.execute(_SURFACING_RESET_TRIGGER_DDL)
 
     @staticmethod
     def _install_cache_rollup(db: sqlite3.Connection) -> None:
