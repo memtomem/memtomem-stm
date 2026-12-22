@@ -716,6 +716,123 @@ _SURFACING_TRIGGER_STORED_SQL = {
     )
 }
 
+# ── MCP surfacing rollup (#1821) ────────────────────────────────────────────
+#
+# What surfacing added on the trimmed MCP rows, per ``(UTC day, server, tool,
+# kind)``, under the same contract as the two rollups above. The hook table's
+# subtraction does not work here: the MCP figure leaves errors out and counts
+# structured deliveries apart, while the daily ``errors`` sums both. So this
+# table counts *every* trimmed ``source='mcp'`` row under a kind, and the calls
+# of a bucket add up to those of its daily bucket, which the reader checks.
+#
+# - ``_MCP_KIND_TEXT`` and ``_MCP_KIND_STRUCTURED``: successful rows. Which of
+#   them are recorded follows ``_read_added_by_surfacing``: a structured row by
+#   its added value alone, a text row by its sizes too. Only text rows have a
+#   saving.
+# - ``_MCP_KIND_EXCLUDED``: rows that are not ``is_error = 0``; only counted.
+# - ``_MCP_KIND_NOT_KEPT``: successful calls already in the daily rollup when
+#   the table was created, text or structured; only counted. Seeded once, like
+#   the hook status, with the daily ``errors`` seeded as excluded.
+_MCP_SURFACING_DAILY_TABLE = "proxy_metrics_mcp_surfacing_daily"
+_MCP_SURFACING_ROLLUP_TRIGGER = "proxy_metrics_mcp_surfacing_rollup_on_delete_v1"
+_MCP_SURFACING_RESET_TRIGGER = "proxy_metrics_mcp_surfacing_follow_daily_delete_v1"
+_MCP_KIND_TEXT = 0
+_MCP_KIND_STRUCTURED = 1
+_MCP_KIND_EXCLUDED = 2
+_MCP_KIND_NOT_KEPT = 3
+_MCP_SURFACING_COUNTERS = ("calls", *_SURFACING_COUNTERS)
+
+_MCP_SURFACING_DAILY_CREATE = (
+    f"CREATE TABLE IF NOT EXISTS {_MCP_SURFACING_DAILY_TABLE} (\n"
+    "    day TEXT NOT NULL,\n"
+    "    server TEXT NOT NULL,\n"
+    "    tool TEXT NOT NULL,\n"
+    "    kind INTEGER NOT NULL,\n"
+    # Nullable on purpose — see the rollup notes above.
+    + "".join(f"    {name} INTEGER DEFAULT 0,\n" for name in _MCP_SURFACING_COUNTERS)
+    + "    PRIMARY KEY (day, server, tool, kind)\n"
+    ") WITHOUT ROWID"
+)
+
+
+def _mcp_surfacing_rollup_trigger_ddl() -> str:
+    day, _epoch = _created_at_terms("OLD.")
+    structured = _structured_predicate(_BASE_COLUMNS | set(_MIGRATIONS), "OLD.")
+    original, compressed, added = _recorded_terms("OLD.")
+    # Positive test first: a NULL ``is_error`` is excluded, as the retained
+    # read's ``is_error = 0`` leaves it out.
+    kind = (
+        f"CASE WHEN OLD.is_error = 0 THEN CASE WHEN {structured} THEN {_MCP_KIND_STRUCTURED} "
+        f"ELSE {_MCP_KIND_TEXT} END ELSE {_MCP_KIND_EXCLUDED} END"
+    )
+    sized = f"({original}) IS NOT NULL AND ({compressed}) IS NOT NULL"
+    recorded = f"OLD.is_error = 0 AND ({added}) IS NOT NULL AND ({structured} OR ({sized}))"
+
+    def when(condition: str, value: str) -> str:
+        return f"CASE WHEN {condition} THEN {value} ELSE 0 END"
+
+    values = ", ".join(
+        (
+            day,
+            "COALESCE(OLD.server, '')",
+            "COALESCE(OLD.tool, '')",
+            kind,
+            "1",
+            when(recorded, "1"),
+            when(recorded, f"({added}) > 0"),
+            when(recorded, f"({added})"),
+            when(f"{recorded} AND NOT ({structured})", f"({original}) - ({compressed})"),
+        )
+    )
+    increments = ", ".join(
+        f"{name} = COALESCE({name}, 0) + excluded.{name}" for name in _MCP_SURFACING_COUNTERS
+    )
+    return (
+        f"CREATE TRIGGER IF NOT EXISTS {_MCP_SURFACING_ROLLUP_TRIGGER} "
+        "AFTER DELETE ON proxy_metrics FOR EACH ROW "
+        "WHEN OLD.source = 'mcp' COLLATE BINARY BEGIN "
+        f"INSERT INTO {_MCP_SURFACING_DAILY_TABLE} "
+        f"(day, server, tool, kind, {', '.join(_MCP_SURFACING_COUNTERS)}) VALUES ({values}) "
+        f"ON CONFLICT (day, server, tool, kind) DO UPDATE SET {increments}; END"
+    )
+
+
+_MCP_SURFACING_ROLLUP_TRIGGER_DDL = _mcp_surfacing_rollup_trigger_ddl()
+
+_MCP_SURFACING_RESET_TRIGGER_DDL = (
+    f"CREATE TRIGGER IF NOT EXISTS {_MCP_SURFACING_RESET_TRIGGER} "
+    f"AFTER DELETE ON {_DAILY_TABLE} FOR EACH ROW "
+    "WHEN OLD.source = 'mcp' COLLATE BINARY BEGIN "
+    f"DELETE FROM {_MCP_SURFACING_DAILY_TABLE} "
+    "WHERE day = OLD.day AND server = OLD.server AND tool = OLD.tool; END"
+)
+
+_MCP_SURFACING_TRIGGER_STORED_SQL = {
+    name: ddl.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
+    for name, ddl in (
+        (_MCP_SURFACING_ROLLUP_TRIGGER, _MCP_SURFACING_ROLLUP_TRIGGER_DDL),
+        (_MCP_SURFACING_RESET_TRIGGER, _MCP_SURFACING_RESET_TRIGGER_DDL),
+    )
+}
+
+# The calls of a daily bucket, as the totals count them.
+_DAILY_CALLS = f"({_finite_total('legacy_calls')} + {_finite_total('structured_calls')})"
+# Its errors, kept within its calls. The cast keeps a fractional value (only an
+# outside write stores one) from making the seeded counts fractional. The split
+# takes ``is_error`` to have been 0 or 1, which is all STM writes.
+_DAILY_ERRORS = f"CAST(min(max({_finite_total('errors')}, 0), {_DAILY_CALLS}) AS INTEGER)"
+
+_MCP_SURFACING_SEEDS = tuple(
+    f"INSERT INTO {_MCP_SURFACING_DAILY_TABLE} (day, server, tool, kind, calls) "
+    f"SELECT day, server, tool, {kind}, {calls} FROM {_DAILY_TABLE} "
+    f"WHERE source = 'mcp' COLLATE BINARY AND {calls} > 0 "
+    "ON CONFLICT (day, server, tool, kind) DO NOTHING"
+    for kind, calls in (
+        (_MCP_KIND_EXCLUDED, _DAILY_ERRORS),
+        (_MCP_KIND_NOT_KEPT, f"({_DAILY_CALLS} - {_DAILY_ERRORS})"),
+    )
+)
+
 # ── Response-cache counts (#1329) ──────────────────────────────────────────
 #
 # Cache hits, misses and unstorable misses never become ``proxy_metrics`` rows
@@ -774,6 +891,9 @@ _ROLLUP_OBJECT_NAMES = (
     _SURFACING_DAILY_TABLE,
     _SURFACING_ROLLUP_TRIGGER,
     _SURFACING_RESET_TRIGGER,
+    _MCP_SURFACING_DAILY_TABLE,
+    _MCP_SURFACING_ROLLUP_TRIGGER,
+    _MCP_SURFACING_RESET_TRIGGER,
 )
 
 
@@ -916,8 +1036,12 @@ def read_compression_all_time(
     ``hook_surfacing`` adds the trimmed hook rows from their own rollup (#1812)
     and is ``None`` while that one cannot be shown to agree with the daily
     rollup (:func:`_read_rolled_up_hook_surfacing`); under ``source='mcp'`` it
-    is zeros without that check, once the totals are available. ``mcp_surfacing`` and
-    ``context_query`` are not kept for trimmed rows and are always ``None``.
+    is zeros without that check, once the totals are available. ``mcp_surfacing``
+    does the same with the rollup of the MCP rows (#1821,
+    :func:`_read_rolled_up_mcp_surfacing`) and is zeros under
+    ``source='hook'``; its ``not_kept_calls`` are successful trimmed calls whose
+    value was not kept. ``context_query`` is not kept for trimmed rows and is
+    always ``None``.
     """
     return _read_compression(
         db_path, tool=tool, source=source, all_time=True, with_hook_status=with_hook_status
@@ -1208,6 +1332,18 @@ def _rollup_coverage(
     return installed_at, _lost_count(markers[_ROLLUP_LOST_KEY]), complete_from
 
 
+def _rollup_objects_intact(db: sqlite3.Connection, table: str, stored: Mapping[str, str]) -> bool:
+    """Whether ``table`` is a table and each trigger has exactly the SQL in ``stored``."""
+    found = db.execute(
+        "SELECT type, lower(name), sql FROM sqlite_master "
+        f"WHERE lower(name) IN ({', '.join('?' for _ in range(len(stored) + 1))})",
+        (table, *stored),
+    ).fetchall()
+    return any(kind == "table" and name == table for kind, name, _ in found) and all(
+        ("trigger", name, sql) in found for name, sql in stored.items()
+    )
+
+
 def _status_rollup_whole(db: sqlite3.Connection) -> bool:
     """Whether the hook status rollup (#1442) adds up to the daily rollup now.
 
@@ -1235,11 +1371,7 @@ def _status_rollup_whole(db: sqlite3.Connection) -> bool:
     Not detected: a status attributed wrongly inside a bucket whose count
     matches, and misses that cancel out within one bucket.
     """
-    found = db.execute(
-        "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN (?, ?, ?)",
-        (_STATUS_DAILY_TABLE, *_STATUS_TRIGGER_STORED_SQL),
-    ).fetchall()
-    if not any(kind == "table" and name == _STATUS_DAILY_TABLE for kind, name, _ in found):
+    if not _rollup_objects_intact(db, _STATUS_DAILY_TABLE, _STATUS_TRIGGER_STORED_SQL):
         return False
     # Every column the all-time status read uses: without one that read would
     # fail and take the totals with it, where the retained read never touches
@@ -1247,27 +1379,28 @@ def _status_rollup_whole(db: sqlite3.Connection) -> bool:
     columns = {row[1] for row in db.execute(f"PRAGMA table_info({_STATUS_DAILY_TABLE})")}
     if not _STATUS_READ_COLUMNS <= columns:
         return False
-    for trigger, stored in _STATUS_TRIGGER_STORED_SQL.items():
-        if not any(
-            kind == "trigger" and name == trigger and sql == stored for kind, name, sql in found
-        ):
-            return False
-    daily = (
-        f"SELECT day, server, tool, "
-        f"{_finite_total('legacy_calls')} + {_finite_total('structured_calls')} "
-        f"FROM {_DAILY_TABLE} WHERE source = 'hook' COLLATE BINARY"
-    )
-    status = (
-        f"SELECT day, server, tool, SUM({_finite_total('calls')}) "
-        f"FROM {_STATUS_DAILY_TABLE} GROUP BY day, server, tool"
-    )
     try:
-        for left, right in ((daily, status), (status, daily)):
-            if db.execute(f"SELECT 1 FROM ({left} EXCEPT {right}) LIMIT 1").fetchone():
-                return False
+        return _calls_match_daily(db, _STATUS_DAILY_TABLE, "hook")
     except sqlite3.Error:
         return False
-    return True
+
+
+def _calls_match_daily(
+    db: sqlite3.Connection, table: str, row_source: Literal["hook", "mcp"]
+) -> bool:
+    """Whether ``table`` has the calls of every daily ``row_source`` bucket, and no others."""
+    daily = (
+        f"SELECT day, server, tool, {_DAILY_CALLS} "
+        f"FROM {_DAILY_TABLE} WHERE source = '{row_source}' COLLATE BINARY"
+    )
+    counted = (
+        f"SELECT day, server, tool, SUM({_finite_total('calls')}) "
+        f"FROM {table} GROUP BY day, server, tool"
+    )
+    return not any(
+        db.execute(f"SELECT 1 FROM ({left} EXCEPT {right}) LIMIT 1").fetchone()
+        for left, right in ((daily, counted), (counted, daily))
+    )
 
 
 def _fold_status(expr: str) -> str:
@@ -1385,13 +1518,14 @@ def _read_added_by_surfacing(
     Called inside the caller's read transaction, after its totals, so both
     describe one snapshot. When ``source`` selects the other source no row can
     match and nothing is read. Requires both the ``source`` and
-    ``surfacing_added_chars`` columns. Trimmed rows are not here: for the hook
-    under all time, :func:`_read_rolled_up_hook_surfacing` counts them.
+    ``surfacing_added_chars`` columns. Trimmed rows are not here: under all
+    time :func:`_read_rolled_up_hook_surfacing` and
+    :func:`_read_rolled_up_mcp_surfacing` count them.
 
     For ``'mcp'`` a ``structured`` entry counts the structured deliveries
     apart, without a saving: their sizes are serialized ones that
     ``saved_chars`` leaves out. Only the added value decides whether such a
-    row is recorded.
+    row is recorded. ``not_kept_calls`` is 0 here: it counts trimmed calls.
     """
     values: dict[str, Any] = {
         "recorded_calls": 0,
@@ -1408,6 +1542,7 @@ def _read_added_by_surfacing(
         "added_chars": 0,
     }
     if row_source == "mcp":
+        values["not_kept_calls"] = 0
         values["structured"] = structured_values
     if source not in (None, row_source):
         return values
@@ -1466,15 +1601,8 @@ def _read_rolled_up_hook_surfacing(
     counters = ", ".join(_stored_integer(f"s.{name}") for name in _SURFACING_COUNTERS)
     selected = "1" if tool is None else "d.tool = ?"
     try:
-        found = db.execute(
-            "SELECT type, lower(name), sql FROM sqlite_master WHERE lower(name) IN (?, ?, ?)",
-            (_SURFACING_DAILY_TABLE, *_SURFACING_TRIGGER_STORED_SQL),
-        ).fetchall()
-        if not any(kind == "table" and name == _SURFACING_DAILY_TABLE for kind, name, _ in found):
+        if not _rollup_objects_intact(db, _SURFACING_DAILY_TABLE, _SURFACING_TRIGGER_STORED_SQL):
             return None
-        for trigger, stored in _SURFACING_TRIGGER_STORED_SQL.items():
-            if ("trigger", trigger, stored) not in found:
-                return None
         # No key guards a table STM did not create: two rows of one bucket would
         # each fit it alone and count its calls twice.
         if db.execute(
@@ -1517,6 +1645,77 @@ def _read_rolled_up_hook_surfacing(
     return values
 
 
+def _read_rolled_up_mcp_surfacing(
+    db: sqlite3.Connection, tool: str | None
+) -> dict[str, Any] | None:
+    """What surfacing added on the trimmed MCP rows, or None.
+
+    The shape of :func:`_read_added_by_surfacing` for ``'mcp'``, without the
+    net. None when the rollup (#1821) cannot be shown to agree with the daily
+    one: its table or a trigger is missing, a trigger is not this version's, a
+    bucket's calls differ from the daily ones in either direction, a row holds
+    a kind or counts its trigger and seed could not have left, or SQLite fails
+    on any of it. The check is file-wide; ``tool`` only selects what is added up.
+
+    As in :func:`_read_rolled_up_hook_surfacing`, a counter leaves SQLite only
+    when stored as an integer, and the sums are Python integers. Called inside
+    the caller's read transaction, like the retained half.
+    """
+    text = dict.fromkeys((*_SURFACING_COUNTERS, "unrecorded_calls"), 0)
+    structured = dict.fromkeys(
+        ("recorded_calls", "unrecorded_calls", "adding_calls", "added_chars"), 0
+    )
+    not_kept = 0
+    counters = ", ".join(_stored_integer(name) for name in _MCP_SURFACING_COUNTERS)
+    selected = "1" if tool is None else "tool = ?"
+    try:
+        if not _rollup_objects_intact(
+            db, _MCP_SURFACING_DAILY_TABLE, _MCP_SURFACING_TRIGGER_STORED_SQL
+        ) or not _calls_match_daily(db, _MCP_SURFACING_DAILY_TABLE, "mcp"):
+            return None
+        for wanted, kind, calls, recorded, adding, added, saved in db.execute(
+            f"SELECT {selected}, kind, {counters} FROM {_MCP_SURFACING_DAILY_TABLE}",
+            () if tool is None else (tool,),
+        ):
+            if (
+                None in (calls, recorded, adding, added, saved)
+                or not 0 <= adding <= recorded <= calls
+                or added < adding
+                or (added == 0) != (adding == 0)
+                or (saved != 0 and (kind != _MCP_KIND_TEXT or recorded == 0))
+            ):
+                return None
+            if kind in (_MCP_KIND_TEXT, _MCP_KIND_STRUCTURED):
+                if wanted:
+                    values = text if kind == _MCP_KIND_TEXT else structured
+                    values["recorded_calls"] += recorded
+                    values["unrecorded_calls"] += calls - recorded
+                    values["adding_calls"] += adding
+                    values["added_chars"] += added
+                    text["saved_chars"] += saved
+            elif kind not in (_MCP_KIND_EXCLUDED, _MCP_KIND_NOT_KEPT) or recorded:
+                return None
+            elif wanted and kind == _MCP_KIND_NOT_KEPT:
+                not_kept += calls
+    except sqlite3.Error:
+        return None
+    return {**text, "not_kept_calls": not_kept, "structured": structured}
+
+
+def _add_trimmed(retained: dict[str, Any], trimmed: Mapping[str, Any] | None) -> Any:
+    """``retained`` with the trimmed counts added, or None when they are not known."""
+    if trimmed is None:
+        return None
+    for name, value in trimmed.items():
+        if isinstance(value, Mapping):
+            _add_trimmed(retained[name], value)
+        else:
+            retained[name] += value
+    if "net_saved_chars" in retained:
+        retained["net_saved_chars"] = retained["saved_chars"] - retained["added_chars"]
+    return retained
+
+
 def _read_compression(
     db_path: Path,
     *,
@@ -1555,9 +1754,8 @@ def _read_compression(
         # What surfacing added on the hook rows and on the MCP rows among these
         # totals, read with them (see ``_read_added_by_surfacing``). ``None``
         # unless the read of a file with the column completed. Under all time
-        # the hook value also needs its rollup to agree with the daily one
-        # (except under ``source='mcp'``, which has no hook rows to count),
-        # and the MCP value is always ``None``: it is not rolled up.
+        # each also needs its rollup to agree with the daily one, except under
+        # a ``source`` that has none of its rows to count.
         "hook_surfacing": None,
         "mcp_surfacing": None,
     }
@@ -1739,20 +1937,15 @@ def _read_compression(
             hook_surfacing = _read_added_by_surfacing(
                 db, cols, where, params, source=source, row_source="hook"
             )
-            if not all_time:
-                mcp_surfacing = _read_added_by_surfacing(
-                    db, cols, where, params, source=source, row_source="mcp"
+            mcp_surfacing = _read_added_by_surfacing(
+                db, cols, where, params, source=source, row_source="mcp"
+            )
+            if all_time and source in (None, "hook"):
+                hook_surfacing = _add_trimmed(
+                    hook_surfacing, _read_rolled_up_hook_surfacing(db, tool)
                 )
-            elif source in (None, "hook"):
-                trimmed = _read_rolled_up_hook_surfacing(db, tool)
-                if trimmed is None:
-                    hook_surfacing = None
-                else:
-                    for name, value in trimmed.items():
-                        hook_surfacing[name] += value
-                    hook_surfacing["net_saved_chars"] = (
-                        hook_surfacing["saved_chars"] - hook_surfacing["added_chars"]
-                    )
+            if all_time and source in (None, "mcp"):
+                mcp_surfacing = _add_trimmed(mcp_surfacing, _read_rolled_up_mcp_surfacing(db, tool))
         hook_status = _read_hook_status(db, cols, tool, all_time=all_time) if want_status else None
     except sqlite3.Error as exc:
         summary["error"] = exception_summary(exc)
@@ -2030,6 +2223,7 @@ class MetricsStore:
             MetricsStore._install_status_rollup(db)
             MetricsStore._install_cache_rollup(db)
             MetricsStore._install_surfacing_rollup(db)
+            MetricsStore._install_mcp_surfacing_rollup(db)
             values: dict[str, str] = {}
             if whole:
                 if _ROLLUP_COMPLETE_FROM_KEY not in markers:
@@ -2143,6 +2337,33 @@ class MetricsStore:
         MetricsStore._drop_other_triggers(db, _SURFACING_TRIGGER_STORED_SQL)
         db.execute(_SURFACING_ROLLUP_TRIGGER_DDL)
         db.execute(_SURFACING_RESET_TRIGGER_DDL)
+
+    @staticmethod
+    def _install_mcp_surfacing_rollup(db: sqlite3.Connection) -> None:
+        """Create the MCP surfacing rollup (#1821) inside the caller's transaction.
+
+        As :meth:`_install_status_rollup`: seeded only by the transaction that
+        creates the table, before its trigger exists. The table is looked up
+        without case, as SQLite resolves its name: seeding one that is there
+        under another spelling would count its calls twice.
+        """
+        columns = {row[1] for row in db.execute("PRAGMA table_info(proxy_metrics)")}
+        if _SURFACING_COLUMN not in columns:
+            return
+        first = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = ?",
+                (_MCP_SURFACING_DAILY_TABLE,),
+            ).fetchone()
+            is None
+        )
+        db.execute(_MCP_SURFACING_DAILY_CREATE)
+        if first:
+            for seed in _MCP_SURFACING_SEEDS:
+                db.execute(seed)
+        MetricsStore._drop_other_triggers(db, _MCP_SURFACING_TRIGGER_STORED_SQL)
+        db.execute(_MCP_SURFACING_ROLLUP_TRIGGER_DDL)
+        db.execute(_MCP_SURFACING_RESET_TRIGGER_DDL)
 
     @staticmethod
     def _install_cache_rollup(db: sqlite3.Connection) -> None:

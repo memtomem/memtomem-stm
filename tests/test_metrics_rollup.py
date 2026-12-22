@@ -43,12 +43,17 @@ _CACHE_DAILY = "proxy_cache_daily"
 _SURFACING_DAILY = "proxy_metrics_hook_surfacing_daily"
 _SURFACING_TRIGGER = "proxy_metrics_hook_surfacing_rollup_on_delete_v1"
 _SURFACING_RESET_TRIGGER = "proxy_metrics_hook_surfacing_follow_daily_delete_v1"
+_MCP_SURFACING_DAILY = "proxy_metrics_mcp_surfacing_daily"
+_MCP_SURFACING_TRIGGER = "proxy_metrics_mcp_surfacing_rollup_on_delete_v1"
+_MCP_SURFACING_RESET_TRIGGER = "proxy_metrics_mcp_surfacing_follow_daily_delete_v1"
 _ALL_TRIGGERS = {
     _TRIGGER,
     _STATUS_TRIGGER,
     _STATUS_RESET_TRIGGER,
     _SURFACING_TRIGGER,
     _SURFACING_RESET_TRIGGER,
+    _MCP_SURFACING_TRIGGER,
+    _MCP_SURFACING_RESET_TRIGGER,
 }
 
 # The per-source trim exactly as an older STM build issues it. Copied, not
@@ -105,10 +110,10 @@ def _mixed_metrics() -> list[CallMetrics]:
 def _comparable(summary: dict[str, Any]) -> dict[str, Any]:
     """The keys both readers share, with per-tool rows order-independent.
 
-    ``context_query`` and ``mcp_surfacing`` are left out like ``tuner_calls``
-    below: they are counted from the retained rows only and are not rolled up.
+    ``context_query`` is left out like ``tuner_calls`` below: it is counted
+    from the retained rows only and is not rolled up.
     """
-    retained_only = ("path", "rollup", "context_query", "mcp_surfacing")
+    retained_only = ("path", "rollup", "context_query")
     out = {k: v for k, v in summary.items() if k not in retained_only}
     out["by_tool"] = sorted(
         ({k: v for k, v in row.items() if k != "tuner_calls"} for row in out["by_tool"]),
@@ -163,6 +168,7 @@ def _strip_rollup(path: Path) -> None:
         for trigger in _ALL_TRIGGERS:
             db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         db.execute(f"DROP TABLE IF EXISTS {_SURFACING_DAILY}")
+        db.execute(f"DROP TABLE IF EXISTS {_MCP_SURFACING_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_STATUS_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_CACHE_DAILY}")
@@ -179,6 +185,7 @@ def _strip_status_rollup(path: Path) -> None:
         for trigger in _ALL_TRIGGERS - {_TRIGGER}:
             db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         db.execute(f"DROP TABLE IF EXISTS {_SURFACING_DAILY}")
+        db.execute(f"DROP TABLE IF EXISTS {_MCP_SURFACING_DAILY}")
         db.execute(f"DROP TABLE IF EXISTS {_STATUS_DAILY}")
         db.execute("UPDATE metrics_meta SET value = 'older' WHERE key = 'schema_fingerprint'")
         db.commit()
@@ -440,6 +447,9 @@ class TestInstallation:
         assert ("table", _SURFACING_DAILY) not in objects
         assert ("trigger", _SURFACING_TRIGGER) not in objects
         assert ("trigger", _SURFACING_RESET_TRIGGER) not in objects
+        assert ("table", _MCP_SURFACING_DAILY) not in objects
+        assert ("trigger", _MCP_SURFACING_TRIGGER) not in objects
+        assert ("trigger", _MCP_SURFACING_RESET_TRIGGER) not in objects
         assert ("table", _CACHE_DAILY) not in objects
         assert ("table", "metrics_meta") not in objects
 
@@ -453,6 +463,9 @@ class TestInstallation:
             ("table", _SURFACING_DAILY),
             ("trigger", _SURFACING_TRIGGER),
             ("trigger", _SURFACING_RESET_TRIGGER),
+            ("table", _MCP_SURFACING_DAILY),
+            ("trigger", _MCP_SURFACING_TRIGGER),
+            ("trigger", _MCP_SURFACING_RESET_TRIGGER),
             ("table", _CACHE_DAILY),
         } <= _objects(path)
         assert "cache_rollup_installed_at" in _meta(path)
@@ -1105,12 +1118,14 @@ class TestRollupDamageRepair:
             _CACHE_DAILY,
             _SURFACING_DAILY,
             _SURFACING_TRIGGER,
+            _MCP_SURFACING_DAILY,
+            _MCP_SURFACING_TRIGGER,
         ],
     )
     def test_a_surviving_trace_is_not_a_first_installation(self, tmp_path, kept):
         """``seq - COUNT(*)`` would count the rows already rolled up as lost.
 
-        Each case keeps exactly one trace. The two reset triggers are not cases
+        Each case keeps exactly one trace. The three reset triggers are not cases
         of their own: they live on the daily table and go with it."""
         path = tmp_path / "m.db"
         self._running(path)
@@ -1120,6 +1135,8 @@ class TestRollupDamageRepair:
             _CACHE_DAILY: f"DROP TABLE {_CACHE_DAILY}",
             _SURFACING_TRIGGER: f"DROP TRIGGER {_SURFACING_TRIGGER}",
             _SURFACING_DAILY: f"DROP TABLE {_SURFACING_DAILY}",
+            _MCP_SURFACING_TRIGGER: f"DROP TRIGGER {_MCP_SURFACING_TRIGGER}",
+            _MCP_SURFACING_DAILY: f"DROP TABLE {_MCP_SURFACING_DAILY}",
         }
         statements = [f"DROP TRIGGER {_TRIGGER}"]
         statements += [sql for name, sql in objects.items() if name != kept]
@@ -1143,6 +1160,9 @@ class TestRollupDamageRepair:
             _SURFACING_DAILY,
             _SURFACING_TRIGGER,
             _SURFACING_RESET_TRIGGER,
+            _MCP_SURFACING_DAILY,
+            _MCP_SURFACING_TRIGGER,
+            _MCP_SURFACING_RESET_TRIGGER,
         }
         assert names & traces == {kept}, "positive control: exactly one trace survives"
 

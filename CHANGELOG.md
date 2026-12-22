@@ -63,8 +63,8 @@ changes inline only. See the deprecation policy in
   not recorded on …` for those from before the upgrade; for cache hits, once
   the table has the columns), and `--json` gains
   `mcp_surfacing` in each compression summary and `surfacing` in `cache`. The
-  MCP and structured lines cover retained rows only and are left out under
-  `--all-time`; the cache line is all-time.
+  cache line is all-time; for the MCP and structured lines under `--all-time`
+  see the entry for issue #1821 below.
 - `mms stats --all-time` shows what surfacing added to hook calls, trimmed
   ones included. Their sizes are kept in a new daily table fed by a delete
   trigger; calls the daily rollup had already counted by then are counted
@@ -75,7 +75,18 @@ changes inline only. See the deprecation policy in
   `--json --all-time` carries the counts in `hook_surfacing` where it had
   `null`, which it keeps while the table does not agree with the daily rollup.
   In the `mcp` summary it is all zeros instead of `null` right away, whenever
-  the all-time totals are available. The MCP lines are still left out.
+  the all-time totals are available.
+- `mms stats --all-time` shows what surfacing added to MCP calls and structured
+  deliveries too, trimmed ones included. Calls trimmed before their sizes were
+  kept get a line of their own instead of counting as zero (issue #1821).
+  **Behavior change**: the next time the MCP server, `mms tune` or `mms hook`
+  opens the metrics DB it creates `proxy_metrics_mcp_surfacing_daily` and two
+  triggers. After that `--all-time` prints the MCP and structured `surfacing
+  added` lines, and `--json --all-time` carries the counts in `mcp_surfacing`,
+  which stays `null` while the table does not agree with the daily rollup. In
+  the `hook` summary it is all zeros instead of `null` right away, whenever the
+  all-time totals are available. `mcp_surfacing` gains `not_kept_calls`, the
+  successful calls whose value was not kept; it is `0` without `--all-time`.
 
 ## [0.8.3] — 2026-12-19
 

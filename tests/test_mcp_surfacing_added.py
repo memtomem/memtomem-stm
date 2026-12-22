@@ -557,6 +557,7 @@ class TestSummary:
             "added_chars": 100,
             "saved_chars": 600,
             "net_saved_chars": 500,
+            "not_kept_calls": 0,
             "structured": {
                 "recorded_calls": 2,
                 "unrecorded_calls": 1,
@@ -577,6 +578,7 @@ class TestSummary:
             **_ZERO,
             "saved_chars": 0,
             "net_saved_chars": 0,
+            "not_kept_calls": 0,
             "structured": _ZERO,
         }
         other = read_compression_summary(path, tool="Bash")["mcp_surfacing"]
@@ -600,10 +602,7 @@ class TestSummary:
     def test_none_when_not_read(self, tmp_path):
         path = tmp_path / "m.db"
         assert read_compression_summary(path)["mcp_surfacing"] is None
-        _record(path, [_row(10, 5, 1)])
-        all_time = read_compression_all_time(path)
-        assert all_time["available"] is True
-        assert all_time["mcp_surfacing"] is None
+        assert read_compression_all_time(path)["mcp_surfacing"] is None
 
     def test_a_row_committed_after_the_totals_is_in_neither(self, tmp_path, monkeypatch):
         path = tmp_path / "m.db"
