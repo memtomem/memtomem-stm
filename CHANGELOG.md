@@ -126,6 +126,9 @@ changes inline only. See the deprecation policy in
   control characters escaped; above 1 MiB only a note is printed. Redaction
   of the secrets configured for that server is best effort. Before, all of it
   was passed through as written (#1829).
+- Redaction of configured values in error text replaces values that overlap
+  each other as one span. **Behavior change**: such a span shows a single
+  `<REDACTED>` (#1830).
 - A memory block rendered again after a failed surfacing-event write lists
   only the memories the first render delivered. The second render leaves the
   rating lines out, and under a tight `max_injection_chars` the room that
