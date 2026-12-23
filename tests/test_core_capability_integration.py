@@ -1212,7 +1212,7 @@ class TestCoreIdentityIsNotAliasedAtIngest:
         parsed, _hints = StructuredResultParser().parse(text)
 
         # The unencodable id is refused with its whole result — never aliased
-        # onto the literal, and never silently downgraded to a content hash.
+        # onto the literal, and never silently downgraded to a surrogate id.
         assert [r.chunk.id for r in parsed] == [literal, "clean"]
         assert [r.chunk.content for r in parsed] == ["literal-id chunk", "clean chunk"]
         for result in parsed:
