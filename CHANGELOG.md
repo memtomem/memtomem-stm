@@ -133,7 +133,7 @@ changes inline only. See the deprecation policy in
   other configured values. **Behavior change**: in these errors, and in
   `--json` errors of setup commands, `<REDACTED>` replaces the credentials
   (`***` before in probe errors), or the whole URL when its credentials cannot
-  be told apart from the rest of it.
+  be told apart from the rest of it (#1841).
 
 ## [0.8.3] — 2026-12-19
 
