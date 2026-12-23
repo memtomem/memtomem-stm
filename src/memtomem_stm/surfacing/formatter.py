@@ -351,11 +351,12 @@ class SurfacingFormatter:
             # ``preview_max_chars`` cap) is unaffected, and it matches the
             # ``str(r.chunk.id)`` key the engine invalidation filters on.
             # Rendered only when present — every production chunk carries an id
-            # (a content surrogate under compact, the real chunk_id under
-            # structured), but a chunk without one degrades to the id-less
-            # bullet rather than crashing the whole injection.
-            # ``compact`` shows no id: its one rating line rates the whole
-            # block. The id is still reported in ``delivered_ids`` below.
+            # (the core's when it sent one, otherwise the surrogate
+            # ``RemoteSearchResult`` derives), but a chunk without one degrades
+            # to the id-less bullet rather than crashing the whole injection.
+            # The ``compact`` block style shows no id: its one rating line
+            # rates the whole block. The id is still reported in
+            # ``delivered_ids`` below.
             cid = getattr(chunk, "id", None)
             cid_text = str(cid) if cid is not None else ""
             show_id = not compact and _MEMORY_ID_RE.fullmatch(cid_text)

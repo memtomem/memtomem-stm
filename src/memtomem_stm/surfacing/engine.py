@@ -3012,11 +3012,12 @@ class SurfacingEngine:
         # ``seen`` dedups WITHIN this single result set. ``_surfaced_ids`` only
         # excludes IDs claimed by *prior* surfacings — it is populated by
         # ``_claim_surfaced_ids`` AFTER this loop, so it cannot catch a duplicate
-        # appearing twice in the same ``scored`` list. Under
-        # ``result_format='compact'`` a chunk's id is ``sha256(content)[:16]``
-        # (``mcp_client``), so two results with byte-identical content collide on
-        # one id and would otherwise render as two identical bullets to the agent
-        # (they also share a ``memory_id``, so feedback already treats them as one).
+        # appearing twice in the same ``scored`` list. A result the core sent
+        # no id for (every compact-format result) carries a digest of its
+        # namespace, source and content (``RemoteSearchResult``), so two results
+        # that agree on all three collide on one id and would otherwise render
+        # as two bullets for the same text (they also share a ``memory_id``, so
+        # feedback already treats them as one).
         relevant = list(pinned_results)
         # Treat core output as untrusted: a retrieved item reusing a pinned
         # block ID must not render the same memory twice.
