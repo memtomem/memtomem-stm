@@ -49,9 +49,10 @@ _BLOCK = (
 
 def _listening(port: int) -> bool:
     """False only on a refused connection; any other outcome is not evidence
-    that the process is gone."""
+    that the process is gone. The timeout is long because Windows retries a
+    refused loopback connect for about two seconds before reporting it."""
     try:
-        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
     except ConnectionRefusedError:
         return False
     except OSError:
@@ -63,7 +64,7 @@ def _try_with_ltm(tmp_path, monkeypatch, *fixture_args: str):
     """Run ``mms try`` with the LTM stand-in replaced by the test fixture.
 
     Returns the result and the fixture's log, once every fixture process the
-    run started has gone: each one listens on a port for as long as it lives.
+    run started has gone (within twenty seconds): each one listens on a port for as long as it lives.
     """
     home, log = tmp_path / "home", tmp_path / "ltm.log"
     home.mkdir()
@@ -78,7 +79,7 @@ def _try_with_ltm(tmp_path, monkeypatch, *fixture_args: str):
     lines = log.read_text(encoding="utf-8").splitlines()
     ports = [int(line.removeprefix("port=")) for line in lines if line.startswith("port=")]
     assert ports  # the fixture did start, so there is a process to account for
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline and any(_listening(port) for port in ports):
         time.sleep(0.1)
     assert not any(_listening(port) for port in ports)
@@ -119,7 +120,7 @@ def test_try_waits_for_an_ltm_that_starts_late(tmp_path, monkeypatch):
 
 def test_try_fails_when_the_ltm_outlasts_its_window(tmp_path, monkeypatch):
     """The fixture sleeps for a minute, so it can be gone inside the helper's
-    ten seconds only if the run ended it, and ``ready`` is never written. The
+    twenty seconds only if the run ended it, and ``ready`` is never written. The
     failure is the missing memory (``ValueError``), which only the session's
     own window produces; the command's 30 seconds would end it as a
     ``TimeoutError``."""
