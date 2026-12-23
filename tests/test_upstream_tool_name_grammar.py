@@ -322,7 +322,7 @@ def test_probe_counts_refused_tools_and_names_none(monkeypatch):
     long_ok = "ok_" + "x" * 60  # conforming, but overflows the 64-char budget
 
     @asynccontextmanager
-    async def fake_stdio_client(params):
+    async def fake_stdio_client(params, **_kwargs):
         yield (object(), object())
 
     class FakeSession:

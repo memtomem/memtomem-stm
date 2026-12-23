@@ -251,7 +251,7 @@ def test_probe_labels_a_response_validation_error_by_stage(monkeypatch):
     from memtomem_stm.cli.proxy import _probe_one
 
     @asynccontextmanager
-    async def fake_stdio_client(params):
+    async def fake_stdio_client(params, **_kwargs):
         yield (object(), object())
 
     class FakeSession:
