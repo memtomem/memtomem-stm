@@ -548,32 +548,98 @@ def test_ltm_probe_error_location_that_echoes_configured_values_is_scrubbed(monk
     status = proxy_mod._ltm_mcp_status(surfacing, 3.0)
     assert status["error"] == (
         "http://***@127.0.0.1:9/mcp: invalid server response: "
-        "capabilities.experimental.http://***@127.0.0.1:9/mcp (dict_type); "
+        "capabilities.experimental.http://<REDACTED>@127.0.0.1:9/mcp (dict_type); "
         "capabilities.experimental.<REDACTED> (dict_type); "
         "capabilities.experimental.<REDACTED> (dict_type)"
     )
 
 
+_USERINFO_URL = "https://cnryUser:cnryPass@up.example/mcp"
+
+
 @pytest.mark.parametrize(
-    ("cfg", "shown"),
+    ("cfg", "echoed", "shown"),
     [
-        (
+        pytest.param(
             {"url": "https://cnryUser:pw@up.example/mcp", "headers": {"X": "https://cnryUser"}},
-            "https://***@up.example/mcp",
+            "https://cnryUser:pw@up.example/mcp",
+            "<REDACTED>@up.example/mcp",
+            id="value-covers-the-username",
         ),
-        ({"url": "https://cnryUser:cnryPass@[::1/mcp"}, "<unparseable url>"),
+        pytest.param(
+            {"url": _USERINFO_URL, "headers": {"X": "cnryTokcnryUser"}},
+            "cnryTokcnryUser:cnryPass@up.example",
+            "<REDACTED>@up.example",
+            id="value-ends-in-the-userinfo",
+        ),
+        pytest.param(
+            {"url": _USERINFO_URL, "headers": {"X": "cnryPass@up.example/cnryTok"}},
+            "cnryUser:cnryPass@up.example/cnryTok",
+            "<REDACTED>",
+            id="value-starts-in-the-userinfo",
+        ),
+        pytest.param(
+            {"url": _USERINFO_URL},
+            "https://cnryUser:cnryPass@up.example/other",
+            "https://<REDACTED>@up.example/other",
+            id="another-path-on-the-host",
+        ),
+        pytest.param(
+            {"url": "https://u:p@up.example/mcp"},
+            "https://u:p@up.example/mcp",
+            "https://<REDACTED>up.example/mcp",
+            id="userinfo-below-the-length-floor",
+        ),
+        pytest.param(
+            {"url": "https://cnryUser:cnryPass@[::1/mcp"},
+            "https://cnryUser:cnryPass@[::1/mcp",
+            "<REDACTED>",
+            id="url-that-does-not-parse",
+        ),
+        pytest.param(
+            {"url": "https://cnryUser:cnryPass@[::1/mcp", "headers": {"X": "https://cnryUser"}},
+            "https://cnryUser:cnryPass@[::1/mcp",
+            "<REDACTED>",
+            id="value-inside-a-url-that-does-not-parse",
+        ),
+        pytest.param(
+            {"url": "https://cnryUser:cnry\tPass@up.example/mcp"},
+            "https://cnryUser:cnry\tPass@up.example/mcp",
+            "<REDACTED>",
+            id="userinfo-the-parser-changes",
+        ),
+        pytest.param(
+            {"url": "https://cnryUser:cnry\tPass@up.example/cnryUser:cnryPass"},
+            "https://cnryUser:cnry\tPass@up.example/cnryUser:cnryPass",
+            "<REDACTED>",
+            id="changed-userinfo-repeated-in-the-path",
+        ),
+        pytest.param(
+            {"url": "https://u:\tp@up.example/a"},
+            "https://u:\tp@up.example/a https://u:p@up.example/b",
+            "<REDACTED> https://<REDACTED>up.example/b",
+            id="short-userinfo-as-written-and-as-parsed",
+        ),
+        pytest.param(
+            {"url": "http://cnryUser/cnryPass@up.example/mcp"},
+            "http://cnryUser/cnryPass@up.example/mcp",
+            "<REDACTED>",
+            id="at-sign-outside-the-authority",
+        ),
+        pytest.param(
+            {"url": "https://up.example/mcp"},
+            "https://up.example/mcp",
+            "https://up.example/mcp",
+            id="no-credentials",
+        ),
     ],
-    ids=["userinfo-overlaps-a-header-value", "url-that-does-not-parse"],
 )
-def test_echoed_url_is_rewritten_whole_before_value_scrubbing(cfg, shown):
-    """The cases the value list alone gets wrong: a header value covering the
-    username leaves the short password behind it, and a URL ``urlsplit``
-    rejects yields no userinfo to scrub (#1093)."""
+def test_url_and_value_redaction_cover_each_other(cfg, echoed, shown):
     from memtomem_stm.cli.proxy import _probe_failure_message, _sanitize_probe_error
     from memtomem_stm.proxy.staged_status import ProbeStage
 
     message = _probe_failure_message(
-        _keyed_validation_error(cfg["url"]), ProbeStage.TRANSPORT_CONNECTED
+        _keyed_validation_error(echoed), ProbeStage.TRANSPORT_CONNECTED
     )
     assert _sanitize_probe_error(message, cfg) == (
         f"invalid server response: capabilities.experimental.{shown} (dict_type)"
