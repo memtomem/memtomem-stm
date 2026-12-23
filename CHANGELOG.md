@@ -107,7 +107,7 @@ changes inline only. See the deprecation policy in
   printed to stderr after the probe, prefixed with `[<server>]` and with
   control characters escaped; above 1 MiB only a note is printed. Redaction
   of the secrets configured for that server is best effort. Before, all of it
-  was passed through as written.
+  was passed through as written (#1829).
 
 ## [0.8.3] — 2026-12-19
 
