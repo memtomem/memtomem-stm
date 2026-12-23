@@ -12,11 +12,13 @@ tests validate the same parsing paths used in production. The ``mem_do``
 ``version`` action advertises both formats, matching what the fake
 actually serves.
 
-**Default mode — content must vary per call.** STM's cross-session dedup
-keys on ``sha256(content)[:16]`` (see
-``src/memtomem_stm/surfacing/mcp_client.py:34``), so a fixture returning
-identical content across calls gets silently suppressed after the first
-run if the test exercises the ``FeedbackTracker`` path. The current
+**Default mode — hits must differ per call.** STM's cross-session dedup
+keys on the memory id. These hits carry no ``chunk_id``, so that id is the
+adapter's surrogate, a digest of namespace, source and content (see
+``RemoteSearchResult`` in ``src/memtomem_stm/surfacing/mcp_client.py``). A
+fixture returning the same source and content across calls is silently
+suppressed after the first run when the runs share a feedback DB inside the
+dedup window and the test exercises the ``FeedbackTracker`` path. The current
 integration tests pass ``feedback_enabled=False`` and dodge this, but we
 embed per-call UUIDs anyway so the fixture stays safe to drop into a
 future test that *does* hit the dedup path. Assertions here are all
@@ -25,7 +27,7 @@ UUID suffixes are invisible to callers.
 
 **bench_qa mode (``--seeds <path>``)** loads a JSON array of search
 results and emits them from ``mem_search`` verbatim — *without* the
-per-call UUID suffix — so ``sha256(content)`` is deterministic and tests
+per-call UUID suffix — so the surrogate id is deterministic and tests
 can assert against pre-computed chunk IDs. The dedup concern does not
 apply here because bench_qa scenarios use an isolated ``tmp_path``
 ``stm_feedback.db`` and make a single ``call_tool`` per test.
@@ -122,7 +124,7 @@ def _emit_seeds(seeds: list[dict]) -> str:
 
     Matches the default-mode format (``[rank] score | source > Section``
     header, content on the next line) but omits the per-call UUID suffix
-    — bench_qa callers require ``sha256(content)`` to be deterministic so
+    — bench_qa callers require the surrogate id to be deterministic so
     pre-computed chunk IDs line up with ``surfacing_events.memory_ids``.
     """
     blocks = [f"Found {len(seeds)} results:", ""]
@@ -138,8 +140,9 @@ def _emit_structured(items: list[dict]) -> str:
 
     Mirrors ``memtomem.server.formatters``' structured JSON shape. No
     ``chunk_id`` key is emitted unless the seed carries one, so the
-    adapter falls back to its ``sha256(content)[:16]`` surrogate and
-    bench_qa's pre-computed IDs keep lining up across both formats.
+    adapter falls back to its surrogate (a digest of namespace, source and
+    content). For the current bench_qa fixtures that is the ID
+    ``compact_seed_id`` computes, in either format.
 
     When ``--score-scale`` is set, the top-level ``score_scale`` (and
     ``reranker``, if ``--reranker-id`` is set) keys are added — but only
@@ -231,7 +234,7 @@ async def mem_search(
     both built from the same result set, so integration tests validate
     whichever real parsing path the adapter negotiated. In the default
     (no-seeds) mode each call embeds a fresh UUID in both the source path
-    and the body text so ``sha256(content)`` dedup never collapses repeated
+    and the body text so dedup on the surrogate id never collapses repeated
     calls. See the module docstring for the full rationale.
 
     Registered in ``__main__`` rather than via a module-level decorator:
