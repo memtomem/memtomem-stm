@@ -97,6 +97,20 @@ changes inline only. See the deprecation policy in
   all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
+### Changed
+
+- deps: the `langchain` extra requires `langgraph-sdk>=0.4.16` and
+  `langsmith>=0.16.11`, the releases in which each stopped depending on
+  orjson. orjson's advisories PYSEC-2026-4403 to -4406 have no fixed release,
+  and the earlier floors (`0.4.4` and `0.8.18`) let an install of the extra
+  resolve a release that requires it. The extras and dev dependency audits no
+  longer ignore PYSEC-2026-4403, -4405 and -4406: the locked closure holds no
+  orjson. **Behavior change**: installing or upgrading
+  `memtomem-stm[langchain]` moves an older langgraph-sdk or langsmith up to
+  at least these releases, which require meteorjson where they required
+  orjson; an environment that pins either below its floor no longer resolves.
+  Nothing changes without the extra (issue #1759).
+
 ### Fixed
 
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
