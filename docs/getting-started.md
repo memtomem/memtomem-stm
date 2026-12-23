@@ -194,22 +194,23 @@ all six returns more text than the direct call.
 
 Then run `mms stats --week --source mcp`. With no other `demo_issue_thread`
 call in the report's window (today and the six UTC dates before it), one read
-and one follow-up give this line:
+and one successful follow-up give this line:
 
 ```text
 demo / demo_issue_thread: 1 calls, 8,810 initial text chars saved, 0 upstream calls avoided, 0 read_more, 1 select_chunks
 ```
 
-`8,810` is the text the first response left out. `1 select_chunks` says one
-follow-up was made, not which sections it asked for. With earlier calls in the
-window, compare the line before and after the request: when both show numbers
-and nothing else called the tool in between, the calls rise by 1, the saved
-characters by 8,810 and `select_chunks` by 1.
+`8,810` is what compression took out of the first response; a memory STM adds
+to that response does not change the number. `1 select_chunks` says one
+follow-up succeeded, not which sections it asked for. With earlier calls in the
+window, compare the line before and after the request: when both reports
+cover the same dates (the first line of each gives them), both lines show
+numbers and nothing else called the tool in between, the calls rise by 1, the
+saved characters by 8,810 and `select_chunks` by 1.
 
-If `mms list` does not show `"demo"/"demo_issue_thread": selective (tool override)`,
-the config does not carry these settings and the thread is read under the
-server's own. A config that an earlier version's `mms init --demo` wrote is one
-cause.
+This step relies on the tool override a fresh `mms init --demo` saves, which
+`mms list` shows as `"demo"/"demo_issue_thread": selective (tool override)`.
+A config that an earlier version's `mms init --demo` wrote does not have it.
 
 ## Next steps
 

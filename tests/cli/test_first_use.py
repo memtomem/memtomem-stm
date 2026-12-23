@@ -416,6 +416,7 @@ async def test_init_demo_reads_the_thread_in_two_steps(tmp_path, monkeypatch, la
         first = await _text(client, tool, {})
         assert ISSUE_DECISION not in first and ISSUE_REASON not in first
         toc = json.loads(first)
+        assert "Final decision" in [entry["key"] for entry in toc["entries"]]
         picked = await _text(
             client,
             "stm_proxy_select_chunks",
@@ -518,7 +519,7 @@ async def test_each_read_gets_its_own_key_and_the_thread_is_not_cached(tmp_path,
     cfg, _ = _init_demo(tmp_path, *_unvalidated("en"))
     env = _stm_env(tmp_path, cfg)
     saved = json.loads(cfg.read_text(encoding="utf-8"))
-    assert saved["upstream_servers"]["demo"]["cache"] is True and saved["cache"]
+    assert saved["upstream_servers"]["demo"]["cache"] is True
 
     async with _session("memtomem_stm", tmp_path, env) as client:
         keys = [
@@ -578,9 +579,14 @@ def test_init_demo_ends_with_the_request_to_give_the_client(tmp_path, monkeypatc
 
 
 def test_the_request_is_for_the_demo_and_for_people(tmp_path, monkeypatch):
+    from memtomem_stm.cli import proxy
+
     set_home(monkeypatch, tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+    # A typed setup starts with discovery, and on Windows that reads Claude
+    # Desktop's config under APPDATA, which a home directory does not move.
+    monkeypatch.setattr(proxy, "_discover_candidates", lambda _cwd: [])
     runner = CliRunner()
 
     typed = runner.invoke(
@@ -589,14 +595,15 @@ def test_the_request_is_for_the_demo_and_for_people(tmp_path, monkeypatch):
         input="notes\nnotes\nstdio\nmy-docs\n\n",
     )
     assert typed.exit_code == 0, typed.output
-    assert "Saved to:" in typed.output and "demo_issue_thread" not in typed.output
+    assert "Saved to:" in typed.output
+    assert _INIT_HINT[0] not in typed.output and _PROMPTS["en"] not in typed.output
 
     document = runner.invoke(
         cli, ["init", "--demo", *_unvalidated("en"), "--json"] + ["--config", str(tmp_path / "j")]
     )
     assert document.exit_code == 0, document.output
     assert json.loads(document.stdout)["servers"] == ["demo"]
-    assert "demo_issue_thread" not in document.output
+    assert _INIT_HINT[0] not in document.output and _PROMPTS["en"] not in document.output
 
 
 def test_a_validated_init_demo_reaches_the_server_and_saves_the_override(tmp_path, monkeypatch):

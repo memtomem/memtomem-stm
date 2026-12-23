@@ -154,7 +154,7 @@ Use the demo__demo_issue_thread tool: what was the final decision?
 
 STM returns a table of contents in place of the 10,036-character thread, and
 the client is expected to follow up with `stm_proxy_select_chunks` for the
-`Final decision` section. `mms stats --week --source mcp` records the call and
+`Final decision` section. `mms stats --week --source mcp` shows the call and
 its follow-up; the
 [Getting Started guide](https://github.com/memtomem/memtomem-stm/blob/main/docs/getting-started.md#5-call-a-proxied-tool)
 has the line to expect.

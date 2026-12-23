@@ -37,12 +37,12 @@ changes inline only. See the deprecation policy in
   `demo_issue_thread` (selective compression, a configured budget of 2,000
   characters); the server entry keeps `auto`, and `--lang ko` still adds its
   token budget beside it. Before, the thread came back uncompressed, or under
-  `--lang ko` truncated, without its last section. The README, the getting-started
-  guide and the Korean guide give the request to make and the
-  `mms stats --week` line it records. The question is now "What was the final
-  decision?" in the guides and in `mms try`: a client asked for the evidence
-  as well can request every section and receive more text than the direct
-  call.
+  `--lang ko` truncated, without its last section. The README, the
+  getting-started guide and the Korean guide give the request to make, and the
+  two guides show the `mms stats --week` line it leaves. The question is now
+  "What was the final decision?" in the guides and in `mms try`: a client asked
+  for the evidence as well can request every section and receive more text
+  than the direct call.
   **Behavior change**: a newly run `mms init --demo` writes `tool_overrides`
   into the `demo` entry (an existing config is not changed) and its output
   ends with two more lines, the request to give the client; `--json` output is
