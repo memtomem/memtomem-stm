@@ -1045,10 +1045,13 @@ def _obs_action(fn):
 
     The argument model comes from the SDK's own ``func_metadata`` — the same
     validation the individual tools had — so a dispatched call coerces exactly
-    as a direct call did (JSON-string pre-parse, pydantic coercion). A
-    per-parameter ``TypeAdapter`` differs: it keeps ``"null"`` as a string where
-    the SDK yields ``None``, so ``tool="null"`` would filter on the literal name
-    "null" instead of applying no filter — a silent change in filter meaning.
+    as an individually registered MCP tool would on the installed SDK
+    (JSON-string pre-parse, pydantic coercion). A per-parameter
+    ``TypeAdapter`` differs wherever the SDK pre-parses, and where it does
+    depends on the SDK: mcp 2.3 turns ``"null"`` for a ``str | None``
+    parameter into ``None``, so ``tool="null"`` applies no filter, while
+    mcp 2.4 leaves such a parameter as text, so the same call filters on the
+    literal name "null".
     """
     name = fn.__name__.removeprefix("stm_")
     _OBSERVABILITY_ACTIONS[name] = _ObsAction(fn=fn, meta=func_metadata(fn, skip_names=["ctx"]))

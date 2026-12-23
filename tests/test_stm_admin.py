@@ -313,24 +313,27 @@ async def _parity_probe(
 
 
 _PARITY_CASES = [
-    pytest.param({"tool": "null"}, id="json-null-string-becomes-none"),
-    pytest.param({"tool": "[]"}, id="json-array-string-is-rejected"),
+    # What the SDK makes of ``"null"`` or ``"[]"`` sent to a ``str | None``
+    # parameter depends on its version (mcp 2.3 decodes them, 2.4 leaves them
+    # as text), so these two ids say what is sent, not what comes of it.
+    pytest.param({"tool": "null"}, id="json-null-string-for-text"),
+    pytest.param({"tool": "[]"}, id="json-array-string-for-text"),
     pytest.param({"tool": "mem_search"}, id="plain-string"),
     pytest.param({"limit": "10"}, id="numeric-string-coerces"),
     pytest.param({"limit": "ten"}, id="non-numeric-string-is-rejected"),
+    pytest.param({"limit": "null"}, id="json-null-string-for-a-number-is-rejected"),
     pytest.param({}, id="omitted-uses-defaults"),
 ]
 
 
 def _sdk_outcome(arguments: dict) -> tuple[str, object]:
-    """What the SDK did for a directly registered tool with this signature."""
+    """What the SDK does for a directly registered tool with this signature."""
     meta = func_metadata(_parity_probe, skip_names=["ctx"])
     try:
-        return "ok", json.loads(
-            asyncio.run(meta.call_fn_with_arg_validation(_parity_probe, True, arguments, {}))
-        )
+        validated = meta.validate_arguments(arguments)
     except ValidationError as exc:
         return "error", sorted((tuple(e["loc"]), e["type"]) for e in exc.errors())
+    return "ok", json.loads(asyncio.run(meta.call_fn(_parity_probe, True, validated)))
 
 
 class TestValidationParity:
@@ -363,15 +366,15 @@ class TestValidationParity:
 
     def test_the_cases_distinguish_sdk_parsing_from_plain_field_validation(self):
         """Positive control: the parity cases are not all ones a naive validator
-        would also get right. A per-field ``TypeAdapter`` keeps ``"null"`` as a
-        string and accepts ``"[]"``; the SDK does neither."""
+        would also get right. The SDK decodes ``"null"`` sent to ``limit``, a
+        parameter that is not text, before it validates, so the value is
+        refused as a ``None``; a per-field ``TypeAdapter`` refuses the string."""
         from pydantic import TypeAdapter
 
-        adapter = TypeAdapter(str | None)
-        assert adapter.validate_python("null") == "null"
-        assert adapter.validate_python("[]") == "[]"
-        assert _sdk_outcome({"tool": "null"}) == ("ok", {"tool": None, "limit": 10})
-        assert _sdk_outcome({"tool": "[]"})[0] == "error"
+        with pytest.raises(ValidationError) as plain:
+            TypeAdapter(int).validate_python("null")
+        assert [error["type"] for error in plain.value.errors()] == ["int_parsing"]
+        assert _sdk_outcome({"limit": "null"}) == ("error", [(("limit",), "int_type")])
 
 
 # ── advertised cost ──────────────────────────────────────────────────────
