@@ -18,13 +18,19 @@ DEFAULT_PROXY_CONFIG = Path("~/.memtomem/stm_proxy.json")
 _CONFIG_PATH_ENV = "MEMTOMEM_STM_PROXY__CONFIG_PATH"
 
 # What ``mms try`` asks of the bundled issue thread, and the per-tool settings it
-# reads that thread under. A per-tool ``max_result_chars`` with no per-tool
-# token budget beside it is absolute (``effective_max_result_chars``), so these
-# settings hold whatever budget the server entry around them states.
-DEMO_QUESTION = "What was the final decision, and what evidence supported it?"
+# reads that thread under; ``mms init --demo`` saves the same settings. A
+# per-tool ``max_result_chars`` with no per-tool token budget beside it is
+# absolute (``effective_max_result_chars``), so these settings hold whatever
+# budget the server entry around them states.
+DEMO_QUESTION = "What was the final decision?"
 DEMO_TOOL_OVERRIDES: dict[str, dict[str, Any]] = {
     "demo_issue_thread": {"compression": "selective", "max_result_chars": 2000},
 }
+# The same question as a request to a client set up by ``mms init --demo``,
+# whose demo entry has the prefix ``demo``.
+DEMO_CLIENT_PROMPT = (
+    f"Use the demo__demo_issue_thread tool: {DEMO_QUESTION[0].lower()}{DEMO_QUESTION[1:]}"
+)
 
 
 class ResolvedConfigPath(NamedTuple):

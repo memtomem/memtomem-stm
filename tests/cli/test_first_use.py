@@ -105,13 +105,11 @@ def test_try_prints_its_settings_the_memory_and_the_defaults(tmp_path, monkeypat
 
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
-    assert lines[:2] == [
-        "What was the final decision, and what evidence supported it?",
-        _SETTINGS_LINE,
-    ]
-    assert lines[-4:] == [
+    assert lines[:2] == ["What was the final decision?", _SETTINGS_LINE]
+    assert lines[-5:] == [
         "In a separate run, STM added this bundled example memory to the issue response:",
         DEMO_MEMORY,
+        "New setup? See this in your client: mms init --demo --client auto",
         "Try your own MCP: mms add --import",
         _DEFAULTS_LINE,
     ]
@@ -343,6 +341,288 @@ async def test_the_bundled_thread_is_not_compressed_under_those_defaults(tmp_pat
     for relative in ("README.md", "docs/getting-started.md"):
         flat = " ".join((ROOT / relative).read_text(encoding="utf-8").split())
         assert "under those defaults STM does not compress it" in flat, relative
+
+
+# The request the guides give a client after ``mms init --demo``, written out.
+# The command builds the English one from the question ``mms try`` prints.
+_PROMPTS = {
+    "en": "Use the demo__demo_issue_thread tool: what was the final decision?",
+    "ko": "memtomem-stm의 demo__demo_issue_thread MCP 도구로 이슈 스레드를 읽고, 최종 결정을 알려줘.",
+}
+_INIT_HINT = [
+    "Once your client runs memtomem-stm with this config and has been restarted, ask it:",
+    f"  {_PROMPTS['en']}",
+]
+_THREAD_OVERRIDE = {"demo_issue_thread": {"compression": "selective", "max_result_chars": 2000}}
+
+
+def _init_demo(directory: Path, *options: str) -> tuple[Path, str]:
+    """Run the real ``mms init --demo``; return the config it wrote and its output."""
+    cfg = directory / "stm.json"
+    result = CliRunner().invoke(cli, ["init", "--demo", *options, "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    return cfg, result.output
+
+
+def _unvalidated(lang: str) -> list[str]:
+    return ["--client", "skip", "--no-validate", "--lang", lang]
+
+
+def _stm_env(home: Path, cfg: Path) -> dict[str, str]:
+    """What ``_compare()`` gives its sessions. Surfacing is on by default, and
+    a reachable LTM would append a memory block to the first response."""
+    return {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "MEMTOMEM_STM_PROXY__CONFIG_PATH": str(cfg),
+        "MEMTOMEM_STM_SURFACING__ENABLED": "false",
+    }
+
+
+async def _text(client, name: str, args: dict) -> str:
+    reply = await client.call_tool(name, args)
+    assert not reply.is_error and len(reply.content) == 1, reply
+    return reply.content[0].text
+
+
+def _weekly(cfg: Path) -> dict[str, dict]:
+    res = CliRunner().invoke(cli, ["stats", "--week", "--json", "--config", str(cfg)])
+    assert res.exit_code == 0, res.output
+    return {row["tool"]: row for row in json.loads(res.output)["mcp"]}
+
+
+def test_the_client_request_is_the_question_try_prints():
+    from memtomem_stm.cli._defaults import DEMO_CLIENT_PROMPT, DEMO_QUESTION
+
+    assert DEMO_QUESTION == "What was the final decision?"
+    assert DEMO_CLIENT_PROMPT == _PROMPTS["en"]
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+async def test_init_demo_reads_the_thread_in_two_steps(tmp_path, monkeypatch, lang):
+    """The tool the guide's request names, called through the config the real
+    ``mms init --demo`` wrote: a table of contents, then the one section."""
+    from memtomem_stm.demo_server import ISSUE_DECISION, ISSUE_REASON
+
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg, _ = _init_demo(tmp_path, *_unvalidated(lang))
+    env = _stm_env(tmp_path, cfg)
+    tool = re.search(r"demo__\w+", _PROMPTS[lang]).group()
+
+    async with _session("memtomem_stm.demo_server", tmp_path, env) as client:
+        direct = await _text(client, "demo_issue_thread", {})
+    async with _session("memtomem_stm", tmp_path, env) as client:
+        first = await _text(client, tool, {})
+        assert ISSUE_DECISION not in first and ISSUE_REASON not in first
+        toc = json.loads(first)
+        picked = await _text(
+            client,
+            "stm_proxy_select_chunks",
+            {"key": toc["selection_key"], "sections": ["Final decision"]},
+        )
+
+    for sentence in (ISSUE_DECISION, ISSUE_REASON):
+        assert sentence in direct and sentence in picked
+    assert len(first) + len(picked) < len(direct)
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+def test_init_demo_puts_the_trial_settings_on_the_thread_tool_alone(tmp_path, monkeypatch, lang):
+    """The settings are a tool override, so the server entry keeps ``auto`` and
+    the budget its language preset gives it, and ``demo_search`` resolves to
+    those. Stated at server level they would merge with the Korean preset's
+    token budget instead of holding 2,000 characters."""
+    from memtomem_stm.cli import proxy
+    from memtomem_stm.cli._defaults import DEMO_TOOL_OVERRIDES
+    from memtomem_stm.proxy.config import (
+        CompressionStrategy,
+        ProxyConfig,
+        effective_compression_pair,
+        effective_max_result_chars,
+    )
+
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    drafts: list[dict] = []
+    save = proxy._save
+
+    def recording_save(path, data):
+        drafts.append(data)
+        save(path, data)
+
+    monkeypatch.setattr(proxy, "_save", recording_save)
+
+    cfg, _ = _init_demo(tmp_path, *_unvalidated(lang))
+
+    # The draft init saved holds its own copy, not the constant ``mms try`` shares.
+    (draft,) = drafts
+    drafted = draft["upstream_servers"]["demo"]["tool_overrides"]
+    assert drafted is not DEMO_TOOL_OVERRIDES
+    assert drafted["demo_issue_thread"] is not DEMO_TOOL_OVERRIDES["demo_issue_thread"]
+
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["upstream_servers"]["demo"]
+    assert saved["tool_overrides"] == _THREAD_OVERRIDE == DEMO_TOOL_OVERRIDES
+    assert saved["compression"] == "auto" and "max_result_chars" not in saved
+    assert saved.get("max_result_tokens") == {"en": None, "ko": 2000}[lang]
+
+    loaded = ProxyConfig.load_from_file(cfg)
+    assert loaded is not None
+    server = loaded.upstream_servers["demo"]
+    thread = server.tool_overrides["demo_issue_thread"]
+    assert effective_compression_pair(server, thread, loaded)[0] is CompressionStrategy.SELECTIVE
+    assert effective_max_result_chars(server, thread, loaded) == (2000, None)
+    assert list(server.tool_overrides) == ["demo_issue_thread"]
+    assert effective_compression_pair(server, None, loaded)[0] is CompressionStrategy.AUTO
+    server_budget = {"en": (16000, None), "ko": (3700, 2000)}[lang]
+    assert effective_max_result_chars(server, None, loaded) == server_budget
+
+
+def _guide_line(relative: str, pattern: str) -> str:
+    (line,) = re.findall(pattern, (ROOT / relative).read_text(encoding="utf-8"))
+    return line
+
+
+async def test_the_guides_stats_line_is_what_one_read_records(tmp_path, monkeypatch):
+    """The guides' order on an unused profile: the search, the thread, one
+    follow-up. What the first response left out is what the week reports as
+    saved, and the guides' example line is the line the command prints."""
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg, _ = _init_demo(tmp_path, *_unvalidated("en"))
+    env = _stm_env(tmp_path, cfg)
+
+    async with _session("memtomem_stm.demo_server", tmp_path, env) as client:
+        direct = await _text(client, "demo_issue_thread", {})
+    async with _session("memtomem_stm", tmp_path, env) as client:
+        await _text(client, "demo__demo_search", {"topic": "cache"})
+        first = await _text(client, "demo__demo_issue_thread", {})
+        key = json.loads(first)["selection_key"]
+        await _text(client, "stm_proxy_select_chunks", {"key": key, "sections": ["Final decision"]})
+
+    thread = _weekly(cfg)["demo_issue_thread"]
+    assert thread["initial_text_chars_saved"] == len(direct) - len(first)
+    assert (thread["observed_calls"], thread["select_chunks"]) == (1, 1)
+
+    shown = CliRunner().invoke(cli, ["stats", "--week", "--source", "mcp", "--config", str(cfg)])
+    assert shown.exit_code == 0, shown.output
+    printed = [line.strip() for line in shown.output.splitlines()]
+    for relative in ("docs/getting-started.md", "docs/guides/vibe-coding-getting-started-ko.md"):
+        example = _guide_line(relative, r"(?m)^(demo / demo_issue_thread: .+)$")
+        assert example in printed, relative
+
+
+async def test_each_read_gets_its_own_key_and_the_thread_is_not_cached(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg, _ = _init_demo(tmp_path, *_unvalidated("en"))
+    env = _stm_env(tmp_path, cfg)
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["upstream_servers"]["demo"]["cache"] is True and saved["cache"]
+
+    async with _session("memtomem_stm", tmp_path, env) as client:
+        keys = [
+            json.loads(await _text(client, "demo__demo_issue_thread", {}))["selection_key"]
+            for _ in range(2)
+        ]
+        for _ in range(2):
+            await _text(client, "demo__demo_search", {"topic": "cache"})
+    assert keys[0] != keys[1]
+
+    # A key lives in the process that issued it, so after a restart the
+    # section comes from a table of contents read again.
+    async with _session("memtomem_stm", tmp_path, env) as client:
+        again = json.loads(await _text(client, "demo__demo_issue_thread", {}))["selection_key"]
+        picked = await _text(
+            client, "stm_proxy_select_chunks", {"key": again, "sections": ["Final decision"]}
+        )
+    assert again not in keys and "one-hour TTL" in picked
+
+    # The search is the positive control: its second call is a cache hit, so a
+    # zero for the thread is a measured zero.
+    week = _weekly(cfg)
+    assert week["demo_search"]["cache_hits"] == 1
+    assert week["demo_issue_thread"]["cache_hits"] == 0
+    assert week["demo_issue_thread"]["observed_calls"] == 3
+
+
+def _kept_registration(directory: Path) -> list[str]:
+    (directory / ".mcp.json").write_text(
+        '{"mcpServers":{"memtomem-stm":{"command":"mms","args":[]}}}', encoding="utf-8"
+    )
+    return ["--client", "json"]
+
+
+@pytest.mark.parametrize(
+    ("client", "mark"),
+    [
+        (lambda _: ["--client", "skip"], "Next: connect your MCP client"),
+        (lambda _: ["--client", "json"], "Wrote "),
+        (_kept_registration, "Kept existing registration"),
+    ],
+    ids=["skip", "json-written", "json-kept"],
+)
+def test_init_demo_ends_with_the_request_to_give_the_client(tmp_path, monkeypatch, client, mark):
+    """The sentence states a condition, so it holds on each way out of the
+    registration step, a kept registration that may name another config
+    included."""
+    set_home(monkeypatch, tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    _, output = _init_demo(tmp_path, *client(cwd), "--no-validate", "--lang", "en")
+
+    assert mark in output
+    assert output.splitlines()[-2:] == _INIT_HINT
+
+
+def test_the_request_is_for_the_demo_and_for_people(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+    runner = CliRunner()
+
+    typed = runner.invoke(
+        cli,
+        ["init", *_unvalidated("en"), "--config", str(tmp_path / "typed.json")],
+        input="notes\nnotes\nstdio\nmy-docs\n\n",
+    )
+    assert typed.exit_code == 0, typed.output
+    assert "Saved to:" in typed.output and "demo_issue_thread" not in typed.output
+
+    document = runner.invoke(
+        cli, ["init", "--demo", *_unvalidated("en"), "--json"] + ["--config", str(tmp_path / "j")]
+    )
+    assert document.exit_code == 0, document.output
+    assert json.loads(document.stdout)["servers"] == ["demo"]
+    assert "demo_issue_thread" not in document.output
+
+
+def test_a_validated_init_demo_reaches_the_server_and_saves_the_override(tmp_path, monkeypatch):
+    """The other tests skip the probe. Here the entry goes through it with the
+    override in place; init saves and exits 0 on a failed probe too, so the
+    line that reports the tools is what shows it connected."""
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    cfg, output = _init_demo(tmp_path, "--client", "skip", "--lang", "en")
+
+    assert "Reachable: demo — 2 tool(s)" in output
+    saved = json.loads(cfg.read_text(encoding="utf-8"))["upstream_servers"]["demo"]
+    assert saved["tool_overrides"] == _THREAD_OVERRIDE
+
+
+def test_the_guide_names_the_line_mms_list_prints_for_the_override(tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg, _ = _init_demo(tmp_path, *_unvalidated("ko"))
+
+    listed = CliRunner().invoke(cli, ["list", "--config", str(cfg)])
+
+    assert listed.exit_code == 0, listed.output
+    named = _guide_line("docs/getting-started.md", r'`("demo"/"demo_issue_thread": [^`]+)`')
+    assert named in [line.strip() for line in listed.output.splitlines()]
 
 
 def test_import_preview_then_verify_and_undo(tmp_path, monkeypatch):

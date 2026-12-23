@@ -1655,6 +1655,29 @@ def test_first_success_guides_use_real_separate_upstreams() -> None:
         assert "mcp__memtomem-stm__" in body
 
 
+def test_first_success_guides_give_one_thread_request_and_name_its_follow_up() -> None:
+    """Each guide carries the request as one copyable block, word for word the
+    one ``mms init --demo`` prints (the Korean guide its own sentence), and
+    names the tool and the section of the follow-up."""
+    from memtomem_stm.cli._defaults import DEMO_CLIENT_PROMPT
+
+    korean = (
+        "memtomem-stm의 demo__demo_issue_thread MCP 도구로 이슈 스레드를 읽고, 최종 결정을 알려줘."
+    )
+    for relative, prompt in (
+        ("README.md", DEMO_CLIENT_PROMPT),
+        ("docs/getting-started.md", DEMO_CLIENT_PROMPT),
+        ("docs/guides/vibe-coding-getting-started-ko.md", korean),
+    ):
+        body = _read(relative)
+        blocks = re.findall(r"```text\n([^`]*demo__demo_issue_thread[^`]*)\n```", body)
+        assert blocks == [prompt], relative
+        after = body.split(f"```text\n{prompt}\n```", 1)[1]
+        follow_up = " ".join(after.split("```", 1)[0].split())
+        assert "`stm_proxy_select_chunks`" in follow_up, relative
+        assert "`Final decision`" in follow_up, relative
+
+
 def test_try_guides_give_the_trial_and_an_added_server_their_own_settings() -> None:
     """In each guide's section on ``mms try``, the trial has the settings the
     command runs under and an added server has the config models' defaults."""

@@ -202,6 +202,17 @@ memory는 영향을 받지 않습니다.
 memtomem-stm의 demo__demo_search MCP 도구로 "cache"를 검색하고 결과를 요약해줘.
 ```
 
+이어서 `mms try`가 읽던 이슈 스레드를 클라이언트에서 읽어 볼 수 있습니다.
+
+```text
+memtomem-stm의 demo__demo_issue_thread MCP 도구로 이슈 스레드를 읽고, 최종 결정을 알려줘.
+```
+
+STM은 스레드 전체 대신 목차를 돌려줍니다. 에이전트가 `stm_proxy_select_chunks`로
+`Final decision` 섹션을 다시 요청하면 답이 완성됩니다. 어떤 섹션을 요청할지는
+에이전트가 정하므로, 실제로 요청한 섹션은 클라이언트에 표시되는 도구 인자에서
+확인하세요.
+
 filesystem을 별도로 등록한 경우에만 다음 요청을 사용합니다.
 
 ```text
@@ -221,6 +232,17 @@ namespace입니다.
 ```bash
 mms stats --source mcp
 ```
+
+이슈 스레드를 읽었다면 `mms stats --week --source mcp`도 확인합니다. 보고 구간(오늘과
+그 앞 6일, UTC 날짜 기준)에 이 도구의 다른 호출이 없고, 한 번 읽은 뒤 후속 요청을 한 번
+했다면 다음 줄이 나옵니다.
+
+```text
+demo / demo_issue_thread: 1 calls, 8,810 initial text chars saved, 0 upstream calls avoided, 0 read_more, 1 select_chunks
+```
+
+`8,810`은 첫 응답이 덜어 낸 글자 수입니다. `1 select_chunks`는 후속 요청이 한 번
+있었다는 뜻이고, 어떤 섹션을 요청했는지는 알려 주지 않습니다.
 
 다음 네 가지가 모두 맞으면 첫 설정이 끝났습니다.
 
