@@ -1583,7 +1583,15 @@ def test_a_trigger_whose_sql_is_not_utf8_is_replaced_by_a_rebuild(tmp_path, name
     """Fetching such SQL raises, so it is only ever compared inside SQLite: the
     damage reads as a changed trigger, and the documented rebuild repairs it."""
     path = tmp_path / "m.db"
-    _record_all(path, _mixed_metrics(), max_history=1_000_000)
+    hook = CallMetrics(
+        server="builtin",
+        tool="Bash",
+        original_chars=100,
+        compressed_chars=40,
+        source="hook",
+        surfacing_added_chars=7,
+    )
+    _record_all(path, [*_mixed_metrics(), hook], max_history=1_000_000)
     _sql(path, "DELETE FROM proxy_metrics")
     stored = f"SELECT CAST(sql AS BLOB) FROM sqlite_master WHERE name = '{name}'"
     counted = [
@@ -1601,6 +1609,7 @@ def test_a_trigger_whose_sql_is_not_utf8_is_replaced_by_a_rebuild(tmp_path, name
 
     healthy = read_compression_all_time(path, with_hook_status=True)
     before = _state()
+    assert all(before[1]), "positive control: every rollup table holds rows"
     _sql(
         path,
         "PRAGMA writable_schema = ON",
@@ -1612,10 +1621,13 @@ def test_a_trigger_whose_sql_is_not_utf8_is_replaced_by_a_rebuild(tmp_path, name
     damaged = read_compression_all_time(path, with_hook_status=True)
     assert damaged["error"] is None
     if name == _TRIGGER:
-        assert damaged["rollup"]["installed"] is False
+        assert (damaged["available"], damaged["rollup"]["installed"]) == (False, False)
+    elif name in (_STATUS_TRIGGER, _STATUS_RESET_TRIGGER):
+        assert damaged == {**healthy, "hook_status": {"scope": "retained", "rows": []}}
+    elif name in (_SURFACING_TRIGGER, _SURFACING_RESET_TRIGGER):
+        assert damaged == {**healthy, "hook_surfacing": None}
     else:
-        assert damaged["total_calls"] == healthy["total_calls"]
-        assert damaged != healthy, "the figure it feeds is hidden or falls back"
+        assert damaged == {**healthy, "mcp_surfacing": None}
 
     _clear_stamp(path)
     _open(path).close()

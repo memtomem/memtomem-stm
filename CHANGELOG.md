@@ -92,9 +92,9 @@ changes inline only. See the deprecation policy in
 ### Fixed
 
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
-  not valid UTF-8, which only an edit from outside STM can cause. Before, the
-  rebuild failed, no metrics were recorded, and `mms stats --all-time` could not
-  read the totals (#1824).
+  not valid UTF-8, which only an edit from outside STM can cause. Before,
+  `mms stats --all-time` could not read the totals of such a DB, and once the
+  stamp was cleared every open failed, so no metrics were recorded (#1824).
 
 ## [0.8.3] — 2026-12-19
 
