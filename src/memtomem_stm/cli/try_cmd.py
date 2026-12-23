@@ -150,10 +150,11 @@ def _carries(result: Any, memory: str) -> bool:
 def _memory_env(directory: Path) -> dict[str, str]:
     """Environment of the memory session.
 
-    The surfacing settings belong to this session alone: they keep the demo
-    independent of the surfacing defaults (the tool takes no arguments, so its
-    query is the three words of its name) and skip the working-memory lookup
-    the stand-in does not serve.
+    The surfacing settings belong to this session alone. They fix the window,
+    the query-token floor (the tool takes no arguments, so its query is the
+    three words of its name) and the response-size floor at the values the
+    demo needs, and skip the working-memory lookup the stand-in does not
+    serve. Every other surfacing setting is the default.
     """
     command, *args = _demo_ltm_argv()
     return {

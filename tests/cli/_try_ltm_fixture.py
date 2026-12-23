@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+import threading
 import time
 
 parser = argparse.ArgumentParser()
@@ -29,6 +30,14 @@ def _note(line: str) -> None:
 alive = socket.socket()
 alive.bind(("127.0.0.1", 0))
 alive.listen()
+
+
+def _drain() -> None:
+    while True:
+        alive.accept()[0].close()
+
+
+threading.Thread(target=_drain, daemon=True).start()
 _note(f"port={alive.getsockname()[1]}")
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402

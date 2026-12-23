@@ -48,10 +48,14 @@ _BLOCK = (
 
 
 def _listening(port: int) -> bool:
+    """False only on a refused connection; any other outcome is not evidence
+    that the process is gone."""
     try:
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
-    except OSError:
+    except ConnectionRefusedError:
         return False
+    except OSError:
+        return True
     return True
 
 
@@ -128,10 +132,12 @@ def test_try_fails_when_the_ltm_outlasts_its_window(tmp_path, monkeypatch):
     assert "Local comparison failed (ValueError)" in result.stderr
 
 
-def test_the_memory_session_gets_its_own_surfacing_settings(tmp_path):
+def test_the_memory_session_gets_its_own_surfacing_settings(tmp_path, monkeypatch):
     env = try_cmd._memory_env(tmp_path)
 
     assert env["MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS"] == "10.0"
+    monkeypatch.setattr(try_cmd, "_MEMORY_TIMEOUT_SECONDS", 0.5)
+    assert try_cmd._memory_env(tmp_path)["MEMTOMEM_STM_SURFACING__TIMEOUT_SECONDS"] == "0.5"
     assert env["MEMTOMEM_STM_SURFACING__INCLUDE_SESSION_CONTEXT"] == "false"
     assert env["MEMTOMEM_STM_SURFACING__MIN_QUERY_TOKENS"] == "3"
     assert env["MEMTOMEM_STM_SURFACING__MIN_RESPONSE_CHARS"] == "5000"
