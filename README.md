@@ -55,10 +55,16 @@ Direct MCP: 10,036 text characters
 STM: 1,494 text characters including follow-up responses
 Follow-up calls: 1
 Ship the SQLite cache with a one-hour TTL. The replay returned identical results on all 120 read-only requests.
+In a separate run, STM added this bundled example memory to the issue response:
+Earlier decision: cache TTLs above one hour served stale issue data in the March incident, so one hour is the ceiling.
 ```
 
-These are measured text lengths for the bundled example. STM retrieves the
-decision from the thread and checks its evidence. The trial uses a temporary
+These are measured text lengths for the bundled example, with memory surfacing
+off. STM retrieves the decision from the thread and checks its evidence. The
+last two lines come from a second read with surfacing on, against a bundled
+stand-in that returns one fixed memory; with your own
+[memtomem LTM server](https://github.com/memtomem/memtomem-stm/blob/main/docs/surfacing.md)
+the memories are the ones it retrieves. The trial uses a temporary
 directory and runs offline with your client closed. To try a server you already
 use, run `mms add --import` and select one server. The importer prints the
 client prompt, verification step and undo command. For a stdio definition

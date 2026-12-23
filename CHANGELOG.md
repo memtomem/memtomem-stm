@@ -13,6 +13,14 @@ changes inline only. See the deprecation policy in
 
 ### Added
 
+- `mms try` shows memory surfacing. After the compression comparison it reads
+  the bundled issue once more with surfacing on, against a bundled stand-in
+  for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
+  that returns one fixed memory), and prints the memory STM added to that
+  response. The character counts are still measured with surfacing off.
+  **Behavior change**: the output has two more lines before the last one, and
+  the command now also fails with `Local comparison failed` when that
+  response carries no memory block (#1823).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
@@ -95,6 +103,21 @@ changes inline only. See the deprecation policy in
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
   stamp was cleared every open failed, so no metrics were recorded (#1824).
+
+### Fixed
+
+- `mms doctor` and `mms health` name a missing LTM command on the shared-daemon
+  route. On an install without memtomem, doctor's `ltm server` row said only
+  that the shared daemon was not reachable and advised `mms daemon status`,
+  which printed `stopped`. **Behavior change**: when no daemon answers and the
+  configured stdio command (default `memtomem-server`) is not on `PATH`, the
+  error starts with `<command> not on PATH`, and doctor's next action is to
+  install memtomem, or to correct the setting when it names another command. A
+  running daemon keeps its diagnosis and advice; if its LTM is cold, the error
+  adds that the command is not on `PATH` here. The daemon-route status block in
+  `--json` gains `ltm_command_missing`, true only when no daemon answers and
+  the command is missing, and `mms health` escapes control characters in the
+  LTM error (#1828).
 
 ## [0.8.3] — 2026-12-19
 

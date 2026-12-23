@@ -11564,6 +11564,20 @@ async def _probe_ltm_mcp_server(
             }
 
 
+def _missing_ltm_command(surfacing: Any) -> str | None:
+    """``<command> not on PATH`` when the stdio LTM command cannot be found here.
+
+    ``None`` when it can, when none is configured, and on a network transport.
+    A running daemon may have been started with another PATH, so callers use
+    this to explain an LTM that is not answering, never to overrule one that is.
+    """
+    command = str(getattr(surfacing, "ltm_mcp_command", "") or "")
+    transport = str(getattr(surfacing, "ltm_mcp_transport", "stdio") or "stdio")
+    if transport != "stdio" or not command or shutil.which(command) is not None:
+        return None
+    return f"{command} not on PATH"
+
+
 def _ltm_mcp_status(surfacing: Any, timeout: float) -> dict[str, Any]:
     """Probe the configured LTM MCP server for ``mms health``.
 
@@ -11611,9 +11625,10 @@ def _ltm_mcp_status(surfacing: Any, timeout: float) -> dict[str, Any]:
         status["connected"] = False
         status["error"] = "ltm_mcp_command is empty"
         return status
-    if transport == "stdio" and shutil.which(command) is None:
+    missing = _missing_ltm_command(surfacing)
+    if missing is not None:
         status["connected"] = False
-        status["error"] = f"{command} not on PATH"
+        status["error"] = missing
         return status
 
     probe_timeout = max(0.1, float(timeout))
@@ -11995,6 +12010,7 @@ def _ltm_daemon_status_base(config: Any) -> dict[str, Any]:
         "error": None,
         "daemon_reachable": False,
         "discovery_key_unusable": False,
+        "ltm_command_missing": False,
         "ltm_state": None,
         "latency": None,
         "measurement": None,
@@ -12017,7 +12033,15 @@ def _ltm_daemon_probe(
         status["skipped"] = "surfacing_disabled"
         return status
     hs = asyncio.run(daemon_client.ping(config, timeout=max(0.1, float(timeout))))
+    # Without the command a daemon started from here gets no LTM, and
+    # `mms daemon status` would only say "stopped", so name that cause instead.
+    # A running daemon may have another PATH, so there it is only a hint.
+    missing = _missing_ltm_command(surfacing)
     if hs is None:
+        if missing is not None:
+            status["error"] = f"{missing}; shared daemon is not reachable"
+            status["ltm_command_missing"] = True
+            return status
         run = _run_daemon_command("status", hook_command=hook_command, config_file=config_file)
         status["error"] = f"shared daemon is not reachable; {run}"
         return status
@@ -12056,6 +12080,8 @@ def _ltm_daemon_probe(
         status["connected"] = True
     else:
         status["error"] = f"shared daemon is reachable but LTM is {state}"
+        if state == "cold" and missing is not None:
+            status["error"] += f" ({missing} here)"
     return status
 
 
@@ -12850,7 +12876,7 @@ def _format_surfacing_bootstrap(status: dict[str, Any]) -> list[str]:
         else:
             err = ltm_server.get("error") or "unknown error"
             label = "NOT READY" if ltm_server.get("daemon_reachable") else "UNREACHABLE"
-            lines.append(f"  ltm server: {_bad(label)} — {err}")
+            lines.append(f"  ltm server: {_bad(label)} — {_disp(str(err))}")
     return lines
 
 
@@ -14517,20 +14543,30 @@ def doctor(
                     cause = str(ltm["error"])
                 else:
                     cause = str(surfacing_status.get("error") or "status unavailable")
+                if isinstance(ltm, dict) and ltm.get("ltm_command_missing"):
+                    ltm_advice = "correct MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND"
+                    if ltm.get("command") == "memtomem-server":
+                        ltm_advice = (
+                            "install memtomem (`uv tool install memtomem`), or name another "
+                            "LTM server in MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND"
+                        )
+                    ltm_advice += "; see docs/surfacing.md"
+                elif isinstance(ltm, dict) and ltm.get("route") == "daemon":
+                    ltm_advice = _daemon_command(
+                        "status", hook_command=hook_command, config_file=standalone_config
+                    )
+                else:
+                    ltm_advice = (
+                        "export MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND=<memtomem-server>"
+                        "  # see docs/surfacing.md"
+                    )
                 check(
                     "ltm",
                     "ltm server",
                     "WARN",
                     f"{cause} — only LTM-dependent features (memory surfacing) are "
                     f"disabled; the proxy core is unaffected{view_suffix}",
-                    (
-                        _daemon_command(
-                            "status", hook_command=hook_command, config_file=standalone_config
-                        )
-                        if isinstance(ltm, dict) and ltm.get("route") == "daemon"
-                        else "export MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND=<memtomem-server>"
-                        "  # see docs/surfacing.md"
-                    ),
+                    ltm_advice,
                 )
 
             # 10b. Opportunity log and holdout counts — informational, always
