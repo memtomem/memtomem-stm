@@ -78,7 +78,8 @@ changes inline only. See the deprecation policy in
   the all-time totals are available and the DB has the column.
 - `mms stats --all-time` shows what surfacing added to MCP calls and structured
   deliveries too, trimmed ones included. Calls trimmed before their sizes were
-  kept get a line of their own instead of counting as zero (issue #1821).
+  kept get a line of their own instead of counting as zero (#1824, issue
+  #1821).
   **Behavior change**: the next time the MCP server, `mms tune` or `mms hook`
   opens the metrics DB it creates `proxy_metrics_mcp_surfacing_daily` and two
   triggers. After that `--all-time` prints the MCP and structured `surfacing
