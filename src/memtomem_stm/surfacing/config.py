@@ -336,14 +336,17 @@ class SurfacingConfig(BaseModel):
     formatter renders the ``chunk.id`` of each retrieved memory whose id can
     be shown, so the agent can rate memories individually via
     ``stm_surfacing_feedback(ratings=[{"memory_id": ..., "rating": ...}])``.
-    Under ``compact`` that id is a content-derived surrogate
-    (``sha256(content)[:16]``, see ``mcp_client.py``) rather than the real
-    LTM chunk id, with two consequences: a ``helpful`` boost cannot reach
-    the underlying chunk (``increment_access`` no-ops), and two memories
-    with identical content collide on one id. STM-side cache invalidation
-    (``not_relevant`` / ``already_known``) still works because it keys on
-    the same surrogate within the process. ``structured`` carries the real
-    ``chunk_id`` end to end, so per-memory boost / dedup stay reliable."""
+    The compact format carries no chunk id, so a result parsed from it keeps
+    the surrogate every result starts with (``stm:compact:v2:`` followed by
+    a digest of the memory's namespace, source and content, see
+    ``RemoteSearchResult`` in ``mcp_client.py``) rather than the real LTM
+    chunk id, with two consequences: a ``helpful`` boost cannot reach the
+    underlying chunk (``increment_access`` no-ops), and two memories whose
+    namespace, source and content are all the same share one id. STM-side
+    cache invalidation (``not_relevant`` / ``already_known``) still works
+    because it keys on the same surrogate within the process. A
+    ``structured`` result carries the core's ``chunk_id`` when the core
+    sends one, so per-memory boost / dedup stay reliable."""
     rerank: bool | None = False
     """Per-call rerank decision forwarded to the core's ``mem_search`` /
     ``context_compose`` (core #1766). ``False`` (default) asks the core to

@@ -156,12 +156,13 @@ class RemoteSearchResult:
         def __init__(self, content: str, source: str, namespace: str):
             self.content = content
             self.metadata = RemoteSearchResult._FakeMeta(source, namespace)
-            # Compact parser has no real chunk id, so derive a stable surrogate
-            # from the content. The formatter renders this as the agent-facing
-            # ``memory_id`` (EN-2/3); the structured parser overwrites it with
-            # the real ``chunk_id`` from core (see ResultParser). The surrogate
-            # is good enough for STM-side invalidation but cannot drive the LTM
-            # ``increment_access`` boost — see ``SurfacingConfig.result_format``.
+            # Every result starts with a stable surrogate derived from its
+            # namespace, source and content: the compact format carries no
+            # chunk id. The structured parser and the compose decoders replace
+            # it with the id the core sent, when it sent one. The surrogate
+            # is good enough for STM-side invalidation but cannot drive the
+            # LTM ``increment_access`` boost — see
+            # ``SurfacingConfig.result_format``.
             self.id = "stm:compact:v2:" + framed_digest((namespace, source, content))
 
     def __init__(
