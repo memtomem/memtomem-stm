@@ -124,6 +124,12 @@ changes inline only. See the deprecation policy in
   control characters escaped; above 1 MiB only a note is printed. Redaction
   of the secrets configured for that server is best effort. Before, all of it
   was passed through as written (#1829).
+- `mms stats` no longer ends the cache `hit rate` line with a trailing
+  `of storable lookups` when there are none. **Behavior change**: when every
+  recorded lookup was unstorable, the line reads
+  `hit rate: n/a (no storable lookups)`; it read
+  `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
+  percentage is unchanged.
 
 ## [0.8.3] — 2026-12-19
 

@@ -3987,8 +3987,10 @@ def _render_cache_block(summary: dict[str, Any], *, collecting: bool) -> None:
     if hits or misses or unstorable:
         click.echo(f"  lookups: {hits:,} hits, {misses:,} misses ({unstorable:,} unstorable)")
         rate = summary.get("storable_hit_rate")
-        rate_text = f"{float(rate) * 100:.1f}%" if rate is not None else "n/a (no storable lookups)"
-        click.echo(f"  hit rate: {rate_text} of storable lookups")
+        if rate is not None:
+            click.echo(f"  hit rate: {float(rate) * 100:.1f}% of storable lookups")
+        else:
+            click.echo("  hit rate: n/a (no storable lookups)")
         click.echo(f"  served from cache: {int(summary.get('hit_chars') or 0):,} chars")
         if surfacing_line := _surfacing_added_line(
             summary.get("surfacing"), "    ", "hit", unit="hits"
