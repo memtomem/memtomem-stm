@@ -129,7 +129,7 @@ changes inline only. See the deprecation policy in
   recorded lookup was unstorable, the line reads
   `hit rate: n/a (no storable lookups)`; it read
   `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
-  percentage is unchanged.
+  percentage is unchanged (#1838).
 
 ## [0.8.3] — 2026-12-19
 
