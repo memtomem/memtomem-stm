@@ -156,6 +156,12 @@ changes inline only. See the deprecation policy in
   memory block, with no `**Working Memory:**` line after a memory that was
   cut. A block that held every memory and lost only `**Working Memory:**`
   lines can still show more of those the second time (#1835, issue #1825).
+- `mms stats` no longer ends the cache `hit rate` line with a trailing
+  `of storable lookups` when there are none. **Behavior change**: when every
+  recorded lookup was unstorable, the line reads
+  `hit rate: n/a (no storable lookups)`; it read
+  `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
+  percentage is unchanged (#1838).
 
 ## [0.8.3] — 2026-12-19
 
