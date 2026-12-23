@@ -98,7 +98,7 @@ changes inline only. See the deprecation policy in
   adds that the command is not on `PATH` here. The daemon-route status block in
   `--json` gains `ltm_command_missing`, true only when no daemon answers and
   the command is missing, and `mms health` escapes control characters in the
-  LTM error.
+  LTM error (#1828).
 
 ## [0.8.3] — 2026-12-19
 
