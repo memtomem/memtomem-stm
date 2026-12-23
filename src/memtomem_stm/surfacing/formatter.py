@@ -201,12 +201,19 @@ class SurfacingFormatter:
         scratch_items: list[dict] | None = None,
         score_floor: float | None = None,
         home_namespaces: Collection[str] = (),
+        max_bullets: int | None = None,
     ) -> RenderManifest:
         """Render memories and report only IDs present in the final block.
 
         ``home_namespaces`` are the namespaces the call's repository scope
         searched, empty when the call had none. Only ``block_style="compact"``
         reads them, to leave the badge off a bullet from one of them.
+
+        ``max_bullets`` is for rendering ``results`` a second time, after a
+        render that delivered only that many bullets: the block keeps at most
+        that many, however much room it has. The bullets past it are cut the
+        way the size limit cuts them, so no line after them is kept and the
+        block ends with the truncation marker.
         """
         if not results and not scratch_items:
             return RenderManifest(response_text, (), ())
@@ -381,14 +388,21 @@ class SurfacingFormatter:
         max_chars = self._config.effective_max_injection_chars()
         truncated = False
         rendered_bullets = len(body_ids)
-        if max_chars and len(memory_block) > max_chars:
+        bullet_limit = (
+            max_bullets if max_bullets is not None and max_bullets < len(body_ids) else None
+        )
+        if bullet_limit is not None or (max_chars and len(memory_block) > max_chars):
             truncated = True
             marker = "\n... (memory block truncated)"
             kept = lines[:body_start]
             used = len("\n".join(kept))
-            for line in lines[body_start:]:
+            for index, line in enumerate(lines[body_start:]):
+                # Bullets are the first lines of the body, one each, so a
+                # body line's index is its bullet's while bullets last.
+                if bullet_limit is not None and index >= bullet_limit:
+                    break
                 # +1 accounts for the newline that joins this line on.
-                if used + len(line) + len(marker) + 1 > max_chars:
+                if max_chars and used + len(line) + len(marker) + 1 > max_chars:
                     break
                 kept.append(line)
                 used += len(line) + 1

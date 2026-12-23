@@ -2465,6 +2465,8 @@ class SurfacingEngine:
                 if advertised_id is not None and arm != _WITHHELD:
                     # Same contract as the miss path: withdraw the dead
                     # feedback handle; a prompt-free render stands as-is.
+                    # And the same bound: no more bullets than the first
+                    # render delivered, whose ids are the ones claimed above.
                     advertised_id = None
                     manifest = self._formatter.render(
                         response_text,
@@ -2472,6 +2474,7 @@ class SurfacingEngine:
                         query,
                         score_floor=score_floor,
                         home_namespaces=project_scope.namespaces,
+                        max_bullets=manifest.rendered_bullets,
                     )
         # Counted once the call is past the point it can be cancelled at: a
         # hit whose event write was still queued when the client hung up
@@ -3178,6 +3181,17 @@ class SurfacingEngine:
                     # feedback handle. When nothing was advertised (feedback
                     # loop off) the rendered text carries no ID, so the output
                     # stands as-is.
+                    # This render keeps no more bullets than the first one
+                    # delivered. Under a tight ``max_injection_chars`` the
+                    # lines it leaves out make room for bullets that render
+                    # dropped, while the session claims, the cross-session
+                    # rows and the webhook payload below all describe the
+                    # first render. The bound counts bullets, pinned ones
+                    # included, not the ids delivered. Where it cuts a bullet
+                    # no ``scratch_items`` line is kept either, as in the
+                    # first render. Where every bullet was delivered, more of
+                    # those lines can fit than fitted before: no claim or row
+                    # describes them.
                     advertised_id = None
                     manifest = self._formatter.render(
                         response_text,
@@ -3186,6 +3200,7 @@ class SurfacingEngine:
                         scratch_items=scratch_items,
                         score_floor=min_score,
                         home_namespaces=project_scope.namespaces,
+                        max_bullets=manifest.rendered_bullets,
                     )
 
         if arm == _WITHHELD:
