@@ -103,9 +103,6 @@ changes inline only. See the deprecation policy in
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
   stamp was cleared every open failed, so no metrics were recorded (#1824).
-
-### Fixed
-
 - `mms doctor` and `mms health` name a missing LTM command on the shared-daemon
   route. On an install without memtomem, doctor's `ltm server` row said only
   that the shared daemon was not reachable and advised `mms daemon status`,
