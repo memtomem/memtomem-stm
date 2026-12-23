@@ -109,7 +109,7 @@ changes inline only. See the deprecation policy in
   `memtomem-stm[langchain]` moves an older langgraph-sdk or langsmith up to
   at least these releases, which require meteorjson where they required
   orjson; an environment that pins either below its floor no longer resolves.
-  Nothing changes without the extra (issue #1759).
+  Nothing changes without the extra (#1837, issue #1759).
 
 ### Fixed
 
