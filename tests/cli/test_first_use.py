@@ -99,20 +99,7 @@ _DEFAULTS_LINE = (
 )
 
 
-def test_try_prints_the_memory_the_stand_in_returned(tmp_path, monkeypatch):
-    set_home(monkeypatch, tmp_path)
-    result = CliRunner().invoke(cli, ["try"])
-
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
-    assert lines[-4:-1] == [
-        "In a separate run, STM added this bundled example memory to the issue response:",
-        DEMO_MEMORY,
-        "Try your own MCP: mms add --import",
-    ]
-
-
-def test_try_names_its_settings_and_the_defaults_for_an_added_server(tmp_path, monkeypatch):
+def test_try_prints_its_settings_the_memory_and_the_defaults(tmp_path, monkeypatch):
     set_home(monkeypatch, tmp_path)
     result = CliRunner().invoke(cli, ["try"])
 
@@ -122,7 +109,12 @@ def test_try_names_its_settings_and_the_defaults_for_an_added_server(tmp_path, m
         "What was the final decision, and what evidence supported it?",
         _SETTINGS_LINE,
     ]
-    assert lines[-1] == _DEFAULTS_LINE
+    assert lines[-4:] == [
+        "In a separate run, STM added this bundled example memory to the issue response:",
+        DEMO_MEMORY,
+        "Try your own MCP: mms add --import",
+        _DEFAULTS_LINE,
+    ]
 
 
 def test_try_fails_when_the_ltm_returns_nothing(tmp_path, monkeypatch):
@@ -263,13 +255,14 @@ async def test_the_comparison_runs_under_the_shared_trial_settings(tmp_path, mon
     run under them: with compression switched off there, STM returns the whole
     thread and there is nothing left to follow up on."""
     set_home(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        try_cmd, "DEMO_TOOL_OVERRIDES", {"demo_issue_thread": {"compression": "none"}}
-    )
+    shared = {"demo_issue_thread": {"compression": "none", "max_result_chars": 1234}}
+    monkeypatch.setattr(try_cmd, "DEMO_TOOL_OVERRIDES", shared)
 
     original, delivered, _, followups = await _compare(tmp_path)
 
     assert (delivered, followups) == (original, 0)
+    written = json.loads((tmp_path / "stm_proxy.json").read_text(encoding="utf-8"))
+    assert written["upstream_servers"]["issue"]["tool_overrides"] == shared
 
 
 def _added_by_hand(tmp_path: Path) -> tuple[Path, str]:
@@ -324,9 +317,11 @@ def test_a_server_you_add_resolves_to_the_defaults_try_names(tmp_path, monkeypat
     assert effective_max_result_chars(server, None, loaded) == (16000, None)
 
 
-async def test_the_bundled_thread_comes_back_unchanged_under_those_defaults(tmp_path, monkeypatch):
-    """The README's sentence about the defaults: a server added with ``mms add``
-    returns the bundled thread as the upstream sent it."""
+async def test_the_bundled_thread_is_not_compressed_under_those_defaults(tmp_path, monkeypatch):
+    """The sentence the README and the getting-started guide carry about the
+    defaults is there and true: with memory surfacing off, so that nothing is
+    added either, a server added with ``mms add`` returns the bundled thread as
+    the upstream sent it."""
     set_home(monkeypatch, tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
@@ -345,6 +340,9 @@ async def test_the_bundled_thread_comes_back_unchanged_under_those_defaults(tmp_
 
     assert not proxied.is_error and len(proxied.content) == 1
     assert proxied.content[0].text == direct
+    for relative in ("README.md", "docs/getting-started.md"):
+        flat = " ".join((ROOT / relative).read_text(encoding="utf-8").split())
+        assert "under those defaults STM does not compress it" in flat, relative
 
 
 def test_import_preview_then_verify_and_undo(tmp_path, monkeypatch):

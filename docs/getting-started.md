@@ -51,7 +51,7 @@ The trial reads the thread under selective compression with a configured budget
 of 2,000 characters, and prints those settings before the counts. A server you
 add gets `auto` compression with a configured budget of 16,000 characters
 unless your config sets another. The bundled thread fits that budget, so
-under those defaults STM returns it unchanged;
+under those defaults STM does not compress it;
 [Compression](compression.md) describes the other strategies.
 
 To use your own server, run `mms add --import` from the project you use in

@@ -65,7 +65,7 @@ off. STM retrieves the decision from the thread and checks its evidence. The
 `Trial settings` line names the settings the trial reads the thread under. A
 server you add gets `auto` compression with a configured budget of 16,000
 characters unless your config sets another; the bundled thread fits that
-budget, so under those defaults STM returns it unchanged. The
+budget, so under those defaults STM does not compress it. The
 last two lines come from a second read with surfacing on, against a bundled
 stand-in that returns one fixed memory; with your own
 [memtomem LTM server](https://github.com/memtomem/memtomem-stm/blob/main/docs/surfacing.md)

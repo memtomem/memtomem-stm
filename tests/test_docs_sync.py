@@ -1655,25 +1655,36 @@ def test_first_success_guides_use_real_separate_upstreams() -> None:
         assert "mcp__memtomem-stm__" in body
 
 
-def test_try_guides_pair_each_budget_with_its_strategy() -> None:
-    """The guides give the trial's settings and an added server's defaults as
-    ``mms try`` prints them, each number in one phrase with its strategy."""
+def test_try_guides_give_the_trial_and_an_added_server_their_own_settings() -> None:
+    """In each guide's section on ``mms try``, the trial has the settings the
+    command runs under and an added server has the config models' defaults."""
     from memtomem_stm.cli._defaults import DEMO_TOOL_OVERRIDES
     from memtomem_stm.proxy.config import ProxyConfig, UpstreamServerConfig
 
     trial = DEMO_TOOL_OVERRIDES["demo_issue_thread"]
     trial_pair = (trial["compression"], f"{trial['max_result_chars']:,}")
+    default_strategy = UpstreamServerConfig.model_fields["compression"].default.value
     default_pair = (
-        UpstreamServerConfig.model_fields["compression"].default.value,
+        default_strategy,
         f"{ProxyConfig.model_fields['default_max_result_chars'].default:,}",
     )
-    phrase = re.compile(r"`?(\w+)`? compression with a configured budget of ([\d,]+) characters")
-    for relative in ("README.md", "docs/getting-started.md"):
-        flat = " ".join(_read(relative).split())
-        assert set(phrase.findall(flat)) == {trial_pair, default_pair}, relative
+    pair = r"`?(\w+)`? compression with a configured budget of ([\d,]+) characters"
+
+    def section(relative: str, heading: str) -> str:
+        after = _read(relative).split(f"\n{heading}\n", 1)[1]
+        return " ".join(re.split(r"\n## ", after, maxsplit=1)[0].split())
+
+    readme = section("README.md", "## Try a long MCP response")
+    guide = section("docs/getting-started.md", "## Try compression before registering a client")
+    assert re.findall(rf"Trial settings: {pair}", readme) == [trial_pair]
+    assert re.findall(rf"The trial reads the thread under {pair}", guide) == [trial_pair]
+    for text in (readme, guide):
+        assert re.findall(rf"A server you add gets {pair}", text) == [default_pair]
+        assert len(re.findall(pair, text)) == 2
 
     korean = " ".join(_read("docs/guides/vibe-coding-getting-started-ko.md").split())
-    assert re.findall(r"`?(\w+)`? 압축과 ([\d,]+)자 설정 예산", korean) == [trial_pair]
+    assert re.findall(r"`?(\w+)`? 압축과 ([\d,]+)자 설정 예산으로 읽은", korean) == [trial_pair]
+    assert re.findall(r"직접 추가한 서버는 `(\w+)` 압축으로 시작", korean) == [default_strategy]
 
 
 def test_cli_docs_track_live_init_doctor_and_auto_hook_contracts() -> None:
