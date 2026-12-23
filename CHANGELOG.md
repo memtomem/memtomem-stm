@@ -89,6 +89,13 @@ changes inline only. See the deprecation policy in
   all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
+### Fixed
+
+- Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
+  not valid UTF-8, which only an edit from outside STM can cause. Before, the
+  rebuild failed, no metrics were recorded, and `mms stats --all-time` could not
+  read the totals (#1824).
+
 ## [0.8.3] — 2026-12-19
 
 ### Upgrade notes

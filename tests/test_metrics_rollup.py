@@ -1578,6 +1578,56 @@ def _canonical_status_trigger_sql() -> str:
     return metrics_store_module._STATUS_ROLLUP_TRIGGER_DDL
 
 
+@pytest.mark.parametrize("name", sorted(_ALL_TRIGGERS))
+def test_a_trigger_whose_sql_is_not_utf8_is_replaced_by_a_rebuild(tmp_path, name):
+    """Fetching such SQL raises, so it is only ever compared inside SQLite: the
+    damage reads as a changed trigger, and the documented rebuild repairs it."""
+    path = tmp_path / "m.db"
+    _record_all(path, _mixed_metrics(), max_history=1_000_000)
+    _sql(path, "DELETE FROM proxy_metrics")
+    stored = f"SELECT CAST(sql AS BLOB) FROM sqlite_master WHERE name = '{name}'"
+    counted = [
+        f"SELECT * FROM {table} ORDER BY 1, 2, 3, 4"
+        for table in (_DAILY, _STATUS_DAILY, _SURFACING_DAILY, _MCP_SURFACING_DAILY)
+    ]
+
+    def _state() -> tuple[bytes, list[list[tuple[Any, ...]]]]:
+        db = sqlite3.connect(path)
+        try:
+            ((sql,),) = db.execute(stored).fetchall()
+            return sql, [db.execute(query).fetchall() for query in counted]
+        finally:
+            db.close()
+
+    healthy = read_compression_all_time(path, with_hook_status=True)
+    before = _state()
+    _sql(
+        path,
+        "PRAGMA writable_schema = ON",
+        "UPDATE sqlite_master SET sql = CAST(CAST(sql AS BLOB) || X'202F2AFF2A2F' AS TEXT) "
+        f"WHERE name = '{name}'",
+    )
+    assert _state()[0] == before[0] + b" /*\xff*/", "positive control: the SQL is damaged"
+
+    damaged = read_compression_all_time(path, with_hook_status=True)
+    assert damaged["error"] is None
+    if name == _TRIGGER:
+        assert damaged["rollup"]["installed"] is False
+    else:
+        assert damaged["total_calls"] == healthy["total_calls"]
+        assert damaged != healthy, "the figure it feeds is hidden or falls back"
+
+    _clear_stamp(path)
+    _open(path).close()
+
+    assert _state() == before, "the trigger is this version's again and no row changed"
+    repaired = read_compression_all_time(path, with_hook_status=True)
+    if name == _TRIGGER:  # rows may have been missed meanwhile, so its coverage moves
+        assert repaired["rollup"]["lost_before_install"] is None
+        repaired["rollup"] = healthy["rollup"]
+    assert repaired == healthy
+
+
 class TestHookStatusInStep:
     @pytest.mark.parametrize(
         ("damage", "total"),

@@ -1248,18 +1248,18 @@ def _rollup_state(db: sqlite3.Connection) -> tuple[set[str], dict[str, object], 
     """
     # SQLite matches these names without regard to ASCII case, so a table
     # renamed to ``PROXY_METRICS_DAILY`` still occupies the daily table's name.
-    # Only the daily trigger's SQL is fetched: that of another object, if it is
-    # not valid UTF-8, would fail the totals along with the figure it feeds.
+    # Stored SQL is compared inside SQLite here and wherever a trigger is
+    # checked: fetching one that is not valid UTF-8 would raise.
     names = ("metrics_meta", *_ROLLUP_TRACE_NAMES)
     found = db.execute(
-        "SELECT type, lower(name), CASE WHEN lower(name) = ? THEN sql END "
+        "SELECT type, lower(name), sql IS ? "
         f"FROM sqlite_master WHERE lower(name) IN ({', '.join('?' for _ in names)})",
-        (_ROLLUP_TRIGGER, *names),
+        (_ROLLUP_TRIGGER_STORED_SQL, *names),
     ).fetchall()
     objects: set[str] = set()
-    for kind, name, sql in found:
+    for kind, name, is_current in found:
         if name == _ROLLUP_TRIGGER:
-            if kind == "trigger" and sql == _ROLLUP_TRIGGER_STORED_SQL:
+            if kind == "trigger" and is_current:
                 objects.add(name)
         elif name in ("metrics_meta", _DAILY_TABLE) and kind == "table":
             objects.add(name)
@@ -1337,13 +1337,14 @@ def _rollup_coverage(
 
 def _rollup_objects_intact(db: sqlite3.Connection, table: str, stored: Mapping[str, str]) -> bool:
     """Whether ``table`` is a table and each trigger has exactly the SQL in ``stored``."""
-    found = db.execute(
-        "SELECT type, lower(name), sql FROM sqlite_master "
-        f"WHERE lower(name) IN ({', '.join('?' for _ in range(len(stored) + 1))})",
-        (table, *stored),
-    ).fetchall()
-    return any(kind == "table" and name == table for kind, name, _ in found) and all(
-        ("trigger", name, sql) in found for name, sql in stored.items()
+    wanted = [("table", table, None), *(("trigger", name, sql) for name, sql in stored.items())]
+    return all(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = ? AND lower(name) = ? "
+            "AND (? IS NULL OR sql IS ?)",
+            (kind, name, sql, sql),
+        ).fetchone()
+        for kind, name, sql in wanted
     )
 
 
@@ -2318,13 +2319,13 @@ class MetricsStore:
     @staticmethod
     def _drop_other_triggers(db: sqlite3.Connection, stored: Mapping[str, str]) -> None:
         """Drop each trigger named in ``stored`` whose SQL is not the one given there."""
-        for name, sql in db.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
-            f"AND lower(name) IN ({', '.join('?' for _ in stored)})",
-            tuple(stored),
-        ).fetchall():
-            if sql != stored.get(str(name).lower()):
-                db.execute(f'DROP TRIGGER IF EXISTS "{str(name).replace(chr(34), chr(34) * 2)}"')
+        for trigger, sql in stored.items():
+            for (name,) in db.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'trigger' AND lower(name) = ? AND sql IS NOT ?",
+                (trigger, sql),
+            ).fetchall():
+                db.execute(f'DROP TRIGGER IF EXISTS "{name.replace(chr(34), chr(34) * 2)}"')
 
     @staticmethod
     def _install_surfacing_rollup(db: sqlite3.Connection) -> None:
