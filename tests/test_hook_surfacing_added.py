@@ -85,16 +85,17 @@ def _values(path: Path) -> list[tuple[str, object]]:
 def _without_this_column(monkeypatch) -> str:
     """Make this process the release before the column; returns its stamp.
 
-    Only this migration and the rollup built on the column (#1812) are removed,
+    Only this migration and the rollups built on the column are removed,
     so everything older stays as it is.
     """
     monkeypatch.delitem(metrics_store_module._MIGRATIONS, _COL)
     monkeypatch.setattr(
         metrics_store_module,
         "_ROLLUP_OBJECT_NAMES",
-        tuple(n for n in metrics_store_module._ROLLUP_OBJECT_NAMES if "hook_surfacing" not in n),
+        tuple(n for n in metrics_store_module._ROLLUP_OBJECT_NAMES if "_surfacing_" not in n),
     )
-    monkeypatch.setattr(MetricsStore, "_install_surfacing_rollup", staticmethod(lambda db: None))
+    for installer in ("_install_surfacing_rollup", "_install_mcp_surfacing_rollup"):
+        monkeypatch.setattr(MetricsStore, installer, staticmethod(lambda db: None))
     old = metrics_store_module._schema_fingerprint()
     monkeypatch.setattr(metrics_store_module, "_SCHEMA_FINGERPRINT", old)
     return old

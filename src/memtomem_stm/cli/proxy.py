@@ -3752,8 +3752,8 @@ def _surfacing_counts(value: Any, unit: str) -> tuple[int, int, int, int] | None
     """``(recorded, unrecorded, adding, added chars)`` of a surfacing-size object.
 
     ``unit`` is the plural its keys count in (``calls`` or ``hits``). ``None``
-    when it was not read (not kept all-time, a file without the columns) or describes
-    nothing.
+    when it was not read (an all-time rollup that does not add up, a file without
+    the columns) or describes nothing.
     """
     if not isinstance(value, dict):
         return None
@@ -3803,6 +3803,19 @@ def _surfacing_added_line(
             f" (no usable value for {missing})" if all_time else f" ({missing} did not record it)"
         )
     return line
+
+
+def _surfacing_not_kept_line(value: Any, indent: str) -> str | None:
+    """The successful MCP calls trimmed before what surfacing added to them was kept.
+
+    Apart from the lines above it: which of them were text and which structured
+    is not known.
+    """
+    calls = int(value.get("not_kept_calls") or 0) if isinstance(value, dict) else 0
+    if not calls:
+        return None
+    noun = "MCP call" if calls == 1 else "MCP calls"
+    return f"{indent}surfacing added: not kept for {calls:,} earlier {noun} (text or structured)"
 
 
 def _render_compression_block(
@@ -3858,6 +3871,7 @@ def _render_compression_block(
             "    ",
             "structured call",
             note=" (before JSON escaping)",
+            all_time=rollup is not None,
         ):
             click.echo(structured_line)
     click.echo(f"  calls: {summary['total_calls']}  (errors: {summary['error_count']})")
@@ -3893,9 +3907,11 @@ def _render_compression_block(
                 if query_line := _context_query_line(s, "      "):
                     click.echo(query_line)
                 if surfacing_line := _surfacing_added_line(
-                    s.get("mcp_surfacing"), "      ", "MCP call"
+                    s.get("mcp_surfacing"), "      ", "MCP call", all_time=rollup is not None
                 ):
                     click.echo(surfacing_line)
+                if not_kept_line := _surfacing_not_kept_line(s.get("mcp_surfacing"), "      "):
+                    click.echo(not_kept_line)
     else:
         # No per-source lines (``--source hook``, or the hook is the only
         # source with rows), so the hosts hang off the total.
@@ -3910,6 +3926,8 @@ def _render_compression_block(
                 summary.get(key), "    ", noun, all_time=rollup is not None
             ):
                 click.echo(surfacing_line)
+        if not_kept_line := _surfacing_not_kept_line(summary.get("mcp_surfacing"), "    "):
+            click.echo(not_kept_line)
     click.echo("  MCP rows measure initial text before surfacing; follow-up reads are excluded.")
     if rollup is not None:
         for line in _all_time_coverage_lines(rollup):
@@ -4235,9 +4253,8 @@ def _render_surfacing_block(summary: dict[str, Any]) -> None:
     "daily rollup for every day, server and tool; otherwise they cover retained rows only. "
     "Progressive delivery and surfacing likewise count "
     "purged rows since their rollups were installed; surfacing faults keep their 7-day window. "
-    "The line on what surfacing added to hook calls counts trimmed rows while its own rollup "
-    "agrees with the daily one, and is left out otherwise; the lines for MCP calls are not "
-    "kept for trimmed rows, so they are left out.",
+    "The lines on what surfacing added to hook calls and to MCP calls count trimmed rows while "
+    "the rollup of each agrees with the daily one, and are left out otherwise.",
 )
 @click.option(
     "--week", is_flag=True, help="Summarize recorded tool use over seven UTC dates including today."

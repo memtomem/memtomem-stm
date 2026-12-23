@@ -480,12 +480,11 @@ class TestInstallation:
             tuple(
                 name
                 for name in metrics_store_module._ROLLUP_OBJECT_NAMES
-                if name not in (_TABLE, _TRIGGER, _RESET)
+                if "_surfacing_" not in name
             ),
         )
-        monkeypatch.setattr(
-            MetricsStore, "_install_surfacing_rollup", staticmethod(lambda db: None)
-        )
+        for installer in ("_install_surfacing_rollup", "_install_mcp_surfacing_rollup"):
+            monkeypatch.setattr(MetricsStore, installer, staticmethod(lambda db: None))
         monkeypatch.setattr(
             metrics_store_module,
             "_SCHEMA_FINGERPRINT",

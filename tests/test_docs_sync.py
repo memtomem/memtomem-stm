@@ -1322,6 +1322,11 @@ def test_cli_md_stats_documents_the_hook_status_scope() -> None:
         metrics_store._SURFACING_RESET_TRIGGER_DDL
     )
     assert "no usable value for N hook calls" in section
+    assert f"the reset clears `{metrics_store._MCP_SURFACING_DAILY_TABLE}` as well" in section
+    assert f"DELETE FROM {metrics_store._MCP_SURFACING_DAILY_TABLE}" in (
+        metrics_store._MCP_SURFACING_RESET_TRIGGER_DDL
+    )
+    assert "`surfacing added: not kept for N earlier MCP calls (text or structured)`" in section
     missing = sorted(name for name in HOOK_COMPRESSION_STATUSES if f"`{name}`" not in section)
     assert not missing, f"docs/cli.md `stats` must name every hook status: {missing}"
 
