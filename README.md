@@ -51,6 +51,7 @@ mms try
 ```
 
 ```text
+Trial settings: selective compression with a configured budget of 2,000 characters
 Direct MCP: 10,036 text characters
 STM: 1,494 text characters including follow-up responses
 Follow-up calls: 1
@@ -61,6 +62,10 @@ Earlier decision: cache TTLs above one hour served stale issue data in the March
 
 These are measured text lengths for the bundled example, with memory surfacing
 off. STM retrieves the decision from the thread and checks its evidence. The
+`Trial settings` line names the settings the trial reads the thread under. A
+server you add gets `auto` compression with a configured budget of 16,000
+characters unless your config sets another; the bundled thread fits that
+budget, so under those defaults STM returns it unchanged. The
 last two lines come from a second read with surfacing on, against a bundled
 stand-in that returns one fixed memory; with your own
 [memtomem LTM server](https://github.com/memtomem/memtomem-stm/blob/main/docs/surfacing.md)

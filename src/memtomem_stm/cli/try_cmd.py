@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 import click
 
+from memtomem_stm.cli._defaults import DEMO_QUESTION, DEMO_TOOL_OVERRIDES
+
 
 @asynccontextmanager
 async def _session(
@@ -68,8 +70,8 @@ async def _compare(directory: Path) -> tuple[int, int, list[str], int]:
                         "command": command,
                         "args": args,
                         "prefix": "issue",
-                        "compression": "selective",
-                        "max_result_chars": 2000,
+                        "compression": "auto",
+                        "tool_overrides": DEMO_TOOL_OVERRIDES,
                         "cache": False,
                     }
                 },
@@ -200,7 +202,16 @@ def try_command() -> None:
         from memtomem_stm.utils.redact import exception_summary
 
         raise click.ClickException(f"Local comparison failed ({exception_summary(exc)}).") from exc
-    click.echo("What was the final decision, and what evidence supported it?")
+    from memtomem_stm.proxy.config import ProxyConfig, UpstreamServerConfig
+
+    trial = DEMO_TOOL_OVERRIDES["demo_issue_thread"]
+    default_strategy = UpstreamServerConfig.model_fields["compression"].default.value
+    default_budget = ProxyConfig.model_fields["default_max_result_chars"].default
+    click.echo(DEMO_QUESTION)
+    click.echo(
+        f"Trial settings: {trial['compression']} compression with a configured budget of "
+        f"{trial['max_result_chars']:,} characters"
+    )
     click.echo(f"Direct MCP: {original:,} text characters")
     click.echo(f"STM: {delivered:,} text characters including follow-up responses")
     click.echo(f"Follow-up calls: {followups}")
@@ -208,3 +219,7 @@ def try_command() -> None:
     click.echo("In a separate run, STM added this bundled example memory to the issue response:")
     click.echo(memory)
     click.echo("Try your own MCP: mms add --import")
+    click.echo(
+        f"Defaults for a server you add: {default_strategy} compression with a configured "
+        f"budget of {default_budget:,} characters, unless your config sets another."
+    )
