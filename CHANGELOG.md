@@ -42,7 +42,9 @@ changes inline only. See the deprecation policy in
   `stm_surfacing_feedback` call, leaves the memory id off each bullet, and
   leaves the namespace badge off a retrieved memory whose namespace the
   call's repository scope searched; a badge it keeps is written
-  `[ns:<namespace>]`. A compact block with a rating handle lets the agent
+  `[ns:<namespace>]`. It also previews a retrieved memory that opens with
+  YAML frontmatter from its `description:` line and body instead of from its
+  first keys (#1827). A compact block with a rating handle lets the agent
   rate the block as a whole and gives it no id to rate one memory with, and
   under a tight
   `max_injection_chars` compact can keep a memory that `full` cuts. `full` renders the block it rendered before.
