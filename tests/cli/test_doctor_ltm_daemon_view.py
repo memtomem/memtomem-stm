@@ -105,6 +105,12 @@ def _server_fp(monkeypatch: pytest.MonkeyPatch, config_file: Path) -> str:
         return config_fingerprint(STMConfig(), create_key=True)
 
 
+def _ltm_command_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An LTM command doctor can find, so its daemon advice is not replaced by the
+    advice for a missing one. The daemon route never launches it."""
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", sys.executable)
+
+
 def _install(monkeypatch: pytest.MonkeyPatch, daemons: LiveDaemons) -> None:
     monkeypatch.setattr("memtomem_stm.daemon.client.ping", daemons.ping)
     monkeypatch.setattr("memtomem_stm.daemon.client.ltm_request", daemons.ltm_request)
@@ -517,6 +523,7 @@ def test_the_advised_standalone_start_builds_the_daemon_doctor_looked_for(
 
 
 def test_standalone_advice_names_the_config_file(ghost, monkeypatch, tmp_path):
+    _ltm_command_found(monkeypatch)
     _standalone_route(monkeypatch)
     _install(monkeypatch, LiveDaemons())
 
@@ -557,6 +564,7 @@ def test_standalone_outcome_advice_names_the_config_file(
 
 
 def test_standalone_advice_stays_bare_without_an_explicit_config(ghost, monkeypatch, tmp_path):
+    _ltm_command_found(monkeypatch)
     # The environment names the file, so a bare command builds from it too.
     _standalone_route(monkeypatch)
     monkeypatch.setenv(CONFIG_PATH, str(ghost))
@@ -616,6 +624,7 @@ def test_the_json_report_does_not_carry_the_private_config_key(ghost, monkeypatc
 
 @pytest.mark.parametrize("explicit", [True, False], ids=["flag", "environment"])
 def test_health_error_names_the_config_only_when_the_flag_did(ghost, monkeypatch, explicit):
+    _ltm_command_found(monkeypatch)
     monkeypatch.setenv("MEMTOMEM_STM_SURFACING__USE_DAEMON", "1")
     monkeypatch.setenv(CONFIG_PATH, str(ghost))
     _install(monkeypatch, LiveDaemons())
@@ -832,3 +841,102 @@ def test_health_key_error_stays_bare_when_only_the_environment_names_the_config(
     assert block["discovery_key_unusable"] is True, block
     assert block["error"].endswith("(LocalKeyError); run `mms daemon status`"), block
     assert "cnryDataDir" not in result.output
+
+
+# --- the LTM command is not installed -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "advice"),
+    [
+        ("memtomem-server", "install memtomem (`uv tool install memtomem`)"),
+        ("__missing_ltm__", "correct MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND"),
+    ],
+    ids=["default", "custom"],
+)
+def test_unreachable_daemon_row_names_a_missing_ltm_command(
+    ghost, monkeypatch, tmp_path, command, advice
+):
+    """A fresh install without memtomem: `mms daemon status` only says "stopped",
+    so the row names the cause and what to install or correct."""
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", command)
+    monkeypatch.setattr("memtomem_stm.cli.proxy.shutil.which", lambda *_a, **_k: None)
+    _install(monkeypatch, LiveDaemons())
+
+    row = _doctor_cli(monkeypatch, tmp_path, "--config", str(ghost))["ltm"]
+
+    assert row["status"] == "WARN"
+    assert row["detail"].startswith(f"{command} not on PATH; shared daemon is not reachable — ")
+    assert row["next_action"].startswith(advice), row
+
+
+@pytest.mark.parametrize(("state", "hinted"), [("cold", True), ("warming", False), ("down", False)])
+def test_a_running_daemon_keeps_its_diagnosis(ghost, monkeypatch, tmp_path, state, hinted):
+    # It may have been started with a PATH that has the command.
+    async def ping(config: STMConfig, **_: Any) -> Any:
+        return {"ltm": state, "pid": 1, "port": 2}
+
+    monkeypatch.setattr("memtomem_stm.daemon.client.ping", ping)
+    monkeypatch.setattr("memtomem_stm.cli.proxy.shutil.which", lambda *_a, **_k: None)
+
+    row = _doctor_cli(monkeypatch, tmp_path, "--config", str(ghost))["ltm"]
+
+    hint = " (__missing_ltm__ not on PATH here)" if hinted else ""
+    assert row["detail"].startswith(f"shared daemon is reachable but LTM is {state}{hint} — ")
+    assert row["next_action"] == "mms daemon status"
+
+
+def test_health_escapes_the_missing_command(ghost, monkeypatch):
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__USE_DAEMON", "1")
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", "gone\n  forged: PASS")
+    monkeypatch.setattr("memtomem_stm.cli.proxy.shutil.which", lambda *_a, **_k: None)
+    monkeypatch.setattr("memtomem_stm.cli.proxy._probe_servers", _no_probes)
+    _install(monkeypatch, LiveDaemons())
+
+    text = CliRunner().invoke(cli, ["health", "--config", str(ghost), "--timeout", "1"]).output
+
+    assert "gone\\u000A  forged: PASS not on PATH; shared daemon is not reachable" in text
+
+
+def test_warm_daemon_outranks_a_command_missing_here(ghost, monkeypatch, tmp_path):
+    # The daemon may have been started with another PATH; a warm one has an LTM.
+    monkeypatch.setattr("memtomem_stm.cli.proxy.shutil.which", lambda *_a, **_k: None)
+    _install(monkeypatch, LiveDaemons(_hook_fp()))
+
+    row = _doctor_cli(monkeypatch, tmp_path, "--config", str(ghost))["ltm"]
+
+    assert row["status"] == "PASS"
+    assert "not on PATH" not in row["detail"]
+
+
+@pytest.mark.parametrize("missing", ["installed", "network"])
+def test_daemon_row_keeps_its_advice_when_no_command_is_missing(
+    ghost, monkeypatch, tmp_path, missing
+):
+    if missing == "installed":
+        monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", sys.executable)
+    else:  # the command is not used on a network transport
+        monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_TRANSPORT", "sse")
+        monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_URL", "http://127.0.0.1:9/sse")
+    _install(monkeypatch, LiveDaemons())
+
+    row = _doctor_cli(monkeypatch, tmp_path, "--config", str(ghost))["ltm"]
+
+    assert row["detail"].startswith("shared daemon is not reachable; run `mms daemon status`")
+    assert row["next_action"] == "mms daemon status"
+
+
+@pytest.mark.parametrize("found", [True, False])
+@pytest.mark.parametrize("reply", [None, {"ltm": "cold"}], ids=["no-daemon", "cold"])
+def test_ltm_command_missing_marks_only_an_unreachable_daemon(monkeypatch, found, reply):
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    async def ping(*_a: Any, **_k: Any) -> Any:
+        return reply
+
+    monkeypatch.setattr("memtomem_stm.daemon.client.ping", ping)
+    monkeypatch.setattr(proxy_mod.shutil, "which", lambda *_a, **_k: "/x" if found else None)
+
+    status = proxy_mod._ltm_daemon_status(STMConfig(), 1.0)
+
+    assert status["ltm_command_missing"] is (reply is None and not found)

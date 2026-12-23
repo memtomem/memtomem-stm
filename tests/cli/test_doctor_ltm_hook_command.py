@@ -108,6 +108,12 @@ def _rerun(config: Path) -> str:
     return f"then rerun `{_shell_join(argv)}`"
 
 
+def _ltm_command_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An LTM command doctor can find, so its daemon advice is not replaced by the
+    advice for a missing one. The daemon route never launches it."""
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", sys.executable)
+
+
 def _settings(home: Path, *handlers: dict[str, Any]) -> Path:
     path = home / ".claude" / "settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1397,7 @@ HOOKED = "--hook-command claude"
 
 
 def test_daemon_advice_names_the_hook_command(home, proxy_file, monkeypatch, tmp_path):
+    _ltm_command_found(monkeypatch)
     # The command's options change the fingerprint here (a default install
     # writes --no-persist-query-text), so the bare commands, which build from
     # the shell's environment alone, would address another daemon (#1515).
@@ -1422,6 +1429,7 @@ def test_outcome_advice_names_the_hook_command(
 def test_daemon_advice_stays_bare_without_one_hook_command(
     home, proxy_file, monkeypatch, tmp_path, case
 ):
+    _ltm_command_found(monkeypatch)
     # Without exactly one command doctor builds from its environment alone,
     # which is what the bare command builds; a --no-daemon command sends it
     # to the standalone route, whose daemon is built with --config (#1504).
@@ -1448,6 +1456,7 @@ def test_daemon_advice_stays_bare_without_one_hook_command(
 def test_an_advice_failure_keeps_the_hook_command_in_every_row(
     home, proxy_file, monkeypatch, tmp_path
 ):
+    _ltm_command_found(monkeypatch)
     # The probe's own text and the rows' actions read the same decision.
     from memtomem_stm.cli import proxy as proxy_mod
 
