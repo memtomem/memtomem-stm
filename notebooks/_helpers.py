@@ -53,8 +53,7 @@ def fake_ltm_path() -> Path:
     """Return the path to ``notebooks/_fixtures/fake_ltm.py``.
 
     Used by the archived surfacing scenario. See that fixture's module
-    docstring for why we ship a notebook-local fake instead of reusing the
-    tests/ stand-in.
+    docstring for why its hits differ on every call.
     """
     path = (fixtures_dir() / "fake_ltm.py").resolve()
     if not path.exists():
@@ -132,9 +131,10 @@ def configure_fake_ltm() -> Path:
     without the user needing a real ``memtomem-server`` on their PATH. The fixture is
     a notebook-local fake (distinct from ``tests/_fake_memtomem_server.py``)
     that embeds a fresh UUID in each memory chunk — STM's cross-session
-    dedup keys on ``sha256(content)`` so a fixed-content fake would appear
-    broken on repeated notebook runs. See ``fake_ltm.py``'s module docstring
-    for the full rationale. Also lowers the ``min_response_chars``
+    dedup keys on the memory id, which for these hits is derived from their
+    namespace, source and content, so fixed hits would be suppressed on a
+    run that reuses an earlier run's feedback DB. See ``fake_ltm.py``'s
+    module docstring for the full rationale. Also lowers the ``min_response_chars``
     threshold so that small tutorial tool responses actually trigger
     surfacing.
 

@@ -300,9 +300,9 @@ async def test_s10_surfacing_recall_at_k(tmp_path, bench_qa_report):
     exercises the pipeline wiring, not query semantics.
 
     The fake server's per-call UUID suffix exists only in default mode
-    to defeat ``sha256(content)`` dedup — bench_qa ``--seeds`` mode omits
-    it so ``sha256(content)[:16]`` is deterministic, and the expected
-    chunk IDs below (derived from ``fixture["surfacing_seeds"][i].content``)
+    to defeat dedup on the surrogate id — bench_qa ``--seeds`` mode omits
+    it so that id is deterministic, and the expected chunk IDs below
+    (``compact_seed_id`` of each ``fixture["surfacing_seeds"]`` entry)
     line up with what ``surfacing_events.memory_ids`` records. Future
     changes to the fake must preserve both properties.
     """

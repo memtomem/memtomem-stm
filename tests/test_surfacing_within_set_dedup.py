@@ -3,10 +3,11 @@
 The miss-path relevance loop excludes IDs demoted by feedback and IDs claimed by
 *prior* surfacings (``_surfaced_ids``), but ``_surfaced_ids`` is only populated
 *after* the loop runs — so two results carrying the same id in a SINGLE search
-response were not deduped against each other and both rendered as bullets. Under
-``result_format='compact'`` a chunk's id is ``sha256(content)[:16]``, so any two
-results with byte-identical content collide on one surrogate id and produced a
-verbatim-duplicated memory line in the wire payload. The fix tracks an in-loop
+response were not deduped against each other and both rendered as bullets. A
+result parsed from compact search output has a digest of its namespace, source
+and content for an id, so two results that agree on all three collide on one
+surrogate id and produced a duplicated memory line in the wire payload. The fix
+tracks an in-loop
 ``seen`` set so each id surfaces at most once per response.
 """
 
