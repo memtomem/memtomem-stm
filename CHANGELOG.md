@@ -136,7 +136,7 @@ changes inline only. See the deprecation policy in
   before, and `... (memory block truncated)` stays the last line of the
   memory block, with no `**Working Memory:**` line after a memory that was
   cut. A block that held every memory and lost only `**Working Memory:**`
-  lines can still show more of those the second time (issue #1825).
+  lines can still show more of those the second time (#1835, issue #1825).
 
 ## [0.8.3] — 2026-12-19
 
