@@ -543,6 +543,43 @@ class CompactResultParser(ResultParser):
         return results, []
 
 
+_FRONTMATTER_KEY_RE = re.compile(r"[A-Za-z_][\w.-]*:(?:[ \t]|$)", re.ASCII)
+_FRONTMATTER_DESCRIPTION_RE = re.compile(r"description:(?:[ \t]|$)")
+_FRONTMATTER_CLOSE_REST_RE = re.compile(r"[ \t]*(?:\n|\Z)")
+
+
+def skip_leading_frontmatter(text: str) -> str:
+    """Drop a leading YAML frontmatter block, keeping its ``description:`` line.
+
+    Call this on whole chunk content, before any length cut: a cut block has
+    no closing line to find. Nothing is parsed as YAML. The first
+    ``description:`` line is copied as written, quotes included; a value
+    continued on later lines loses those lines.
+
+    *text* is returned unchanged when the block has no closing line, when only
+    whitespace follows it, or when its first line is not ``key:``. The last
+    rule keeps prose between two ``---`` rules; prose whose first line itself
+    reads as ``key: value`` cannot be told apart from frontmatter here.
+    """
+    if not text.startswith("---\n"):
+        return text
+    end = text.find("\n---", 3)
+    if end == -1:
+        return text
+    rest = _FRONTMATTER_CLOSE_REST_RE.match(text, end + 4)
+    lines = text[4:end].split("\n")
+    if rest is None or not _FRONTMATTER_KEY_RE.match(lines[0]):
+        return text
+    body = text[rest.end() :]
+    indent = len(body) - len(body.lstrip())
+    if indent == len(body):
+        return text
+    # Leading blank lines go; the first line's own indentation stays.
+    body = body[body.rfind("\n", 0, indent) + 1 :]
+    description = next((line for line in lines if _FRONTMATTER_DESCRIPTION_RE.match(line)), None)
+    return body if description is None else f"{description}\n{body}"
+
+
 class StructuredResultParser(ResultParser):
     """Parse core's structured JSON format: ``{"results": [...]}``.
 
@@ -557,10 +594,17 @@ class StructuredResultParser(ResultParser):
     optional top-level ``score_scale`` / ``reranker`` keys (omitted when
     ``results`` is empty). Both are read with the same opportunistic
     contract as ``hints`` and stamped onto every parsed result.
+
+    ``skip_frontmatter`` applies ``skip_leading_frontmatter`` to each result's
+    content before it is cut to ``max_content_chars``.
     """
 
-    @staticmethod
-    def _from_data(data: Any, max_content_chars: int) -> tuple[list[RemoteSearchResult], list[str]]:
+    def __init__(self, *, skip_frontmatter: bool = False) -> None:
+        self._skip_frontmatter = skip_frontmatter
+
+    def _from_data(
+        self, data: Any, max_content_chars: int
+    ) -> tuple[list[RemoteSearchResult], list[str]]:
         if (
             not isinstance(data, dict)
             or "results" not in data
@@ -611,6 +655,10 @@ class StructuredResultParser(ResultParser):
                 score_scale=scale,
                 reranker=reranker,
             )
+            if self._skip_frontmatter:
+                # After construction, so that an item without an id keeps the
+                # surrogate of the text the core sent.
+                result.chunk.content = skip_leading_frontmatter(content)[:max_content_chars]
             if chunk_id:
                 result.chunk.id = chunk_id
             results.append(result)
@@ -635,10 +683,14 @@ class StructuredResultParser(ResultParser):
         return results, hints, True
 
 
-def get_parser(fmt: str = "compact") -> ResultParser:
-    """Return a ``ResultParser`` for the given format name."""
+def get_parser(fmt: str = "compact", *, skip_frontmatter: bool = False) -> ResultParser:
+    """Return a ``ResultParser`` for the given format name.
+
+    ``skip_frontmatter`` has no effect on the compact format: the core has
+    already clipped that text, and its surrogate ids are digests of it.
+    """
     if fmt == "structured":
-        return StructuredResultParser()
+        return StructuredResultParser(skip_frontmatter=skip_frontmatter)
     return CompactResultParser()
 
 
@@ -688,7 +740,11 @@ class McpClientSearchAdapter:
         self._config = config
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
-        self._parser = get_parser(getattr(config, "result_format", "compact"))
+        self._skip_frontmatter = getattr(config, "block_style", "full") == "compact"
+        self._parser = get_parser(
+            getattr(config, "result_format", "compact"),
+            skip_frontmatter=self._skip_frontmatter,
+        )
         self._capabilities = LtmCapabilities()
         self._runtime_profile: dict[str, Any] | None = None
         # Whether the connected core's mem_search schema advertises the
@@ -1991,8 +2047,9 @@ class McpClientSearchAdapter:
                     max_content_chars=self._config.result_content_max_chars,
                     context_window=context_window,
                 )
+            content_cap = self._config.result_content_max_chars
             entry = RemoteSearchResult(
-                item["content"][: self._config.result_content_max_chars],
+                item["content"][:content_cap],
                 safe_float(item.get("score"), 0.0),
                 source=item.get("source") or "unknown",
                 namespace=item.get("namespace") or "default",
@@ -2001,6 +2058,9 @@ class McpClientSearchAdapter:
                 reranker=reranker,
                 score_ceiling=bundle_ceiling,
             )
+            if self._skip_frontmatter:
+                # After construction, as in ``StructuredResultParser``.
+                entry.chunk.content = skip_leading_frontmatter(item["content"])[:content_cap]
             memory_id = item.get("id") or item.get("chunk_id")
             if isinstance(memory_id, str) and memory_id:
                 entry.chunk.id = memory_id

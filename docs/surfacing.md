@@ -313,11 +313,12 @@ With the default `block_style="full"`, each retrieved bullet whose id can be sho
 
 ### Block style
 
-`block_style` chooses how much the block carries besides the memory previews. It is separate from `result_format`, which is the format STM asks the core for. `full` (default) is the block shown above. `compact` keeps the header, the untrusted-data line, the `_surfacing_id` line, the relevance bucket and the previews, and differs in three places:
+`block_style` chooses how much the block carries besides the memory previews. It is separate from `result_format`, which is the format STM asks the core for. `full` (default) is the block shown above. `compact` keeps the header, the untrusted-data line, the `_surfacing_id` line, the relevance bucket and the previews, and differs in four places:
 
 - **Rating lines.** One line with a copyable `stm_surfacing_feedback` call replaces the list of ratings and the per-memory example. The other ratings are in the description of the `stm_surfacing_feedback` tool.
 - **Memory ids.** Bullets carry no id, so a block with a rating handle can be rated as a whole and shows no id to rate one memory with. Where an event row is written, it still lists the delivered ids, and `stm_surfacing_feedback` still accepts a per-memory rating from a caller that knows one.
 - **Namespace badges.** A retrieved memory's badge is left off when the call's [repository scope](#scoping-by-repository-and-namespace) searched that namespace. Any other badge that `full` would show is kept and written `[ns:<namespace>]`, so that it cannot be read as a relevance bucket. A call with no repository scope keeps them all: a proxied MCP call, a call with a pinned namespace, one with `project_scope_from_cwd` off, or one from a repository none of whose worktrees has a Claude Code project directory. Pinned Context bullets are rendered as in `full`.
+- **Frontmatter.** A retrieved memory that opens with a YAML frontmatter block is previewed from its `description:` line, copied as written, followed by its body; the other keys are left out. Without that line the preview starts at the body. A long description can still fill the preview on its own. The text is left as it is when the block is not closed within the memory, when the first later line that starts with `---` has anything but spaces or tabs after it (such as `----`), when no body follows it, or when its first line is not a plain `key:` (ASCII, unquoted). This is a line check, not a YAML parser: a `description:` continued on later lines keeps only its first line, and a block with CRLF line endings is not recognized. STM sees only the memory's text, so a section between two `---` rules whose first line reads like `key: value` is treated as frontmatter too. Pinned Context, the neighbouring chunks of a context window and results fetched with `result_format="compact"` are not changed.
 
 ```
 <surfaced-memories>
@@ -335,7 +336,7 @@ The bullets are usually shorter, so under a tight `max_injection_chars` `compact
 
 Like the other surfacing settings except `use_daemon`, `block_style` is part of the hook daemon's config fingerprint: a hook and a daemon set to different styles do not reach each other, so every host that should share one daemon needs the same value.
 
-A [holdout](#holdout-opt-in) trial compares calls rendered in one style. Its extractor reads the same event id, header digest and preview text from either style, but the rest of what the agent sees differs, so keep the style fixed while a trial is collecting.
+A [holdout](#holdout-opt-in) trial compares calls rendered in one style. Its extractor reads the event id, header digest and preview text from either style, but what the agent sees differs, including the preview of a memory that opens with frontmatter, so keep the style fixed while a trial is collecting.
 
 The injection mode is configurable: `append` (default), `prepend`, or `section`. `prepend` is skipped on the progressive-delivery path because it would shift character offsets and break `stm_proxy_read_more` — the skip is counted as `progressive_mode_conflict` in `stm_admin(action="surfacing_stats")`.
 
@@ -358,7 +359,7 @@ When the upstream text block carries `annotations` (such as `audience` or `prior
 | `max_surfacings_per_minute` | `15` | Global rate limit |
 | `injection_mode` | `append` | Where to inject: `prepend`, `append`, `section`. `prepend` is skipped on the progressive-delivery path (would break `stm_proxy_read_more` offsets) — counted as `progressive_mode_conflict` in `stm_admin(action="surfacing_stats")`. |
 | `section_header` | `## Relevant Memories` | Header text for injected section |
-| `block_style` | `full` | How much the injected block carries besides the memory previews: `full` or `compact`. See [Block style](#block-style). |
+| `block_style` | `full` | How much the injected block carries besides the memory previews, and whether a preview skips YAML frontmatter: `full` or `compact`. See [Block style](#block-style). |
 | `default_namespace` | `null` | Restrict search to a specific namespace |
 | `exclude_namespaces` | `["claude-plans", "codex"]` | fnmatch patterns over a result's namespace; matches are never injected, on any call. Pinned Context is exempt. `[]` injects everything again. See [Scoping by repository and namespace](#scoping-by-repository-and-namespace). |
 | `project_scope_from_cwd` | `true` | On a native-tool hook call that carries `cwd`, search only the current repository's namespaces. A pinned namespace wins. See [Scoping by repository and namespace](#scoping-by-repository-and-namespace). |

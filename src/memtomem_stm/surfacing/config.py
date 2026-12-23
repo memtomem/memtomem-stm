@@ -161,7 +161,7 @@ class SurfacingConfig(BaseModel):
 
     ``compact`` keeps the header, the untrusted-data line, the
     ``_surfacing_id`` line, the relevance bucket and the previews, and changes
-    three things. The rating lines become one copyable
+    four things. The rating lines become one copyable
     ``stm_surfacing_feedback`` call. Bullets carry no memory id, so a block
     with a rating handle can be rated as a whole and shows no id to rate one
     memory with. A retrieved bullet's namespace
@@ -169,7 +169,10 @@ class SurfacingConfig(BaseModel):
     namespace (``project_scope_from_cwd``). Any other badge that ``full``
     would show is kept and written ``[ns:<namespace>]``, so that it cannot be
     read as a relevance bucket; a call without a repository scope keeps them
-    all. Pinned Context bullets render as in ``full``.
+    all. A retrieved memory that opens with a closed YAML frontmatter block is
+    previewed from its ``description:`` line, if it has one, and then its
+    body (``skip_leading_frontmatter`` in ``mcp_client.py``; not under
+    ``result_format="compact"``). Pinned Context bullets render as in ``full``.
 
     Under a tight ``max_injection_chars`` the shorter bullets can keep a
     memory that ``full`` would have dropped, so the two styles can deliver
