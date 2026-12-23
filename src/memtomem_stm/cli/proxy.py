@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
@@ -30,7 +31,7 @@ from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard
+from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import click
@@ -347,6 +348,10 @@ _SETUP_CODEX_EXTRAS: ContextVar[list[str] | None] = ContextVar("setup_codex_extr
 _SETUP_CONFIG_UNREADABLE: ContextVar[str | None] = ContextVar(
     "setup_config_unreadable", default=None
 )
+# What failed upstreams wrote to stderr while a ``--json`` setup command probed
+# them. The decorator prints it itself, because its replay of the captured
+# stderr is for successful runs only. ``None`` outside such a command.
+_SETUP_PROBE_STDERR: ContextVar[list[str] | None] = ContextVar("setup_probe_stderr", default=None)
 
 
 def _setup_json_result(action: str):  # noqa: ANN201
@@ -357,6 +362,7 @@ def _setup_json_result(action: str):  # noqa: ANN201
         def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
             as_json = bool(kwargs.pop("as_json", False))
             _SETUP_JSON_MODE.set(as_json)
+            _SETUP_PROBE_STDERR.set(None)
             if not as_json:
                 return fn(*args, **kwargs)
 
@@ -364,6 +370,8 @@ def _setup_json_result(action: str):  # noqa: ANN201
             _SETUP_PLUGIN_BYPASS.set(None)
             _SETUP_CODEX_EXTRAS.set(None)
             _SETUP_CONFIG_UNREADABLE.set(None)
+            probe_stderr: list[str] = []
+            _SETUP_PROBE_STDERR.set(probe_stderr)
             out = io.StringIO()
             err = io.StringIO()
             exit_code = 0
@@ -400,6 +408,10 @@ def _setup_json_result(action: str):  # noqa: ANN201
                     if isinstance(exc, ConfigWriteError):
                         write_failure = exc
                     click.echo(exc.format_message(), err=True)
+
+            _SETUP_PROBE_STDERR.set(None)
+            for line in probe_stderr:
+                click.echo(line, err=True)
 
             # Post-failure inspection must not fail itself: ``resolve()`` reads
             # the cwd and ``exists()`` raises on a directory without traversal
@@ -11206,7 +11218,46 @@ def _raw_description_override(entry: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+_PROBE_STDERR_LINES = 20
+_PROBE_STDERR_LINE_CHARS = 500
+_PROBE_STDERR_MAX_BYTES = 1 << 20
+
+
+def _probe_stderr_tail(errlog: IO[bytes], cfg: dict[str, Any]) -> tuple[str, ...]:
+    """The last lines of *errlog*, scrubbed like a probe error.
+
+    Unlike that error this is the upstream's own text, so only the values STM
+    configured for it can be recognized, and only where it repeats them whole.
+    The text is scrubbed before anything is cut from it: part of a secret would
+    not be recognized.
+    """
+    errlog.seek(0)
+    data = errlog.read(_PROBE_STDERR_MAX_BYTES + 1)
+    if len(data) > _PROBE_STDERR_MAX_BYTES:
+        return (f"(more than {_PROBE_STDERR_MAX_BYTES} bytes on stderr; not shown)",)
+    text = _sanitize_probe_error(data.decode("utf-8", "replace"), cfg)
+    lines = [line.strip()[:_PROBE_STDERR_LINE_CHARS] for line in text.splitlines() if line.strip()]
+    return tuple(lines[-_PROBE_STDERR_LINES:])
+
+
 async def _probe_one(cfg: dict[str, Any], timeout: float) -> StagedProbeResult:
+    """:func:`_probe_upstream` with a stdio upstream's stderr kept off the terminal.
+
+    A server's banner would otherwise land in the middle of the caller's
+    report. A failed probe returns the end of it, which often names the cause.
+    """
+    if str(cfg.get("transport", "stdio")) != "stdio":
+        return await _probe_upstream(cfg, timeout, None)
+    with tempfile.TemporaryFile() as errlog:
+        result = await _probe_upstream(cfg, timeout, errlog)
+        if result.connected:
+            return result
+        return replace(result, stderr_tail=_probe_stderr_tail(errlog, cfg))
+
+
+async def _probe_upstream(
+    cfg: dict[str, Any], timeout: float, errlog: IO[bytes] | None
+) -> StagedProbeResult:
     """Probe a single upstream server: connect, initialize, list tools.
 
     *timeout* is an **end-to-end** budget shared across transport connect +
@@ -11258,7 +11309,9 @@ async def _probe_one(cfg: dict[str, Any], timeout: float) -> StagedProbeResult:
                     args=cfg.get("args", []),
                     env=cfg.get("env"),
                     cwd=cfg.get("cwd"),
-                )
+                ),
+                # Only its descriptor is used (see ``_ltm_mcp_status``).
+                errlog=cast(TextIO, errlog),
             )
         elif transport == "sse":
             sdk_timeout = remaining()
@@ -12981,6 +13034,14 @@ async def _probe_servers(servers: dict[str, Any], timeout: float) -> dict[str, S
     with _silenced_mcp_sdk_logs():
         tasks = [_safe_probe(n, c) for n, c in servers.items()]
         pairs = await asyncio.gather(*tasks)
+    held = _SETUP_PROBE_STDERR.get()
+    for name, result in pairs:
+        for line in result.stderr_tail:
+            shown = f"[{_disp(name)}] {_disp(line)}"
+            if held is None:
+                click.echo(shown, err=True)
+            else:
+                held.append(shown)
     return dict(pairs)
 
 

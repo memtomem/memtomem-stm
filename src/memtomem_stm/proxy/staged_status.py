@@ -89,6 +89,10 @@ class StagedProbeResult:
     #: Names whose schemas contain removable descriptions/examples. No raw
     #: metadata is retained; the global/per-server strip flags are applied by doctor.
     schema_description_tools: tuple[str, ...] = ()
+    #: Last lines a stdio upstream wrote to stderr, set only on a failed probe
+    #: and already scrubbed of configured secrets. Printed to stderr, so it is
+    #: absent from ``as_dict()``.
+    stderr_tail: tuple[str, ...] = ()
 
     @property
     def nonconforming_note(self) -> str:

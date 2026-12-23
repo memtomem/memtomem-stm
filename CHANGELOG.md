@@ -115,6 +115,15 @@ changes inline only. See the deprecation policy in
   `--json` gains `ltm_command_missing`, true only when no daemon answers and
   the command is missing, and `mms health` escapes control characters in the
   LTM error (#1828).
+- `mms doctor`, `mms health`, `mms init` and `mms add`, when they probe an
+  upstream, keep a stdio server's stderr out of their output. A server's
+  startup banner or an npm notice used to print before or inside the report.
+  **Behavior change**: nothing is shown for a server that answers. For one that
+  fails, its last 20 non-blank stderr lines, each cut to 500 characters, are
+  printed to stderr after the probe, prefixed with `[<server>]` and with
+  control characters escaped; above 1 MiB only a note is printed. Redaction
+  of the secrets configured for that server is best effort. Before, all of it
+  was passed through as written (#1829).
 
 ## [0.8.3] — 2026-12-19
 
