@@ -143,6 +143,19 @@ changes inline only. See the deprecation policy in
 - Redaction of configured values in error text replaces values that overlap
   each other as one span. **Behavior change**: such a span shows a single
   `<REDACTED>` (#1830).
+- A memory block rendered again after a failed surfacing-event write lists
+  only the memories the first render delivered. The second render leaves the
+  rating lines out, and under a tight `max_injection_chars` the room that
+  freed let it list memories the first render had cut. Those reached the
+  agent without a session dedup claim, a `seen_memories` row or a place in
+  the webhook payload, so the same session could be shown them again. It
+  takes a failed event write and a block that holds more memories without
+  the rating lines than with them. **Behavior change**: in that case the
+  response carries the memories the first render delivered, fewer than
+  before, and `... (memory block truncated)` stays the last line of the
+  memory block, with no `**Working Memory:**` line after a memory that was
+  cut. A block that held every memory and lost only `**Working Memory:**`
+  lines can still show more of those the second time (#1835, issue #1825).
 
 ## [0.8.3] — 2026-12-19
 
