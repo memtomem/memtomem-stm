@@ -3,9 +3,12 @@ string sanitizer (⑧).
 
 Pins the three normalized substitution rules from the ratified plan: empty
 values are dropped (a naive ``replace("", …)`` poisons the whole message),
-duplicate values apply once, and longer values substitute before shorter
-ones (short-first would leak the longer secret's suffix).
+duplicate values apply once, and overlapping matches are replaced as one span.
 """
+
+import itertools
+
+import pytest
 
 from memtomem_stm.utils.redact import sanitize_secrets
 
@@ -34,6 +37,46 @@ class TestSanitizeSecrets:
         out = sanitize_secrets("secret=abcdef", ["abc", "abcdef"])
         assert out == "secret=<REDACTED>"
         assert "def" not in out
+
+    @pytest.mark.parametrize(
+        ("text", "values", "expected"),
+        [
+            pytest.param("x abcdefghi y", ["abcdef", "defghi"], "x <REDACTED> y", id="partial"),
+            pytest.param("x abcdefgh y", ["abc", "bcdefgh"], "x <REDACTED> y", id="short-first"),
+            pytest.param("x abcdefg y", ["abc", "cde", "efg"], "x <REDACTED> y", id="chain"),
+            pytest.param("x abcdef y", ["abcdef", "cd"], "x <REDACTED> y", id="nested-inside"),
+            pytest.param(
+                "x abcdefghi y", ["abcdef", "bc", "efghi"], "x <REDACTED> y", id="nested-then-chain"
+            ),
+            pytest.param("x abcab y abcabcab", ["abcab"], "x <REDACTED> y <REDACTED>", id="self"),
+            pytest.param("x abcd y", ["ab", "cd"], "x <REDACTED><REDACTED> y", id="touching"),
+        ],
+    )
+    def test_overlapping_matches_become_one_span(
+        self, text: str, values: list[str], expected: str
+    ) -> None:
+        assert sanitize_secrets(text, values) == expected
+        assert sanitize_secrets(text, reversed(values)) == expected
+
+    def test_every_character_of_every_match_is_replaced(self) -> None:
+        # All texts up to 6 characters over a two-letter alphabet, against
+        # pairs of values, compared with marking each match character by
+        # character. The placeholder is outside the alphabet.
+        values = ["".join(v) for n in (1, 2, 3) for v in itertools.product("ab", repeat=n)]
+        for n in range(1, 7):
+            for chars in itertools.product("ab", repeat=n):
+                text = "".join(chars)
+                for pair in itertools.combinations(values, 2):
+                    covered = {
+                        i
+                        for v in pair
+                        for start in range(n)
+                        if text.startswith(v, start)
+                        for i in range(start, start + len(v))
+                    }
+                    kept = "".join(c for i, c in enumerate(text) if i not in covered)
+                    out = sanitize_secrets(text, pair, placeholder="#")
+                    assert out.replace("#", "") == kept, (text, pair, out)
 
     def test_duplicate_values_apply_once(self) -> None:
         out = sanitize_secrets("v=xyz", ["xyz", "xyz"])
