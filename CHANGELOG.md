@@ -85,6 +85,21 @@ changes inline only. See the deprecation policy in
   In the `mcp` summary it is all zeros instead of `null` right away, whenever
   the all-time totals are available. The MCP lines are still left out.
 
+### Fixed
+
+- `mms doctor` and `mms health` name a missing LTM command on the shared-daemon
+  route. On an install without memtomem, doctor's `ltm server` row said only
+  that the shared daemon was not reachable and advised `mms daemon status`,
+  which printed `stopped`. **Behavior change**: when no daemon answers and the
+  configured stdio command (default `memtomem-server`) is not on `PATH`, the
+  error starts with `<command> not on PATH`, and doctor's next action is to
+  install memtomem, or to correct the setting when it names another command. A
+  running daemon keeps its diagnosis and advice; if its LTM is cold, the error
+  adds that the command is not on `PATH` here. The daemon-route status block in
+  `--json` gains `ltm_command_missing`, true only when no daemon answers and
+  the command is missing, and `mms health` escapes control characters in the
+  LTM error.
+
 ## [0.8.3] — 2026-12-19
 
 ### Upgrade notes

@@ -759,6 +759,7 @@ def test_ltm_daemon_state_outside_the_known_set_is_not_echoed(monkeypatch):
 
     config = STMConfig()
     config.surfacing.enabled = True
+    config.surfacing.ltm_mcp_command = sys.executable  # found, whatever PATH holds
     config.surfacing.ltm_mcp_url = "http://h.test/mcp?token=cnryDaemonQuery"
 
     def status_with(state: object) -> dict[str, Any]:
@@ -1430,6 +1431,7 @@ def test_an_unusable_discovery_key_reads_as_an_unreachable_daemon(tmp_path, monk
     from memtomem_stm.cli import proxy as proxy_mod
 
     monkeypatch.setenv("MEMTOMEM_STM_SURFACING__ENABLED", "true")
+    monkeypatch.setenv("MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND", sys.executable)
     monkeypatch.setenv("MEMTOMEM_STM_SURFACING__USE_DAEMON", "true")
     config = tmp_path / "stm_proxy.json"
     config.write_text(json.dumps({"upstream_servers": {}}))
