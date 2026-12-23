@@ -77,29 +77,45 @@ def sanitize_secrets(
 
     - **Empty values are dropped** — a naive ``text.replace("", ph)`` would
       interleave the placeholder between every character of the message.
-    - **Duplicate values are deduplicated** — each distinct value is
-      substituted once.
-    - **Longer values are matched first** — if ``"abc"`` were matched
-      before ``"abcdef"``, the leftover ``"def"`` suffix of the longer
-      secret would leak. Ties break lexicographically for determinism.
+    - **Duplicate values are ignored** — repeating a value in
+      *secret_values* changes nothing.
+    - **Overlapping matches are replaced as one span** — every position is
+      tried, including inside an earlier match, so every character covered by
+      any value is replaced. This includes a value that overlaps itself.
+      Matches that only touch keep a placeholder each.
 
     Replacement is a **single regex pass over the original text**, not
     sequential ``str.replace`` calls: sequential passes let a later, shorter
     secret rewrite a placeholder a previous pass just inserted (e.g. a
     secret ``"RED"`` corrupting the ``"<REDACTED>"`` already written), which
     both mangles the message and can re-expose fragments. A single pass
-    consumes each matched span once and never re-scans inserted text.
+    never re-scans inserted text.
     """
     if not text:
         return text
-    values = sorted({v for v in secret_values if v}, key=lambda v: (-len(v), v))
+    values = sorted({v for v in secret_values if v}, key=len, reverse=True)
     if not values:
         return text
-    # Ordered alternation: at any position Python's regex engine tries the
-    # alternatives left-to-right, so longest-first ordering makes the longest
-    # matching secret win, matching the rule above.
-    pattern = re.compile("|".join(re.escape(v) for v in values))
-    return pattern.sub(lambda _m: placeholder, text)
+    # The lookahead consumes nothing, so the scan tries every start position.
+    # Alternatives are tried left to right, so longest-first ordering captures
+    # the longest value at each start, which covers any shorter one there.
+    # Slow when a long value starts with a long repetitive run and *text*
+    # repeats it too. The values are the user's own configuration.
+    pattern = re.compile("(?=(" + "|".join(re.escape(v) for v in values) + "))")
+    spans: list[tuple[int, int]] = []
+    for match in pattern.finditer(text):
+        start, end = match.span(1)
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    out: list[str] = []
+    pos = 0
+    for start, end in spans:
+        out += (text[pos:start], placeholder)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def root_cause_exc(exc: BaseException) -> BaseException:
