@@ -124,6 +124,9 @@ changes inline only. See the deprecation policy in
   control characters escaped; above 1 MiB only a note is printed. Redaction
   of the secrets configured for that server is best effort. Before, all of it
   was passed through as written (#1829).
+- Redaction of configured values in error text replaces values that overlap
+  each other as one span. **Behavior change**: such a span shows a single
+  `<REDACTED>`.
 
 ## [0.8.3] — 2026-12-19
 
