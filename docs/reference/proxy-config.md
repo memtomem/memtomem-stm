@@ -225,9 +225,11 @@ exceed this cap and by how much (the cut itself can remove more, since it
 retreats to a boundary), the smallest cap that would carry every description and
 its required hints whole, whether each hint fits today, and which configured
 limit binds. Raising one STM budget cannot widen a lower server, global or host
-limit. It reads the config file, so it describes what the next start would
-advertise rather than what a running proxy holds; it does not measure any cap
-the client's host applies afterwards.
+limit. It reads the effective configuration (the file with environment
+overrides applied), so it describes what the next start would advertise rather
+than what a running proxy holds; it does not measure any cap the client's host
+applies afterwards. A row with nothing to change is short: the verdict, the
+`min(server, global[, host])` levels, and that scope in one clause.
 
 The `proxy_stats` and `proxy_health` actions of `stm_admin` report counts, and the `mms` commands
 report configuration and health — tool names among it, but never the advertised

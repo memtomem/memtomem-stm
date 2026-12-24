@@ -17975,6 +17975,12 @@ class TestDoctor:
         assert check is not None
         assert check["status"] == "PASS"
         assert check["next_action"] is None
+        # A PASS is the verdict, the levels and one clause of scope.
+        assert check["detail"] == (
+            "all 1 assessed descriptions fit whole (longest 300 chars); "
+            "cap 4000 = min(server 4000 (default), global 4000 (default)); "
+            "as of the next start; exposure filtering and any host-side cut are not measured"
+        )
         payload = json.loads(result.output)
         assert set(payload["servers"]["fake"]) == {
             "connected",
