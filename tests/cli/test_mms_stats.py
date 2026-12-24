@@ -647,7 +647,7 @@ class TestStatsHookByHost:
         # Last, whatever its volume.
         first = lines.index("    claude calls: 1  chars: 20,000 -> 16,000  (saved 20.0%)")
         assert lines[first + 1 : first + 3] == [
-            "      status: not recorded 1",
+            "      status: not recorded 1 (20,000 chars)",
             "    (host not recorded) calls: 1  chars: 90,000 -> 90,000  (saved 0.0%)",
         ]
         data = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
@@ -845,7 +845,8 @@ class TestStatsHookStatus:
         lines = result.output.splitlines()
         claude = lines.index("      claude calls: 5  chars: 25,800 -> 15,800  (saved 38.8%)")
         assert lines[claude + 1] == (
-            "        status: below_threshold 2, compressed 1, ineligible_tool 1, not recorded 1"
+            "        status: below_threshold 2 (1,500 chars), compressed 1 (20,000 chars), "
+            "ineligible_tool 1 (4,000 chars), not recorded 1 (300 chars)"
         )
         # The "measured only" note already explains a host that cannot replace.
         codex = lines.index(
@@ -873,6 +874,7 @@ class TestStatsHookStatus:
                         {"status": None, "calls": 1, "original_chars": 300},
                     ],
                     "status_not_kept_calls": None,
+                    "status_not_kept_chars": None,
                 },
                 {
                     "host": "codex",
@@ -880,6 +882,7 @@ class TestStatsHookStatus:
                         {"status": "unsupported_host", "calls": 2, "original_chars": 60_000}
                     ],
                     "status_not_kept_calls": None,
+                    "status_not_kept_chars": None,
                 },
             ],
         }
@@ -907,7 +910,10 @@ class TestStatsHookStatus:
 
         lines = runner.invoke(cli, ["stats"]).output.splitlines()
 
-        assert f"{indent}status: retention_guard 2, compressed 1" in lines
+        assert (
+            f"{indent}status: retention_guard 2 (60,000 chars), compressed 1 (20,000 chars)"
+            in lines
+        )
         assert not any("claude calls:" in line for line in lines)
 
     def test_a_known_host_with_no_recorded_status_says_so(self, runner, tmp_path, monkeypatch):
@@ -919,13 +925,14 @@ class TestStatsHookStatus:
         result = runner.invoke(cli, ["stats"])
 
         assert result.exit_code == 0, result.output
-        assert "    status: not recorded 1" in result.output.splitlines()
+        assert "    status: not recorded 1 (300 chars)" in result.output.splitlines()
         data = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
         assert data["hook_status"]["by_host"] == [
             {
                 "host": "claude",
                 "statuses": [{"status": None, "calls": 1, "original_chars": 300}],
                 "status_not_kept_calls": None,
+                "status_not_kept_chars": None,
             }
         ]
 
@@ -945,7 +952,7 @@ class TestStatsHookStatus:
 
         unrecorded = next(i for i, line in enumerate(lines) if "(host not recorded)" in line)
         assert not lines[unrecorded + 1].lstrip().startswith("status:")
-        assert "      status: compressed 1" in lines
+        assert "      status: compressed 1 (20,000 chars)" in lines
 
     def test_order_is_by_calls_with_not_recorded_last_and_ties_by_name(
         self, runner, tmp_path, monkeypatch
@@ -984,7 +991,7 @@ class TestStatsHookStatus:
         def _write_after_first_read(*args, **kwargs):
             result = real(*args, **kwargs)
             if not reads:
-                _seed_hook_statuses(db, [("builtin:claude", "Bash", 20_000, "compressed")])
+                _seed_hook_statuses(db, [("builtin:claude", "Bash", 7_000, "compressed")])
             reads.append(kwargs.get("source"))
             return result
 
@@ -994,7 +1001,7 @@ class TestStatsHookStatus:
 
         assert reads[0] is None  # the aggregate was read first, then the row landed
         assert "  calls: 1  (errors: 0)" in lines
-        assert "    status: compressed 1" in lines
+        assert "    status: compressed 1 (20,000 chars)" in lines
 
     def test_host_ties_do_not_depend_on_the_row_order(self):
         # SQLite happens to return groups sorted; the order must not rely on it.
@@ -1019,21 +1026,33 @@ class TestStatsHookStatus:
     def test_status_not_kept_comes_last_whatever_its_count(self):
         from memtomem_stm.cli.proxy import _hook_status, _hook_status_line
 
-        def row(status, calls, not_kept=False):
+        def row(status, calls, chars, not_kept=False):
             return {
                 "server": "builtin:claude",
                 "status": status,
                 "not_kept": not_kept,
                 "calls": calls,
-                "original_chars": calls,
+                "original_chars": chars,
             }
 
         value = {
             "scope": "all_time",
-            "rows": [row(None, 9, not_kept=True), row(None, 2), row("compressed", 1)],
+            "rows": [
+                row(None, 9, 900, not_kept=True),
+                row(None, 2, 50),
+                row("compressed", 1, 20_000),
+                # A second not-kept group for the host adds to the first.
+                row(None, 3, 60, not_kept=True),
+            ],
         }
-        lines = _hook_status_line(_hook_status(value), "claude", "  ", True)
-        assert lines == ["  status: compressed 1, not recorded 2, status not kept 9"]
+        grouped = _hook_status(value)
+        assert grouped["by_host"][0]["status_not_kept_calls"] == 12
+        assert grouped["by_host"][0]["status_not_kept_chars"] == 960
+        lines = _hook_status_line(grouped, "claude", "  ", True)
+        assert lines == [
+            "  status: compressed 1 (20,000 chars), not recorded 2 (50 chars), "
+            "status not kept 12 (960 chars)"
+        ]
 
     def test_json_status_for_unreadable_and_pre_source_stores(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
@@ -1061,6 +1080,48 @@ class TestStatsHookStatus:
         legacy = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
         assert legacy["hook_status"] == {"scope": "retained", "by_host": []}
 
+    def test_a_store_without_the_status_column_counts_its_chars_as_not_recorded(
+        self, runner, tmp_path, monkeypatch
+    ):
+        """``source`` is there, the status column is not: every hook row reads as
+        ``not recorded``, with its chars, in text and JSON."""
+        set_home(monkeypatch, tmp_path)
+        db = tmp_path / ".memtomem" / "proxy_metrics.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        raw = sqlite3.connect(str(db))
+        try:
+            raw.execute(
+                "CREATE TABLE proxy_metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "server TEXT, tool TEXT, original_chars INTEGER, compressed_chars INTEGER, "
+                "cleaned_chars INTEGER DEFAULT 0, created_at REAL, "
+                "source TEXT NOT NULL DEFAULT 'mcp')"
+            )
+            raw.executemany(
+                "INSERT INTO proxy_metrics (server, tool, original_chars, compressed_chars, "
+                "created_at, source) VALUES ('builtin:claude', 'Bash', ?, ?, 0, 'hook')",
+                [(100, 100), (250, 250)],
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+        result = runner.invoke(cli, ["stats"])
+
+        assert result.exit_code == 0, result.output
+        assert "    status: not recorded 2 (350 chars)" in result.output.splitlines()
+        data = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
+        assert data["hook_status"] == {
+            "scope": "retained",
+            "by_host": [
+                {
+                    "host": "claude",
+                    "statuses": [{"status": None, "calls": 2, "original_chars": 350}],
+                    "status_not_kept_calls": None,
+                    "status_not_kept_chars": None,
+                }
+            ],
+        }
+
     def test_a_stored_value_outside_the_set_prints_as_other(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
         db = tmp_path / ".memtomem" / "proxy_metrics.db"
@@ -1080,7 +1141,10 @@ class TestStatsHookStatus:
 
         assert result.exit_code == 0, result.output
         assert "\x1b" not in result.output and "31mred" not in result.output
-        assert "    status: compressed 1, other 1" in result.output.splitlines()
+        assert (
+            "    status: compressed 1 (20,000 chars), other 1 (10 chars)"
+            in result.output.splitlines()
+        )
 
     def test_all_time_keeps_the_status_of_trimmed_rows(self, runner, tmp_path, monkeypatch):
         set_home(monkeypatch, tmp_path)
@@ -1115,6 +1179,7 @@ class TestStatsHookStatus:
                         {"status": "compressed", "calls": 1, "original_chars": 20_000},
                     ],
                     "status_not_kept_calls": 0,
+                    "status_not_kept_chars": 0,
                 },
                 {
                     "host": "codex",
@@ -1122,6 +1187,7 @@ class TestStatsHookStatus:
                         {"status": "unsupported_host", "calls": 1, "original_chars": 30_000}
                     ],
                     "status_not_kept_calls": 0,
+                    "status_not_kept_chars": 0,
                 },
                 {
                     "host": "kimi",
@@ -1129,11 +1195,12 @@ class TestStatsHookStatus:
                         {"status": "unsupported_host", "calls": 1, "original_chars": 7_000}
                     ],
                     "status_not_kept_calls": 0,
+                    "status_not_kept_chars": 0,
                 },
             ],
         }
         lines = runner.invoke(cli, ["stats", "--all-time"]).output.splitlines()
-        assert "      status: below_threshold 1, compressed 1" in lines
+        assert "      status: below_threshold 1 (900 chars), compressed 1 (20,000 chars)" in lines
 
     def test_all_time_labels_the_status_line_only_without_the_status_rollup(
         self, runner, tmp_path, monkeypatch
@@ -1143,7 +1210,7 @@ class TestStatsHookStatus:
         _seed_hook_statuses(db, [("builtin:claude", "Bash", 20_000, "compressed")])
 
         lines = runner.invoke(cli, ["stats", "--all-time"]).output.splitlines()
-        assert "    status: compressed 1" in lines
+        assert "    status: compressed 1 (20,000 chars)" in lines
 
         # A DB an earlier build last stamped has the daily rollup only.
         raw = sqlite3.connect(str(db))
@@ -1155,10 +1222,11 @@ class TestStatsHookStatus:
         finally:
             raw.close()
         lines = runner.invoke(cli, ["stats", "--all-time"]).output.splitlines()
-        assert "    status: compressed 1  (retained rows)" in lines
+        assert "    status: compressed 1 (20,000 chars)  (retained rows)" in lines
         data = json.loads(runner.invoke(cli, ["stats", "--json", "--all-time"]).output)
         assert data["hook_status"]["scope"] == "retained"
         assert data["hook_status"]["by_host"][0]["status_not_kept_calls"] is None
+        assert data["hook_status"]["by_host"][0]["status_not_kept_chars"] is None
 
     def test_all_time_counts_calls_trimmed_without_their_status(
         self, runner, tmp_path, monkeypatch
@@ -1190,14 +1258,20 @@ class TestStatsHookStatus:
 
         lines = runner.invoke(cli, ["stats", "--all-time"]).output.splitlines()
 
-        assert "      status: below_threshold 2, status not kept 1" in lines
+        assert (
+            "      status: below_threshold 2 (1,700 chars), status not kept 1 (20,000 chars)"
+            in lines
+        )
         # The unrecorded host has nothing but a trimmed call without a status:
         # that is still worth a line, since it explains part of the total.
         unrecorded = next(i for i, line in enumerate(lines) if "(host not recorded)" in line)
-        assert lines[unrecorded + 1] == "      status: status not kept 1"
+        assert lines[unrecorded + 1] == "      status: status not kept 1 (500 chars)"
         data = json.loads(runner.invoke(cli, ["stats", "--json", "--all-time"]).output)
-        not_kept = {e["host"]: e["status_not_kept_calls"] for e in data["hook_status"]["by_host"]}
-        assert not_kept == {"claude": 1, None: 1}
+        not_kept = {
+            e["host"]: (e["status_not_kept_calls"], e["status_not_kept_chars"])
+            for e in data["hook_status"]["by_host"]
+        }
+        assert not_kept == {"claude": (1, 20_000), None: (1, 500)}
 
     @pytest.mark.parametrize(
         ("argv", "expected"),
@@ -1212,6 +1286,7 @@ class TestStatsHookStatus:
                             {"status": "ineligible_tool", "calls": 1, "original_chars": 4_000}
                         ],
                         "status_not_kept_calls": None,
+                        "status_not_kept_chars": None,
                     }
                 ],
             ),

@@ -1305,7 +1305,8 @@ def test_cli_md_stats_documents_the_hook_status_scope() -> None:
     assert '"scope": "retained"' in section
     assert "`scope` is `all_time` when the trimmed rows are counted too" in section
     assert '"status_not_kept_calls"' in section
-    assert "`status not kept N`" in section
+    assert '"status_not_kept_chars"' in section
+    assert "`status not kept N (M chars)`" in section
     assert (
         "BEGIN IMMEDIATE; DELETE FROM proxy_metrics; DELETE FROM proxy_metrics_daily; COMMIT;"
     ) in section
