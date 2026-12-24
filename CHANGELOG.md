@@ -124,10 +124,12 @@ changes inline only. See the deprecation policy in
   and a gateway that took 5 seconds or more to start ran out the lookup's
   wait and read as unregistered. **Behavior change**: when nothing answers to
   `memtomem-stm`, the row asks for `mms` and passes with
-  `(a server named 'mms')` after the host; the lookups wait as long as
-  `--timeout` (at least 5 seconds); a lookup that still gets no answer is a
-  WARN naming the command to run by hand, not `mms register`; and the
-  not-detected detail now names both names.
+  `(a server named 'mms')` after the host; each lookup may run for
+  `--timeout` seconds (at least 5); when no registration is found and a
+  lookup timed out or could not be run, the WARN says the registration could
+  not be determined and names that lookup as the next step, not
+  `mms register`; the not-detected detail names both names; and a
+  `.mcp.json` key whose entry is not an object no longer counts.
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the

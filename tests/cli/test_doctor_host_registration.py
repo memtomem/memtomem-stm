@@ -31,6 +31,21 @@ _NOT_DETECTED = (
     "not detected in Codex, Claude Code, or .mcp.json under the name 'memtomem-stm' or 'mms'"
 )
 _TIMEOUT = "timeout"
+_SLOW_START = (
+    "; `claude mcp get` starts a registered server before it answers, so a slow start can "
+    "run out the wait"
+)
+
+# The suite stubs these lookups everywhere else (tests/conftest.py).
+pytestmark = pytest.mark.real_host_lookup
+
+
+def _undetermined(*commands: str, seconds: int = 10) -> str:
+    listed = ", ".join(f"`{command}`" for command in commands)
+    return (
+        f"could not be determined: no answer from {listed} "
+        f"(it timed out after {seconds}s or could not be run)"
+    )
 
 
 class _Hosts:
@@ -159,8 +174,15 @@ def test_no_host_cli_installed_warns_without_a_lookup(config, monkeypatch):
     [
         ({"memtomem-stm": {"command": "memtomem-stm"}}, "PASS", "project .mcp.json"),
         ({"mms": {"command": "mms"}}, "PASS", "project .mcp.json" + _ALIAS_NOTE),
-        # An alias key with no entry behind it is not a registration.
+        # A key with no entry behind it is not a registration, under either name.
         ({"mms": None}, "WARN", _NOT_DETECTED),
+        ({"memtomem-stm": None}, "WARN", _NOT_DETECTED),
+        # ...and does not stop the search for one that has.
+        (
+            {"memtomem-stm": None, "mms": {"command": "mms"}},
+            "PASS",
+            "project .mcp.json" + _ALIAS_NOTE,
+        ),
         ({"other": {"command": "x"}}, "WARN", _NOT_DETECTED),
         # Not a server table at all.
         (["mms"], "WARN", _NOT_DETECTED),
@@ -173,27 +195,38 @@ def test_project_mcp_json(config, monkeypatch, servers, status, detail):
     assert (row["status"], row["detail"]) == (status, detail)
 
 
-def test_a_lookup_that_times_out_is_unanswered_not_missing(config, monkeypatch):
+def test_a_claude_lookup_that_times_out_leaves_the_registration_undetermined(config, monkeypatch):
     """A registered STM that starts slowly must not be sent to ``mms register``."""
     hosts = _Hosts(monkeypatch, codex={}, claude={"mms": _TIMEOUT})
     row = _row(config)
     assert row["status"] == "WARN"
-    assert row["detail"].startswith("no answer within 10s from: `claude mcp get mms` — ")
-    assert "not a missing registration" in row["detail"]
+    assert row["detail"] == _undetermined("claude mcp get mms") + _SLOW_START
     assert row["next_action"] == "claude mcp get mms"
-    assert "mms register" not in row["next_action"]
     assert hosts.asked()[-1] == ("claude", "mms")
 
 
-def test_a_host_that_timed_out_is_not_asked_the_next_name(config, monkeypatch):
+def test_a_codex_lookup_that_times_out_says_nothing_about_claude(config, monkeypatch):
+    """The slow-start reason is Claude Code's; a Codex timeout does not borrow it."""
     hosts = _Hosts(monkeypatch, codex={"memtomem-stm": _TIMEOUT}, claude={})
     row = _row(config)
-    assert row["detail"].startswith("no answer within 10s from: `codex mcp get memtomem-stm` — ")
+    assert row["status"] == "WARN"
+    assert row["detail"] == _undetermined("codex mcp get memtomem-stm")
+    assert row["next_action"] == "codex mcp get memtomem-stm"
+    # A host that gave no answer is not asked the next name.
     assert hosts.asked() == [
         ("codex", "memtomem-stm"),
         ("claude", "memtomem-stm"),
         ("claude", "mms"),
     ]
+
+
+def test_both_hosts_unanswered_are_both_named(config, monkeypatch):
+    _Hosts(monkeypatch, codex={"memtomem-stm": _TIMEOUT}, claude={"memtomem-stm": _TIMEOUT})
+    row = _row(config)
+    assert row["detail"] == (
+        _undetermined("codex mcp get memtomem-stm", "claude mcp get memtomem-stm") + _SLOW_START
+    )
+    assert row["next_action"] == "codex mcp get memtomem-stm"
 
 
 def test_a_found_registration_outranks_an_unanswered_lookup(config, monkeypatch):
@@ -213,16 +246,27 @@ def test_lookups_wait_as_long_as_the_upstream_probe_but_at_least_5s(
     assert {timeout for _, _, timeout in hosts.calls} == {expected}
 
 
-def test_a_host_cli_that_cannot_be_run_reads_as_not_registered(config, monkeypatch):
+def test_a_host_cli_that_cannot_be_run_leaves_the_registration_undetermined(config, monkeypatch):
+    """A lookup that never ran is no evidence, so it must not lead to ``mms register``."""
     hosts = _Hosts(monkeypatch, codex={}, claude={})
 
     def broken(argv: list[str], timeout: int = 5, **_kwargs: Any) -> Any:
         hosts.calls.append((argv[0], argv[-1], timeout))
-        raise FileNotFoundError(argv[0])
+        raise PermissionError(argv[0])
 
     monkeypatch.setattr(proxy_mod, "_run_claude_mcp", broken)
     row = _row(config)
-    assert (row["status"], row["detail"]) == ("WARN", _NOT_DETECTED)
+    assert ("claude", "memtomem-stm") in hosts.asked()
+    assert ("claude", "mms") not in hosts.asked()
+    assert row["status"] == "WARN"
+    assert row["detail"] == _undetermined("claude mcp get memtomem-stm") + _SLOW_START
+    assert row["next_action"] == "claude mcp get memtomem-stm"
+
+
+def test_the_suite_default_stubs_the_lookup(request):
+    """Control for the marker: without it the lookups are stubbed out."""
+    assert request.node.get_closest_marker("real_host_lookup") is not None
+    assert proxy_mod._host_knows_server.__name__ == "_host_knows_server"
 
 
 def test_text_output_shows_the_alias_note(config, monkeypatch):

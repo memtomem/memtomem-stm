@@ -1261,19 +1261,18 @@ _REGISTRATION_ALIAS = "mms"
 def _host_knows_server(
     run: Callable[..., subprocess.CompletedProcess[str]], argv: list[str], timeout: int
 ) -> bool | None:
-    """Whether a host CLI's ``mcp get`` knows a server name; ``None`` if it gave no answer in time.
+    """Whether a host CLI's ``mcp get`` knows a server name; ``None`` if it gave no answer.
 
     Doctor's lookup. Unlike :func:`_check_already_registered`, whose callers
-    read ``False`` as "safe to add", it keeps a timeout apart from "not
-    registered": ``claude mcp get`` starts a registered server before it
-    answers, so a slow start is what a timeout usually is.
+    read ``False`` as "safe to add", it keeps "no answer" apart from "not
+    registered": a lookup that timed out or could not be run says nothing
+    about the registration, and ``claude mcp get`` starts a registered server
+    before it answers, so a slow start is one way to time out.
     """
     try:
         return run(argv, timeout=timeout).returncode == 0
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return None
-    except OSError:
-        return False
 
 
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
@@ -14476,9 +14475,10 @@ def doctor(
             #
             # `claude mcp get` starts a registered server before it answers,
             # and that server is this gateway connecting to the upstreams
-            # probed above — so the lookup gets the same per-connection
-            # timeout, and one that still runs out is reported as unanswered,
-            # not as a missing registration.
+            # probed above — so each lookup gets the same per-connection
+            # timeout. One that still gives no answer (timed out, or could not
+            # be run) leaves the registration undetermined, and the row says
+            # that instead of advising `mms register`.
             lookup_timeout = max(5, int(timeout))
             host_clis = [
                 (label, cli, run)
@@ -14510,7 +14510,9 @@ def doctor(
             if not isinstance(project_servers, dict):
                 project_servers = {}
             _ask_hosts("memtomem-stm", "")
-            if "memtomem-stm" in project_servers:
+            # A key with no entry behind it is not a registration, under
+            # either name.
+            if isinstance(project_servers.get("memtomem-stm"), dict):
                 registered_with.append("project .mcp.json")
             if not registered_with:
                 alias_note = f" (a server named '{_REGISTRATION_ALIAS}')"
@@ -14529,11 +14531,15 @@ def doctor(
                     "host_registration",
                     "host registration",
                     "WARN",
-                    f"no answer within {lookup_timeout}s from: "
+                    "could not be determined: no answer from "
                     + ", ".join(f"`{command}`" for command in unanswered)
-                    + " — this is not a missing registration: `claude mcp get` starts a "
-                    "registered server before it answers, so a slow start can run out the "
-                    "wait",
+                    + f" (it timed out after {lookup_timeout}s or could not be run)"
+                    + (
+                        "; `claude mcp get` starts a registered server before it answers, "
+                        "so a slow start can run out the wait"
+                        if any(command.startswith("claude ") for command in unanswered)
+                        else ""
+                    ),
                     unanswered[0],
                 )
             else:
