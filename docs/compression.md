@@ -327,12 +327,16 @@ Progressive is **opt-in only** — `auto` strategy never selects it because it c
 
 ## Progressive Fallback Ladder
 
-When the compression ratio guard detects that a strategy cut below the dynamic retention floor (`min_result_retention`), it uses a three-tier fallback ladder:
+When the compression ratio guard detects that a strategy cut below the dynamic retention floor (`min_result_retention`), it uses a three-tier fallback ladder.
+
+A short result is not always a cut one. A strategy that writes JSON again drops `\uXXXX` escapes and indentation, so it can return a complete object far below the floor. When the response is a JSON object, array or string and the result is the same JSON, the ladder does not run and the call is not counted as a violation. This is about the compression stage: surfaced memories and an indexing notice are still added afterwards, as they are for any other result. The check is strict: a number written differently (`1.00` and `1.0`), a duplicate key, `NaN` or `Infinity` sends the result to the ladder.
 
 ```mermaid
 flowchart TD
     V{"ratio < floor?"} -->|no| OK["keep compressed result"]
-    V -->|yes| S{"strategy ==<br/>selective?"}
+    V -->|yes| J{"same JSON as<br/>the response?"}
+    J -->|yes| OK
+    J -->|no| S{"strategy ==<br/>selective?"}
     S -->|yes| Skip["no fallback<br/>(TOC is intentionally compact)"]
     S -->|no| Size{"content ><br/>chunk_size?"}
     Size -->|yes| T1["Tier 1: progressive<br/>(zero-loss, best-effort)"]
@@ -411,7 +415,7 @@ Routes through an external LLM for intelligent summarization:
 }
 ```
 
-Providers: `openai`, `anthropic`, `ollama`. `base_url` (default `""`) overrides the provider endpoint — required to point `ollama` at a non-default host, and how OpenAI/Anthropic get aimed at a compatible gateway. `llm_timeout_seconds` (default 60.0; must be finite) bounds the per-call LLM wait. On timeout, privacy-pattern hit, circuit-breaker open, or any other API failure, compression falls back to `TruncateCompressor` and records the strategy as `llm_summary→{timeout,privacy,circuit_breaker,llm_error}_fallback` in `proxy_metrics` for observability. A successful call whose summary still exceeds `max_chars` is clamped by the same truncation and recorded as `llm_summary→llm_overlength_fallback` — the model overshot the length instruction; the endpoint is fine, so the circuit breaker is unaffected. A call whose summary comes back empty or whitespace-only falls back to the truncated **original** text — same class as overshoot (the endpoint answered; the model produced nothing usable), so the breaker is likewise unaffected. The compressor reports `llm_empty`, but the **recorded** strategy is whatever the pipeline settles on: the retention ratio guard runs afterwards, so if the truncated fallback is still below the floor the ladder replaces it and the row reads (for example) `llm_summary→progressive_fallback` instead. The row shows the compressor's reason only when the fallback clears the floor, or when no floor is set. Without that label such a call returned the empty string through the success path, destroying the payload while booking a successful compression.
+Providers: `openai`, `anthropic`, `ollama`. `base_url` (default `""`) overrides the provider endpoint — required to point `ollama` at a non-default host, and how OpenAI/Anthropic get aimed at a compatible gateway. `llm_timeout_seconds` (default 60.0; must be finite) bounds the per-call LLM wait. On timeout, privacy-pattern hit, circuit-breaker open, or any other API failure, compression falls back to `TruncateCompressor` and records the strategy as `llm_summary→{timeout,privacy,circuit_breaker,llm_error}_fallback` in `proxy_metrics` for observability. A successful call whose summary still exceeds `max_chars` is clamped by the same truncation and recorded as `llm_summary→llm_overlength_fallback` — the model overshot the length instruction; the endpoint is fine, so the circuit breaker is unaffected. A call whose summary comes back empty or whitespace-only falls back to the truncated **original** text — same class as overshoot (the endpoint answered; the model produced nothing usable), so the breaker is likewise unaffected. The compressor reports `llm_empty`, but the **recorded** strategy is whatever the pipeline settles on: the retention ratio guard runs afterwards, so if the truncated fallback is still below the floor, and is not the same JSON as the response, the ladder replaces it and the row reads (for example) `llm_summary→progressive_fallback` instead. The row shows the compressor's reason only when the fallback is kept: it clears the floor, it is the same JSON as the response, or no floor is set. Without that label such a call returned the empty string through the success path, destroying the payload while booking a successful compression.
 
 ### Local Ollama setup
 

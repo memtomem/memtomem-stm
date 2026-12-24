@@ -249,6 +249,68 @@ def _mm_json_loads(s: str, **kwargs: Any) -> object:
         raise ValueError("JSON nested too deeply to parse") from exc
 
 
+def _reject_constant(name: str) -> object:
+    raise ValueError(f"not a JSON value: {name}")
+
+
+def _unique_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("duplicate object key")
+    return members
+
+
+def _decode_as_written(text: str, *, max_numbers: float = math.inf) -> tuple[object, int]:
+    """``text`` decoded with each number kept as its source literal, and how many
+    numbers it holds. Raises ``ValueError`` at the first one past ``max_numbers``.
+    """
+    count = 0
+
+    def number(literal: str) -> tuple[str, str]:
+        nonlocal count
+        count += 1
+        if count > max_numbers:
+            raise ValueError("too many numbers")
+        return ("number", literal)  # JSON never decodes to a tuple
+
+    value = json.loads(
+        text,
+        parse_int=number,
+        parse_float=number,
+        parse_constant=_reject_constant,
+        object_pairs_hook=_unique_members,
+    )
+    return value, count
+
+
+def same_json(source: str, output: str) -> bool:
+    """Whether ``output`` holds everything the JSON object, array or string
+    ``source`` does.
+
+    A strategy that writes JSON again can return a much shorter text with
+    nothing left out: ``\\uXXXX`` escapes become characters and indentation goes.
+
+    ``False`` whenever that is not certain. Numbers compare as written, because
+    parsing them hides what rewriting changed (``9007199254740993.0`` comes back
+    as ``9007199254740992.0``, and both parse to the same float), so ``1.00``
+    and ``1.0`` also count as different. A duplicate key, ``NaN`` or
+    ``Infinity`` on either side is ``False``. ``_mm_json_loads`` will not do
+    here: it turns ``1e400`` into ``null`` in both texts.
+
+    ``output`` is decoded first, so that a long numeric array cut to a few items
+    is refused after those few and not after a tuple for every number.
+    """
+    # JSON's own whitespace only: a bare ``strip()`` also drops a record separator.
+    source, output = source.strip(" \t\r\n"), output.strip(" \t\r\n")
+    if source[:1] not in ("{", "[", '"') or source[:1] != output[:1]:
+        return False
+    try:
+        kept, numbers = _decode_as_written(output)
+        return _decode_as_written(source, max_numbers=numbers)[0] == kept
+    except (ValueError, RecursionError):
+        return False
+
+
 class Compressor(Protocol):
     def compress(self, text: str, *, max_chars: int) -> str: ...
 

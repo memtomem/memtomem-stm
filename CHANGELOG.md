@@ -38,6 +38,20 @@ changes inline only. See the deprecation policy in
   that stops early removes no tool. A lost connection still fails the read.
   **Behavior change**: an upstream that pages its listing can advertise more
   tools after the upgrade.
+- A complete JSON result is no longer replaced by a partial one because it is
+  short. Strategies that write JSON again drop `\uXXXX` escapes and
+  indentation, so their output can be below the retention floor with nothing
+  left out; the ratio guard took that for over-compression and sent the first
+  part of the original text instead (issue #1868). A 10,812-character object
+  of Korean text written with escapes came back as a 4,144-character first
+  chunk with a `stm_proxy_read_more` key; it now comes back whole in 2,454
+  characters. **Behavior change**: a result below the floor that is the same
+  JSON as the response skips the fallback, keeps its strategy's own label in
+  the metrics, and is not counted as a violation, so `mms tune` may stop
+  recommending a larger budget for such a tool. A number written differently
+  (`1.00` and `1.0`), a duplicate key, `NaN` or `Infinity` keeps the old
+  fallback. The response cache is emptied once, on its first successful open
+  after the upgrade.
 
 ## [0.8.4] — 2026-12-24
 
