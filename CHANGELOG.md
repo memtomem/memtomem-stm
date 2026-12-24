@@ -48,7 +48,8 @@ changes inline only. See the deprecation policy in
   ends with two more lines, the request to give the client; `--json` output is
   unchanged. `mms try` prints the shorter question on its first line and one
   more line before `Try your own MCP`:
-  `New setup? See this in your client: mms init --demo --client auto`.
+  `New setup? See this in your client: mms init --demo --client auto`
+  (#1844).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
