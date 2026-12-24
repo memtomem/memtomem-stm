@@ -224,6 +224,7 @@ class TestText:
             *[_call(strategy="truncate") for _ in range(3)],
             *[_call(strategy=None, orig=0) for _ in range(4)],
             *[_call(strategy=None, is_error=True, orig=0) for _ in range(5)],
+            _call("other_tool"),
         )
 
         output = _stats()
@@ -232,7 +233,10 @@ class TestText:
         assert _after_row(output, "read") == (
             "      strategy: truncate 3, none 2, not recorded 4, error 5"
         )
+        # One note for the table, after every row that shows the label.
+        assert _after_row(output, "other_tool") == "      strategy: none 1"
         assert output.count(_NOTE) == 1
+        assert output.index(_NOTE) > output.rindex("strategy: ")
 
     def test_a_row_rounded_to_zero_gets_the_line_and_a_saving_row_does_not(self, db: Path) -> None:
         _seed(
@@ -288,6 +292,8 @@ class TestText:
 
         assert reads[0] is None
         assert "  calls: 1  (errors: 0)" in output.splitlines()
+        (row,) = [line.split() for line in output.splitlines() if line.split()[1:2] == ["read"]]
+        assert row == ["up", "read", "1", "100", "100", "0.0%"]
         assert _after_row(output, "read") == "      strategy: none 1"
 
 
@@ -364,14 +370,22 @@ class TestJson:
         assert _json()["mcp_strategies"] == {"scope": "retained", "by_tool": []}
         assert _json("--source", "hook")["mcp_strategies"] is None
 
-    def test_survives_a_cp1252_stdout(self, db: Path) -> None:
-        _seed(db, _call("읽기", METADATA_BYPASS_STRATEGY))
+    def test_a_label_reaches_a_cp1252_stdout(self, db: Path) -> None:
+        _seed(db, _call(strategy=METADATA_BYPASS_STRATEGY), _call("back\\→slash"))
 
         result = CliRunner(charset="cp1252").invoke(cli, ["stats", "--json"])
 
-        assert result.exit_code == 0
-        (tool,) = json.loads(result.stdout_bytes)["mcp_strategies"]["by_tool"]
-        assert tool["tool"] == "읽기"
-        assert tool["strategies"][0]["strategy"] == METADATA_BYPASS_STRATEGY
-        # Escaped only where it has to be.
-        assert METADATA_BYPASS_STRATEGY in _stats("--json")
+        assert result.exit_code == 0, result.exception
+        by_tool = json.loads(result.stdout_bytes)["mcp_strategies"]["by_tool"]
+        assert {t["tool"]: t["strategies"][0]["strategy"] for t in by_tool} == {
+            "read": METADATA_BYPASS_STRATEGY,
+            "back\\→slash": "none",
+        }
+
+    def test_names_stay_readable(self, db: Path) -> None:
+        _seed(db, _call("읽기", METADATA_BYPASS_STRATEGY))
+
+        output = _stats("--json")
+
+        assert '"tool": "읽기"' in output
+        assert '"strategy": "none\\u2192metadata_bypass"' in output

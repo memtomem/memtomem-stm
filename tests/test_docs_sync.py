@@ -1298,6 +1298,7 @@ def test_cli_md_stats_documents_the_mcp_strategies() -> None:
         pytest.fail("docs/cli.md must have a ### `stats` section")
     section = section_match.group(1)
     assert "gets a `strategy:` line under it" in section
+    assert "as `mcp_strategies`: `{" in section
     assert (
         '`{"scope": "retained", "by_tool": [{"server", "tool", '
         '"strategies": [{"strategy", "is_error", "calls"}]}]}`'

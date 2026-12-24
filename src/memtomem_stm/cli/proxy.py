@@ -3737,22 +3737,6 @@ def _hook_status_line(
     return [f"{indent}status: {', '.join(parts)}{scope}"]
 
 
-def _json_for_stdout(payload: dict[str, Any]) -> str:
-    """*payload* as JSON, escaped to ASCII only where stdout needs it.
-
-    A recorded strategy such as ``none→metadata_bypass`` puts an arrow in an
-    otherwise ASCII payload, and a redirected stdout can use a code page that
-    has none (cp1252). Both forms parse to the same value; the readable one is
-    kept wherever it can be written.
-    """
-    text = _json_dumps(payload, indent=2, ensure_ascii=False)
-    try:
-        text.encode(sys.stdout.encoding or "utf-8")
-    except UnicodeEncodeError:
-        return _json_dumps(payload, indent=2, ensure_ascii=True)
-    return text
-
-
 def _mcp_strategies(value: dict[str, Any] | None) -> dict[str, Any] | None:
     """The ``mcp_strategies`` JSON value: MCP rows by tool, then strategy.
 
@@ -4614,7 +4598,12 @@ def stats(
             "surfacing_scope": surfacing["scope"],
             "surfacing": surfacing,
         }
-        click.echo(_json_for_stdout(payload))
+        # A recorded label holds an arrow (``none→metadata_bypass``), which a
+        # redirected stdout can lack (cp1252). Its JSON escape parses to the
+        # same value and leaves names in the payload readable. The arrow can
+        # only sit inside a string: everything ``dumps`` adds is ASCII.
+        text = _json_dumps(payload, indent=2, ensure_ascii=False)
+        click.echo(text.replace("→", "\\u2192"))
         return
 
     click.echo(f"Config : {resolved} ({config_status})")

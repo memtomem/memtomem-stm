@@ -17,10 +17,10 @@ changes inline only. See the deprecation policy in
   or below is followed by the strategies recorded for its calls, for example
   `strategy: none 58, error 7`. The row gave no reason before. `none` covers a
   tool set to `none`, a response within its token budget and one for which
-  `auto` chose `none`; the record does not tell them apart, and a note under the
+  `auto` chose `none`; the label does not tell them apart, and a note under the
   table says so. Under `--all-time` the line counts the retained rows only.
-  `--json` has the counts of every MCP tool in a new top-level key,
-  `mcp_strategies`. **Behavior change**: the text table has extra lines, and
+  `--json` has the counts of every MCP tool with a retained call to count in a
+  new top-level key, `mcp_strategies`. **Behavior change**: the text table has extra lines, and
   `--json` one more key (issue #1849).
 
 ### Changed
@@ -39,10 +39,6 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- `mms stats --json` no longer fails with `UnicodeEncodeError` when stdout uses
-  an encoding that lacks a character of the report, such as cp1252 with a
-  non-ASCII server or tool name. The output is then escaped to ASCII, which
-  parses to the same value; elsewhere it is unchanged (issue #1849).
 - **Tools past the first page of an upstream's `tools/list` are proxied
   (#1834).** STM read one page and ignored `nextCursor`, so later tools were
   neither advertised nor callable, and nothing was logged. Discovery, the
