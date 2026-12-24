@@ -41,6 +41,8 @@ class _Claude:
     ) -> subprocess.CompletedProcess[str]:
         verb, name = argv[2], argv[3]
         self.verbs.append(verb)
+        if verb != "get":  # user scope is the only one STM may change
+            assert argv[4:6] == ["-s", "user"], argv
         failure = self.fails.get(verb)
         user = self.scopes["user"]
         rc = 0
@@ -127,6 +129,19 @@ def test_a_remove_without_success_adds_nothing(config, claude, how, failure):
     assert "remove it" not in told
     again = ["mms", "register", "--client", "claude", "--replace-registration"]
     assert proxy_mod._shell_join([*again, "--config", str(config)]) in told
+
+
+@REPLACING
+@pytest.mark.parametrize("name", [NAME, "mms"])
+def test_a_remove_without_success_leaves_the_project_file(config, claude, how, name):
+    before = json.dumps({"mcpServers": {name: {"command": "legacy"}}}).encode()
+    Path(".mcp.json").write_bytes(before)
+    claude.scopes["user"] = {NAME}
+    claude.fails["remove"] = 1
+    result, _ = _run(config, how)
+    assert result.exit_code == 1, result.output
+    assert claude.verbs == ["get", "remove"]
+    assert Path(".mcp.json").read_bytes() == before
 
 
 @REPLACING
