@@ -18,9 +18,38 @@ changes inline only. See the deprecation policy in
   for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
   that returns one fixed memory), and prints the memory STM added to that
   response. The character counts are still measured with surfacing off.
-  **Behavior change**: the output has two more lines before the last one, and
-  the command now also fails with `Local comparison failed` when that
+  **Behavior change**: the output has two more lines, a label and the memory,
+  and the command now also fails with `Local comparison failed` when that
   response carries no memory block (#1823).
+- `mms try` names the settings it ran under and the defaults for a server you
+  add. Its second line states the trial's settings (selective compression with
+  a configured budget of 2,000 characters) and its last line the defaults a
+  server added with `mms add` or `mms add --import` runs under (`auto`
+  compression with a configured budget of 16,000 characters, unless the config
+  sets another). The bundled thread fits that budget, so under those defaults
+  STM does not compress it; the README and `docs/getting-started.md` now say so.
+  **Behavior change**: the output has two more lines, the second and the last
+  (#1842).
+- `mms init --demo` saves the bundled issue thread with the settings `mms try`
+  reads it under, so a client set up by it gets the read the trial shows: a
+  table of contents first, then the section it asks for with
+  `stm_proxy_select_chunks`. The settings are a tool override on
+  `demo_issue_thread` (selective compression, a configured budget of 2,000
+  characters); the server entry keeps `auto`, and `--lang ko` still adds its
+  token budget beside it. Before, the thread came back uncompressed, or under
+  `--lang ko` truncated, without its last section. The README, the
+  getting-started guide and the Korean guide give the request to make, and the
+  two guides show the `mms stats --week` line it leaves. The question is now
+  "What was the final decision?" in the guides and in `mms try`: a client asked
+  for the evidence as well can request every section and receive more text
+  than the direct call.
+  **Behavior change**: a newly run `mms init --demo` writes `tool_overrides`
+  into the `demo` entry (an existing config is not changed) and its output
+  ends with two more lines, the request to give the client; `--json` output is
+  unchanged. `mms try` prints the shorter question on its first line and one
+  more line before `Try your own MCP`:
+  `New setup? See this in your client: mms init --demo --client auto`
+  (#1844).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
@@ -161,6 +190,10 @@ changes inline only. See the deprecation policy in
   `--json` errors of setup commands, `<REDACTED>` replaces the credentials
   (`***` before in probe errors), or the whole URL when its credentials cannot
   be told apart from the rest of it (#1841).
+- The same errors also replace the query and fragment of a configured URL, and
+  the values of their parameters, when these have four or more characters.
+  **Behavior change**: they show as `<REDACTED>`, including where an ordinary
+  parameter value appears elsewhere in the error (#1843).
 - A memory block rendered again after a failed surfacing-event write lists
   only the memories the first render delivered. The second render leaves the
   rating lines out, and under a tight `max_injection_chars` the room that
@@ -180,6 +213,15 @@ changes inline only. See the deprecation policy in
   `hit rate: n/a (no storable lookups)`; it read
   `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
   percentage is unchanged (#1838).
+- `mms add --import` rejects `--transport`, `--compression` and `--max-chars`.
+  The import never read them: it takes each entry's transport from the
+  discovered definition and writes `auto` compression and no budget, so an
+  import given one of them saved the same entries as one without it.
+  **Behavior change**: an `--import` / `--from-clients` command that was
+  accepted with one of the three, including a value equal to the option's
+  default (`--compression auto`, `--transport stdio`), now stops with a usage
+  error (exit 2) that names the option, before the config is written. Drop the
+  option to get the entries the command saved before (#1856, issue #1845).
 
 ## [0.8.3] — 2026-12-19
 

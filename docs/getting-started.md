@@ -47,6 +47,13 @@ shows where a memory goes, not how one is found: to surface your own, see
 [Surfacing](surfacing.md#ltm-connection).
 The temporary proxy and its local stores are discarded at exit.
 
+The trial reads the thread under selective compression with a configured budget
+of 2,000 characters, and prints those settings before the counts. A server you
+add gets `auto` compression with a configured budget of 16,000 characters
+unless your config sets another. The bundled thread fits that budget, so
+under those defaults STM does not compress it;
+[Compression](compression.md) describes the other strategies.
+
 To use your own server, run `mms add --import` from the project you use in
 Claude Code or Codex. Choose one server, check its proposed tool prefix and
 save the import. Keep the direct registration while trying the proxy. Register
@@ -70,7 +77,10 @@ mms doctor
 
 After restarting the selected client, ask it to call
 `demo__demo_search({"topic": "cache"})`. The demo path exposes
-`demo__demo_search`; it does not expose filesystem tools.
+`demo__demo_search` and `demo__demo_issue_thread`; it does not expose
+filesystem tools. `mms init --demo` saves the issue-thread tool with the
+settings `mms try` reads it under, and [step 5](#5-call-a-proxied-tool) asks
+the client for it.
 
 On Windows 11, run the same commands in PowerShell (`py -m pip install
 memtomem-stm` is an alternative when `pip` is not on PATH). Native Windows and
@@ -167,6 +177,40 @@ with its own prefix, for example
 `Read`, `Bash`, or similar tools do not cross the MCP proxy boundary. The
 optional [`mms hook`](guides/native-hooks.md) observes some native PostToolUse
 events, but it is not a replacement for the proxy.
+
+With the bundled demo you can also read the issue thread from `mms try` in the
+client. In Claude Code or Codex CLI, ask:
+
+```text
+Use the demo__demo_issue_thread tool: what was the final decision?
+```
+
+STM returns a table of contents in place of the thread. The client is expected
+to follow up with `stm_proxy_select_chunks` for the `Final decision` section.
+Which sections it asks for is the client's choice, and the tool arguments it
+shows say what it chose. A broader question, one that also asks for the
+evidence for example, can lead it to ask for more sections, and a request for
+all six returns more text than the direct call.
+
+Then run `mms stats --week --source mcp`. With no other `demo_issue_thread`
+call in the report's window (today and the six UTC dates before it), one read
+and one successful follow-up give this line:
+
+```text
+demo / demo_issue_thread: 1 calls, 8,810 initial text chars saved, 0 upstream calls avoided, 0 read_more, 1 select_chunks
+```
+
+`8,810` is what compression took out of the first response; a memory STM adds
+to that response does not change the number. `1 select_chunks` says one
+follow-up succeeded, not which sections it asked for. With earlier calls in the
+window, compare the line before and after the request: when both reports
+cover the same dates (the first line of each gives them), both lines show
+numbers and nothing else called the tool in between, the calls rise by 1, the
+saved characters by 8,810 and `select_chunks` by 1.
+
+This step relies on the tool override a fresh `mms init --demo` saves, which
+`mms list` shows as `"demo"/"demo_issue_thread": selective (tool override)`.
+A config that an earlier version's `mms init --demo` wrote does not have it.
 
 ## Next steps
 

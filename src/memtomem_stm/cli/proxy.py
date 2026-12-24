@@ -32,7 +32,7 @@ from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
 from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
 
 import click
 from click.core import ParameterSource
@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 from memtomem_stm.cli._defaults import (
     _CONFIG_PATH_ENV,
     DEFAULT_PROXY_CONFIG,
+    DEMO_CLIENT_PROMPT,
+    DEMO_TOOL_OVERRIDES,
     resolve_cli_config_path,
 )
 
@@ -4607,7 +4609,7 @@ mms import --apply writes ~/.mms/registry.toml instead.
     "Reuses init's discovery + TUI flow. Skips candidates already registered "
     "in this config. "
     "Incompatible with NAME / --prefix / --command / --args / --url / --env "
-    "/ --header.",
+    "/ --header / --transport / --compression / --max-chars.",
 )
 @click.option(
     "--all",
@@ -4713,6 +4715,19 @@ def add(
             conflicts.append("--env")
         if header_pairs:
             conflicts.append("--header")
+        # These three have defaults the import never reads either, so the
+        # question is whether the option was passed, not what value it holds:
+        # `--compression auto` next to `--import` is as unread as `truncate`.
+        # Click records a source only for a parsed command line: under
+        # `ctx.invoke(add, ...)` there is none, and all three count as passed.
+        ctx = click.get_current_context()
+        for param, flag in (
+            ("transport", "--transport"),
+            ("compression", "--compression"),
+            ("max_result_chars", "--max-chars"),
+        ):
+            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT:
+                conflicts.append(flag)
         if conflicts:
             raise click.UsageError(
                 f"--from-clients cannot be combined with: {', '.join(conflicts)}."
@@ -8391,6 +8406,10 @@ def init(
             # Started by the proxy in the user's project, like the server itself.
             "args": safe_module_argv("memtomem_stm.demo_server")[1:],
             "compression": "auto",
+            # The settings ``mms try`` reads the bundled thread under, so the
+            # client sees the read the trial showed. A copy, so that nothing
+            # editing this draft reaches the constant the trial reads.
+            "tool_overrides": copy.deepcopy(DEMO_TOOL_OVERRIDES),
             "cache": True,
         }
         click.echo(f"{_ok('Using bundled read-only demo server.')} No network access required.")
@@ -8526,10 +8545,13 @@ def init(
                 # ``setdefault`` preserves any operator-explicit value the
                 # import flow already produced (an upstream MCP config could
                 # in principle carry these keys). No generated entry states a
-                # ``max_result_chars`` of its own any more (#1040), so the
-                # preset's per-server token budget is the only budget in the
-                # saved entry — and it would outrank a char one anyway via
-                # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
+                # server-level ``max_result_chars`` any more (#1040), so the
+                # preset's per-server token budget is the only server budget
+                # in the saved entry — and it would outrank a char one anyway
+                # via ``ProxyManager._resolve_tool_config`` precedence
+                # (PR #274). The demo entry's tool override does state one, for
+                # the bundled thread alone, and a per-tool char budget holds
+                # against this token budget (``effective_max_result_chars``).
                 entry.setdefault(key, value)
 
     # Before validation too: its failure lines say the config is being saved.
@@ -8641,6 +8663,14 @@ def init(
         replace_registration=replace_registration,
         answered_choice=early_choice,
     )
+    if demo:
+        # A condition, not a report: a registration that was kept can name
+        # another config, and ``skip`` registers nothing.
+        click.echo("")
+        click.echo(
+            "Once your client runs memtomem-stm with this config and has been restarted, ask it:"
+        )
+        click.echo(f"  {DEMO_CLIENT_PROMPT}")
 
     # Post-registration prune of source-client originals, opt-in only.
     # * ``--prune-originals`` → unconditional prune (scripted path).
@@ -12206,12 +12236,13 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
 
     Everything ``sanitize_secrets`` must scrub out of a probe failure
     message: all ``env`` values (stdio child environment), all ``headers``
-    values (HTTP auth), and the URL userinfo. SDK/validation exceptions
-    interpolate these verbatim (a 401 body can echo the Authorization
-    header back), and the mapping redactors only cover structured output.
+    values (HTTP auth), and the URL's userinfo, query and fragment.
+    SDK/validation exceptions interpolate these verbatim (a 401 body can echo
+    the Authorization header back), and the mapping redactors only cover
+    structured output.
 
     Trivially short values are dropped (see ``_MIN_REDACTABLE_SECRET_LEN``)
-    so redaction can't mangle ordinary diagnostic text. A short URL userinfo is
+    so redaction replaces less of the ordinary text. A short URL userinfo is
     kept with its ``@``, which makes an accidental match less likely. A URL that
     ``diagnostic_url`` does not show, or whose userinfo is not written as it
     was parsed, is also kept whole.
@@ -12225,9 +12256,10 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
     url = cfg.get("url", "")
     if isinstance(url, str) and url:
         try:
-            userinfo = urlsplit(url).netloc.rpartition("@")[0]
+            split = urlsplit(url)
         except ValueError:
-            userinfo = ""
+            split = urlsplit("")
+        userinfo = split.netloc.rpartition("@")[0]
         # ``urlsplit`` drops tabs and newlines, so an echo of the URL may not
         # contain the userinfo as it was read.
         as_written = url.partition("//")[2].startswith(f"{userinfo}@")
@@ -12246,6 +12278,17 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
                     decoded = unquote(part)
                     if decoded != part:
                         values.append(decoded)
+        # Tokens are passed in the query and fragment too: each as a whole, each
+        # parameter (which may be a bare token ending in ``=``), and each
+        # parameter's value, raw and decoded. Both components are taken as
+        # written and as parsed, for the same reason as above.
+        before_fragment, _, fragment = url.partition("#")
+        query = before_fragment.partition("?")[2]
+        for component in {query, fragment, split.query, split.fragment}:
+            values.append(component)
+            for param in component.split("&"):
+                for raw in (param, param.partition("=")[2]):
+                    values.extend((raw, unquote(raw), unquote_plus(raw)))
     return [*url_values, *(v for v in values if len(v) >= _MIN_REDACTABLE_SECRET_LEN)]
 
 
