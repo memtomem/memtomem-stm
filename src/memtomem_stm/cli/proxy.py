@@ -32,7 +32,7 @@ from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
 from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
 
 import click
 from click.core import ParameterSource
@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 from memtomem_stm.cli._defaults import (
     _CONFIG_PATH_ENV,
     DEFAULT_PROXY_CONFIG,
+    DEMO_CLIENT_PROMPT,
+    DEMO_TOOL_OVERRIDES,
     resolve_cli_config_path,
 )
 
@@ -1251,6 +1253,28 @@ def _check_registration_policy_before_write(
             "the proxy config was not saved; correct the variable and rerun the same "
             f"command — {exc.message}"
         ) from exc
+
+
+# The shorter name `mms add` and docs/cli.md suggest registering STM under.
+# Registration commands still write "memtomem-stm"; doctor looks for both.
+_REGISTRATION_ALIAS = "mms"
+
+
+def _host_knows_server(
+    run: Callable[..., subprocess.CompletedProcess[str]], argv: list[str], timeout: int
+) -> bool | None:
+    """Whether a host CLI's ``mcp get`` knows a server name; ``None`` if it gave no answer.
+
+    Doctor's lookup. Unlike :func:`_check_already_registered`, whose callers
+    read ``False`` as "safe to add", it keeps "no answer" apart from "not
+    registered": a lookup that timed out or could not be run says nothing
+    about the registration, and ``claude mcp get`` starts a registered server
+    before it answers, so a slow start is one way to time out.
+    """
+    try:
+        return run(argv, timeout=timeout).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return None
 
 
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
@@ -3200,6 +3224,18 @@ def _origin_cell(cfg: Any) -> str:
     return source["kind"] + ("*" if _origin_fully_pruned(origin) else "")
 
 
+# `mms tune` analyses this many hours unless --since-hours says otherwise. The
+# readiness hints in `mms status` and `mms doctor` count the retained MCP calls
+# the tuner can use, whatever their age, so they name this window: a tool can
+# be ready there and have nothing to analyse here.
+_TUNE_DEFAULT_SINCE_HOURS = 24.0
+
+
+def _tune_window_clause() -> str:
+    """What the readiness hints say about the window ``mms tune`` reads by default."""
+    return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (a larger --since-hours widens it)"
+
+
 def _tuning_readiness(data: dict[str, Any]) -> dict[str, Any]:
     """Read-only signal that enough per-tool samples exist for ``mms tune``.
 
@@ -3322,8 +3358,8 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
         click.echo(f"Servers: {len(servers)}{pruned_suffix}{file_note}")
     if tuning["ready"]:
         click.echo(
-            f"Tuning : ready for {len(tuning['tools'])} tool(s); "
-            "run `mms tune` to preview recommendations"
+            f"Tuning : {len(tuning['tools'])} tool(s) have "
+            f"{tuning['sample_threshold']}+ retained samples; {_tune_window_clause()}"
         )
     click.echo("")
     display_count = effective_count if effective_count is not None else len(servers)
@@ -4607,7 +4643,7 @@ mms import --apply writes ~/.mms/registry.toml instead.
     "Reuses init's discovery + TUI flow. Skips candidates already registered "
     "in this config. "
     "Incompatible with NAME / --prefix / --command / --args / --url / --env "
-    "/ --header.",
+    "/ --header / --transport / --compression / --max-chars.",
 )
 @click.option(
     "--all",
@@ -4713,6 +4749,19 @@ def add(
             conflicts.append("--env")
         if header_pairs:
             conflicts.append("--header")
+        # These three have defaults the import never reads either, so the
+        # question is whether the option was passed, not what value it holds:
+        # `--compression auto` next to `--import` is as unread as `truncate`.
+        # Click records a source only for a parsed command line: under
+        # `ctx.invoke(add, ...)` there is none, and all three count as passed.
+        ctx = click.get_current_context()
+        for param, flag in (
+            ("transport", "--transport"),
+            ("compression", "--compression"),
+            ("max_result_chars", "--max-chars"),
+        ):
+            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT:
+                conflicts.append(flag)
         if conflicts:
             raise click.UsageError(
                 f"--from-clients cannot be combined with: {', '.join(conflicts)}."
@@ -8391,6 +8440,10 @@ def init(
             # Started by the proxy in the user's project, like the server itself.
             "args": safe_module_argv("memtomem_stm.demo_server")[1:],
             "compression": "auto",
+            # The settings ``mms try`` reads the bundled thread under, so the
+            # client sees the read the trial showed. A copy, so that nothing
+            # editing this draft reaches the constant the trial reads.
+            "tool_overrides": copy.deepcopy(DEMO_TOOL_OVERRIDES),
             "cache": True,
         }
         click.echo(f"{_ok('Using bundled read-only demo server.')} No network access required.")
@@ -8526,10 +8579,13 @@ def init(
                 # ``setdefault`` preserves any operator-explicit value the
                 # import flow already produced (an upstream MCP config could
                 # in principle carry these keys). No generated entry states a
-                # ``max_result_chars`` of its own any more (#1040), so the
-                # preset's per-server token budget is the only budget in the
-                # saved entry — and it would outrank a char one anyway via
-                # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
+                # server-level ``max_result_chars`` any more (#1040), so the
+                # preset's per-server token budget is the only server budget
+                # in the saved entry — and it would outrank a char one anyway
+                # via ``ProxyManager._resolve_tool_config`` precedence
+                # (PR #274). The demo entry's tool override does state one, for
+                # the bundled thread alone, and a per-tool char budget holds
+                # against this token budget (``effective_max_result_chars``).
                 entry.setdefault(key, value)
 
     # Before validation too: its failure lines say the config is being saved.
@@ -8641,6 +8697,14 @@ def init(
         replace_registration=replace_registration,
         answered_choice=early_choice,
     )
+    if demo:
+        # A condition, not a report: a registration that was kept can name
+        # another config, and ``skip`` registers nothing.
+        click.echo("")
+        click.echo(
+            "Once your client runs memtomem-stm with this config and has been restarted, ask it:"
+        )
+        click.echo(f"  {DEMO_CLIENT_PROMPT}")
 
     # Post-registration prune of source-client originals, opt-in only.
     # * ``--prune-originals`` → unconditional prune (scripted path).
@@ -9320,7 +9384,7 @@ def _apply_tune_changes(data: dict[str, Any], selected: list[_TuneChange]) -> No
     "--since-hours",
     "since_hours",
     type=float,
-    default=24.0,
+    default=_TUNE_DEFAULT_SINCE_HOURS,
     show_default=True,
     help="Analysis window over the metrics/feedback stores.",
 )
@@ -9527,6 +9591,14 @@ def tune(
     if not changes:
         for entry in skipped:
             click.echo(f"{_warn('Skipped:')} {_disp(entry)}")
+        # Say what was looked at: the readiness hints count retained calls of
+        # any age, so "nothing" here can mean "nothing in this window". Not after
+        # a skipped recommendation, which a wider window does not fix, and not
+        # for a value that is no elapsed time.
+        if not skipped and math.isfinite(since_hours) and since_hours > 0:
+            click.echo(
+                f"Analysed the last {since_hours:g}h; a larger --since-hours widens the window."
+            )
         click.echo("No recommendations.")
         return
 
@@ -12219,12 +12291,13 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
 
     Everything ``sanitize_secrets`` must scrub out of a probe failure
     message: all ``env`` values (stdio child environment), all ``headers``
-    values (HTTP auth), and the URL userinfo. SDK/validation exceptions
-    interpolate these verbatim (a 401 body can echo the Authorization
-    header back), and the mapping redactors only cover structured output.
+    values (HTTP auth), and the URL's userinfo, query and fragment.
+    SDK/validation exceptions interpolate these verbatim (a 401 body can echo
+    the Authorization header back), and the mapping redactors only cover
+    structured output.
 
     Trivially short values are dropped (see ``_MIN_REDACTABLE_SECRET_LEN``)
-    so redaction can't mangle ordinary diagnostic text. A short URL userinfo is
+    so redaction replaces less of the ordinary text. A short URL userinfo is
     kept with its ``@``, which makes an accidental match less likely. A URL that
     ``diagnostic_url`` does not show, or whose userinfo is not written as it
     was parsed, is also kept whole.
@@ -12238,9 +12311,10 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
     url = cfg.get("url", "")
     if isinstance(url, str) and url:
         try:
-            userinfo = urlsplit(url).netloc.rpartition("@")[0]
+            split = urlsplit(url)
         except ValueError:
-            userinfo = ""
+            split = urlsplit("")
+        userinfo = split.netloc.rpartition("@")[0]
         # ``urlsplit`` drops tabs and newlines, so an echo of the URL may not
         # contain the userinfo as it was read.
         as_written = url.partition("//")[2].startswith(f"{userinfo}@")
@@ -12259,6 +12333,17 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
                     decoded = unquote(part)
                     if decoded != part:
                         values.append(decoded)
+        # Tokens are passed in the query and fragment too: each as a whole, each
+        # parameter (which may be a bare token ending in ``=``), and each
+        # parameter's value, raw and decoded. Both components are taken as
+        # written and as parsed, for the same reason as above.
+        before_fragment, _, fragment = url.partition("#")
+        query = before_fragment.partition("?")[2]
+        for component in {query, fragment, split.query, split.fragment}:
+            values.append(component)
+            for param in component.split("&"):
+                for raw in (param, param.partition("=")[2]):
+                    values.extend((raw, unquote(raw), unquote_plus(raw)))
     return [*url_values, *(v for v in values if len(v) >= _MIN_REDACTABLE_SECRET_LEN)]
 
 
@@ -14456,15 +14541,60 @@ def doctor(
 
             # Downstream host registration: config + healthy upstreams are
             # insufficient if no MCP client launches this gateway.
+            #
+            # A host is asked for the canonical name first and, when nothing
+            # answers to it anywhere, for the alias that `mms add` and
+            # docs/cli.md suggest for shorter composed tool names: advising
+            # `mms register` to someone registered that way would add a second
+            # entry. An alias hit is a name match, not proof of what the entry
+            # launches, and the detail says so.
+            #
+            # `claude mcp get` starts a registered server before it answers,
+            # and that server is this gateway connecting to the upstreams
+            # probed above — so each lookup gets the same per-connection
+            # timeout. One that still gives no answer (timed out, or could not
+            # be run) leaves the registration undetermined, and the row says
+            # that instead of advising `mms register`.
+            lookup_timeout = max(5, int(timeout))
+            host_clis = [
+                (label, cli, run)
+                for label, cli, run in (
+                    ("Codex", "codex", _run_codex_mcp),
+                    ("Claude Code", "claude", _run_claude_mcp),
+                )
+                if shutil.which(cli)
+            ]
             registered_with: list[str] = []
-            if shutil.which("codex") and _codex_registered():
-                registered_with.append("Codex")
-            if shutil.which("claude") and _check_already_registered():
-                registered_with.append("Claude Code")
+            unanswered: list[str] = []
+            silent_hosts: set[str] = set()
+
+            def _ask_hosts(name: str, note: str) -> None:
+                for label, cli, run in host_clis:
+                    if label in silent_hosts:
+                        continue
+                    argv = [cli, "mcp", "get", name]
+                    known = _host_knows_server(run, argv, lookup_timeout)
+                    if known:
+                        registered_with.append(label + note)
+                    elif known is None:
+                        # Not asked again: the next name would wait as long.
+                        silent_hosts.add(label)
+                        unanswered.append(" ".join(argv))
+
             project_mcp = _read_json_safely(Path.cwd() / ".mcp.json") or {}
             project_servers = project_mcp.get("mcpServers") or {}
-            if isinstance(project_servers, dict) and "memtomem-stm" in project_servers:
+            if not isinstance(project_servers, dict):
+                project_servers = {}
+            _ask_hosts("memtomem-stm", "")
+            # A key with no entry behind it is not a registration, under
+            # either name.
+            if isinstance(project_servers.get("memtomem-stm"), dict):
                 registered_with.append("project .mcp.json")
+            if not registered_with:
+                alias_note = f" (a server named '{_REGISTRATION_ALIAS}')"
+                _ask_hosts(_REGISTRATION_ALIAS, alias_note)
+                if isinstance(project_servers.get(_REGISTRATION_ALIAS), dict):
+                    registered_with.append("project .mcp.json" + alias_note)
             if registered_with:
                 check(
                     "host_registration",
@@ -14472,12 +14602,29 @@ def doctor(
                     "PASS",
                     ", ".join(registered_with),
                 )
+            elif unanswered:
+                check(
+                    "host_registration",
+                    "host registration",
+                    "WARN",
+                    "could not be determined: no answer from "
+                    + ", ".join(f"`{command}`" for command in unanswered)
+                    + f" (it timed out after {lookup_timeout}s or could not be run)"
+                    + (
+                        "; `claude mcp get` starts a registered server before it answers, "
+                        "so a slow start can run out the wait"
+                        if any(command.startswith("claude ") for command in unanswered)
+                        else ""
+                    ),
+                    unanswered[0],
+                )
             else:
                 check(
                     "host_registration",
                     "host registration",
                     "WARN",
-                    "not detected in Codex, Claude Code, or .mcp.json",
+                    "not detected in Codex, Claude Code, or .mcp.json under the name "
+                    f"'memtomem-stm' or '{_REGISTRATION_ALIAS}'",
                     f"mms register --client auto {cfg_arg}",
                 )
 
@@ -14515,7 +14662,7 @@ def doctor(
                     "compression tuning",
                     "PASS",
                     f"{len(ready_tools)} tool(s) have at least "
-                    f"{tuning['sample_threshold']} samples",
+                    f"{tuning['sample_threshold']} retained samples; {_tune_window_clause()}",
                     f"mms tune {cfg_arg}",
                 )
             elif tuning["available"]:

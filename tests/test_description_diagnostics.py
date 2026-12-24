@@ -12,6 +12,7 @@ import re
 import pytest
 
 from memtomem_stm.cli.description_diagnostics import (
+    _PASS_SCOPE,
     _SCOPE,
     description_budget_doctor_checks,
 )
@@ -68,8 +69,12 @@ class TestStatusContract:
         assert check[0] == "description_budget:docs"
         assert check[1] == "description budget: docs"
         assert check[2] == "PASS"
-        assert "all 2 discovered descriptions fit whole" in check[3]
-        assert "longest 300 chars" in check[3]
+        # The whole row: a verdict, the levels, one clause of scope.
+        assert check[3] == (
+            "all 2 assessed descriptions fit whole (longest 300 chars); "
+            "cap 4000 = min(server 4000 (default), global 4000 (default)); "
+            "as of the next start; exposure filtering and any host-side cut are not measured"
+        )
         assert check[4] is None
 
     def test_never_fails(self):
@@ -86,15 +91,48 @@ class TestStatusContract:
         for config, probes in cases:
             assert _check(config, probes)[2] in {"PASS", "WARN"}
 
-    def test_every_detail_carries_the_scope_and_the_host_cap_pointer(self):
+    def test_every_warn_detail_carries_the_scope_and_the_host_cap_pointer(self):
+        """A WARN comes with advice, so it keeps everything that qualifies it."""
         for config, probes in [
-            (_config(), _probe(("a", 10))),
             (_config(max_description_chars=100), _probe(("a", 5000))),
-            (_config(), _probe(connected=False)),
+            # Suffix-only loss: no description is cut, the row is still a WARN.
+            (
+                _config(max_description_chars=32, compression=CompressionStrategy.PROGRESSIVE),
+                _probe(("a", 5)),
+            ),
+            (
+                _config(max_description_chars=32, compression=CompressionStrategy.PROGRESSIVE),
+                _probe(connected=False),
+            ),
         ]:
-            detail = _check(config, probes)[3]
-            assert detail.endswith(_SCOPE)
-            assert "#1014" in detail
+            check = _check(config, probes)
+            assert check[2] == "WARN"
+            assert check[3].endswith(_SCOPE)
+            assert "#1014" in check[3]
+            assert "effective configuration" in check[3]
+
+    def test_every_pass_detail_is_a_verdict_with_one_clause_of_scope(self):
+        """A PASS has nothing to act on: with one row per upstream, a paragraph
+        of scope on each buried the rows that did need attention."""
+        hidden = {"a": ToolOverrideConfig(hidden=True)}
+        for config, probes in [
+            (_config(), _probe(("a", 10))),  # assessed
+            (_config(tool_overrides=hidden), _probe(("a", 10))),  # every tool hidden
+            (_config(), _probe(connected=False)),  # nothing probed
+            (_config(), {}),
+        ]:
+            check = _check(config, probes)
+            assert check[2] == "PASS"
+            assert check[3].endswith("; " + _PASS_SCOPE)
+            assert _SCOPE not in check[3]
+            assert "cap 4000 = min(server 4000 (default), global 4000 (default))" in check[3]
+            assert len(check[3]) < 300, check[3]
+
+    def test_a_pass_shows_a_configured_host_cap_among_the_levels(self):
+        config = _config().model_copy(update={"host_description_cap": 3000})
+        check = _check(config, _probe(("a", 10)))
+        assert check[2] == "PASS"
+        assert "cap 3000 = min(server 4000 (default), global 4000 (default), host 3000)" in check[3]
 
 
 class TestBindingLevel:
@@ -134,6 +172,14 @@ class TestBindingLevel:
         """A deliberately lower per-server cap that truncates nothing is fine."""
         check = _check(_config(global_cap=9000), _probe(("a", 10)))
         assert check[2] == "PASS"
+        # Which level binds stays readable on a PASS, as the levels themselves;
+        # the sentence about what raising one would do is advice, and WARN's.
+        assert "cap 4000 = min(server 4000 (default), global 9000)" in check[3]
+        assert "no-op" not in check[3]
+
+    def test_a_warn_still_spells_out_the_binding_level(self):
+        check = _check(_config(global_cap=9000), _probe(("a", 5000)))
+        assert check[2] == "WARN"
         assert "raising only the global is a no-op" in check[3]
 
 
@@ -211,14 +257,36 @@ class TestTruncation:
         )
         check = _check(config, _probe(("search", 5000), ("ls", 10)))
         assert check[2] == "PASS"
-        assert "all 1 discovered descriptions fit whole" in check[3]
+        assert (
+            "all 1 assessed descriptions fit whole "
+            "(longest 10 chars, 1 hidden by config not counted)"
+        ) in check[3]
+
+    def test_every_tool_hidden_is_said_plainly(self):
+        """With nothing left to assess the row used to read "all 0 … (longest 0 chars)"."""
+        config = _config(
+            max_description_chars=100,
+            tool_overrides={
+                "search": ToolOverrideConfig(hidden=True),
+                "ls": ToolOverrideConfig(hidden=True),
+            },
+        )
+        check = _check(config, _probe(("search", 5000), ("ls", 10)))
+        assert check[2] == "PASS"
+        assert check[3].startswith(
+            "all 2 discovered tools are hidden by configuration; "
+            "cap 100 = min(server 100, global 4000 (default)); "
+        )
+        assert "all 0" not in check[3]
 
     def test_the_scope_admits_what_it_did_not_apply(self):
         """Hidden is the only exposure rule applied, so the counts are about
         discovered tools, not advertised ones — and must say so."""
         detail = _check(_config(), _probe(("a", 10)))[3]
-        assert "exposure filtering" in detail
-        assert "can withhold more" in detail
+        assert "exposure filtering and any host-side cut are not measured" in detail
+        warned = _check(_config(max_description_chars=100), _probe(("a", 5000)))[3]
+        assert "exposure filtering" in warned
+        assert "can withhold more" in warned
 
 
 class TestSuffixFit:

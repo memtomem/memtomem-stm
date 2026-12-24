@@ -18,9 +18,38 @@ changes inline only. See the deprecation policy in
   for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
   that returns one fixed memory), and prints the memory STM added to that
   response. The character counts are still measured with surfacing off.
-  **Behavior change**: the output has two more lines before the last one, and
-  the command now also fails with `Local comparison failed` when that
+  **Behavior change**: the output has two more lines, a label and the memory,
+  and the command now also fails with `Local comparison failed` when that
   response carries no memory block (#1823).
+- `mms try` names the settings it ran under and the defaults for a server you
+  add. Its second line states the trial's settings (selective compression with
+  a configured budget of 2,000 characters) and its last line the defaults a
+  server added with `mms add` or `mms add --import` runs under (`auto`
+  compression with a configured budget of 16,000 characters, unless the config
+  sets another). The bundled thread fits that budget, so under those defaults
+  STM does not compress it; the README and `docs/getting-started.md` now say so.
+  **Behavior change**: the output has two more lines, the second and the last
+  (#1842).
+- `mms init --demo` saves the bundled issue thread with the settings `mms try`
+  reads it under, so a client set up by it gets the read the trial shows: a
+  table of contents first, then the section it asks for with
+  `stm_proxy_select_chunks`. The settings are a tool override on
+  `demo_issue_thread` (selective compression, a configured budget of 2,000
+  characters); the server entry keeps `auto`, and `--lang ko` still adds its
+  token budget beside it. Before, the thread came back uncompressed, or under
+  `--lang ko` truncated, without its last section. The README, the
+  getting-started guide and the Korean guide give the request to make, and the
+  two guides show the `mms stats --week` line it leaves. The question is now
+  "What was the final decision?" in the guides and in `mms try`: a client asked
+  for the evidence as well can request every section and receive more text
+  than the direct call.
+  **Behavior change**: a newly run `mms init --demo` writes `tool_overrides`
+  into the `demo` entry (an existing config is not changed) and its output
+  ends with two more lines, the request to give the client; `--json` output is
+  unchanged. `mms try` prints the shorter question on its first line and one
+  more line before `Try your own MCP`:
+  `New setup? See this in your client: mms init --demo --client auto`
+  (#1844).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
@@ -101,6 +130,19 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- `mms doctor` prints a short `description budget` row when there is nothing
+  to change. Each passing row repeated the cap arithmetic, a sentence on which
+  level binds and a three-sentence scope note — about 700 characters per
+  upstream — which buried the rows that did warn. **Behavior change**: a PASS
+  detail is now `all N assessed descriptions fit whole (longest L chars); cap
+  C = min(server …, global …[, host …]); as of the next start; exposure
+  filtering and any host-side cut are not measured`. It says "assessed", and
+  names tools hidden by config as not counted; when every discovered tool is
+  hidden it says so instead of `all 0 … (longest 0 chars)`, and with nothing
+  probed it keeps the reason truncation was not assessed. WARN rows keep
+  the full text, whose scope note now says the effective configuration, not
+  the config file. `--json` `detail` changes with the text; ids, labels and
+  statuses do not (#1852).
 - deps: the `langchain` extra requires `langgraph-sdk>=0.4.16` and
   `langsmith>=0.16.11`, the releases in which each stopped depending on
   orjson. orjson's advisories PYSEC-2026-4403 to -4406 have no fixed release,
@@ -128,6 +170,51 @@ changes inline only. See the deprecation policy in
   LTM command, an unusable discovery key, a daemon that answers without a
   warm LTM, the direct route) keeps its text, as do the status and the next
   step (#1853).
+- `mms status`, `mms doctor` and `mms tune` say which window a tuning preview
+  reads. The readiness hint counts the retained MCP calls eligible for tuning,
+  whatever their age, and sent the reader to `mms tune`, which analyses the last 24 hours by default, so the hint
+  could say tools were ready while the command answered only
+  `No recommendations.` **Behavior change**: the `Tuning :` line of
+  `mms status` reads `N tool(s) have 5+ retained samples; mms tune previews
+  the last 24h (a larger --since-hours widens it)` (with backticks around
+  `mms tune`)
+  in place of `ready for N tool(s); run mms tune to preview
+  recommendations`; doctor's `compression tuning` detail carries the same
+  clause; and a text-mode `mms tune` with nothing to recommend prints
+  `Analysed the last <N>h; a larger --since-hours widens the window.` before
+  its last line, which is still `No recommendations.` `mms status --json` and
+  `mms tune --json` are unchanged; in `mms doctor --json` the same check's
+  `detail` carries the new text, with the document's shape as before (#1851).
+- `mms doctor` finds STM registered under the name `mms`, and no longer reads
+  a slow host lookup as a missing registration. The `host registration` row
+  asked Codex and Claude Code for `memtomem-stm` only, so a registration under
+  the shorter name that `mms add` and the CLI reference suggest was reported
+  as not detected, with `mms register` as the next step — which adds a second
+  entry. `claude mcp get` also starts a registered server before it answers,
+  and a gateway that took 5 seconds or more to start ran out the lookup's
+  wait and read as unregistered. **Behavior change**: when nothing answers to
+  `memtomem-stm`, the row asks for `mms` and passes with
+  `(a server named 'mms')` after the host; each lookup may run for
+  `--timeout` seconds (at least 5); when no registration is found and a
+  lookup timed out or could not be run, the WARN says the registration could
+  not be determined and names that lookup as the next step, not
+  `mms register`; the not-detected detail names both names; and a
+  `.mcp.json` key whose entry is not an object no longer counts (#1850).
+- `extract_fields` marks a string value it leaves out of an object. Such a
+  value was written as `""`, the same as a value that is empty in the source;
+  it is now `"..."`, the notation a shortened value already ends with. A string
+  whose JSON form is no longer than the marker's is kept as it is, so a
+  top-level `""` is always a value the source had. A top-level number over 80
+  characters long that is left out is marked the same way. This reaches every object `auto` sends to `extract_fields` and
+  every tool configured with it. **Behavior change**: each marker takes 3
+  characters of the budget, and the content given up for them is not bounded
+  by that. At a budget where a sibling value fit exactly, that sibling can
+  become the shortened one; an object whose keys-only form fit by fewer
+  characters than its markers need drops trailing keys into the `_truncated`
+  marker, or comes back as `{}` when that marker does not fit either. The marker covers
+  top-level values only: a nested object that is shortened can still lose
+  trailing keys with no mark, and a source value that is literally `"..."`
+  reads the same as a marked one (#1855).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
@@ -161,6 +248,10 @@ changes inline only. See the deprecation policy in
   `--json` errors of setup commands, `<REDACTED>` replaces the credentials
   (`***` before in probe errors), or the whole URL when its credentials cannot
   be told apart from the rest of it (#1841).
+- The same errors also replace the query and fragment of a configured URL, and
+  the values of their parameters, when these have four or more characters.
+  **Behavior change**: they show as `<REDACTED>`, including where an ordinary
+  parameter value appears elsewhere in the error (#1843).
 - A memory block rendered again after a failed surfacing-event write lists
   only the memories the first render delivered. The second render leaves the
   rating lines out, and under a tight `max_injection_chars` the room that
@@ -180,6 +271,15 @@ changes inline only. See the deprecation policy in
   `hit rate: n/a (no storable lookups)`; it read
   `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
   percentage is unchanged (#1838).
+- `mms add --import` rejects `--transport`, `--compression` and `--max-chars`.
+  The import never read them: it takes each entry's transport from the
+  discovered definition and writes `auto` compression and no budget, so an
+  import given one of them saved the same entries as one without it.
+  **Behavior change**: an `--import` / `--from-clients` command that was
+  accepted with one of the three, including a value equal to the option's
+  default (`--compression auto`, `--transport stdio`), now stops with a usage
+  error (exit 2) that names the option, before the config is written. Drop the
+  option to get the entries the command saved before (#1856, issue #1845).
 
 ## [0.8.3] — 2026-12-19
 
