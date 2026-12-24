@@ -468,49 +468,49 @@ def test_wide_config_dict_routes_to_extract_fields() -> None:
 
 
 def _preserved_leaves(obj: object, original: object) -> int:
-    """Count preserved ORIGINAL scalar leaves — the true monotonicity metric, scored
-    purely by PROVENANCE against ``original`` (NO string-pattern filters, which can't
-    tell a real ``"[2 items]"`` / ``"... omitted"`` value or a real ``_truncated_x``
-    key from a generated marker or stub).
+    """Count preserved ORIGINAL scalar leaves — the monotonicity metric.
 
-    An output scalar counts 1 iff it derives from an original scalar — an exact
-    original value, or a ``"…"``-truncated prefix of one. Generated placeholders
-    therefore count 0 automatically (they are absent from ``original``): omitted-count
-    markers, the empty-string / shape stubs from ``_stub_value``, and empty
-    containers. No key/value is skipped by name, so a real key like ``_truncated_x``
-    or a real value containing ``omitted`` is still scored on its own provenance."""
-    strings: set[str] = set()
+    An output scalar counts 1 iff the source holds a scalar AT THE SAME PLACE and
+    the output is that value, or (for a string) a ``"…"``-truncated non-empty
+    prefix of it. Place is the same key in a dict and the same index in a list:
+    the fill keeps leading list items in order and never moves a value to another
+    key. Everything generated therefore scores 0 without being recognised by its
+    text: a key the source lacks (``_truncated``), a shape stub standing where
+    the source has a container, the left-out marker ``"..."``, an empty container.
+    No key or value is skipped by name or pattern, so a real ``_truncated_x`` key
+    or a real value containing ``omitted`` is scored like any other.
 
-    def collect(o: object) -> None:
+    One collision is left, and cannot be settled from the output alone: a
+    generated string that EQUALS the source string at the same place — the list
+    marker ``"... (1 of 2 items omitted)"`` landing on an omitted item that is
+    literally that text, or the left-out marker on a value that is literally
+    ``"..."``. Those score 1. No fixture here holds such a value except the test
+    that pins the literal ``"..."`` case."""
+    _absent = object()
+
+    def count(o: object, src: object) -> int:
+        if src is _absent:
+            return 0  # nothing in the source stands at this place
         if isinstance(o, dict):
-            for v in o.values():
-                collect(v)
-        elif isinstance(o, list):
-            for e in o:
-                collect(e)
-        elif isinstance(o, str):
-            strings.add(o)
-
-    collect(original)
-
-    def derives(s: str) -> bool:
-        if s in strings:
-            return True
-        if not s.endswith("..."):
-            return False
-        prefix = s[:-3]  # a bare "..." has an empty prefix → preserves no source char
-        return bool(prefix) and any(o.startswith(prefix) for o in strings)
-
-    def count(o: object) -> int:
-        if isinstance(o, dict):
-            return sum(count(v) for v in o.values())
+            if not isinstance(src, dict):
+                return 0
+            return sum(count(v, src.get(k, _absent)) for k, v in o.items())
         if isinstance(o, list):
-            return sum(count(e) for e in o)
+            if not isinstance(src, list):
+                return 0
+            return sum(count(e, src[i] if i < len(src) else _absent) for i, e in enumerate(o))
+        if isinstance(src, (dict, list)):
+            return 0  # a scalar standing where the source has a container is a stub
         if isinstance(o, str):
-            return 1 if derives(o) else 0
-        return 1  # numbers / bools / None are emitted verbatim, never fabricated
+            if not isinstance(src, str):
+                return 0  # a string standing for a non-string scalar is generated
+            if o == src:
+                return 1
+            prefix = o[:-3] if o.endswith("...") else ""
+            return 1 if prefix and src.startswith(prefix) else 0
+        return 1 if o == src and type(o) is type(src) else 0
 
-    return count(obj)
+    return count(obj, original)
 
 
 def test_bare_ellipsis_does_not_count_as_preserved_content() -> None:
@@ -535,14 +535,200 @@ def test_bare_ellipsis_does_not_count_as_preserved_content() -> None:
     assert comp._fill_preserves_source({"payload": "sec..."}, {"payload": "secret"}) is True
     assert comp._fill_preserves_source({"payload": "..."}, {"payload": "..."}) is True
 
-    # End-to-end (codex's repro): at a tight budget the bulky payload would truncate to
-    # a content-free "..."; the fixed guard rejects that shell in favor of the cheaper
-    # empty stub, so the surviving "id" is the ONLY preserved leaf — never the "...".
+    # End-to-end (codex's repro): at a tight budget the bulky payload has room for no
+    # character of its own, so the surviving "id" is the ONLY preserved leaf. The
+    # payload reads "...": it used to read "", chosen then as the cheaper of two
+    # content-free forms, but "" is also what an empty source value looks like, so
+    # the left-out stub is now the marker (3 characters; this output is exactly 31).
     source = {"id": "abc", "payload": "x" * 100}
-    out = json.loads(comp._fit_extracted(source, 31))
+    raw = comp._fit_extracted(source, 31)
+    assert len(raw) == 31
+    out = json.loads(raw)
     assert out["id"] == "abc"
-    assert out["payload"] == ""  # content-free fill dropped to the empty stub
+    assert out["payload"] == "..."  # left out, and says so
     assert _preserved_leaves(out, source) == 1  # only "id":"abc", NOT the "..."
+
+
+# ── A top-level value left out of an object says so ──────────────────────────
+#
+# Each test says which kind it is: BEHAVIOR (it fails against the alternative its
+# docstring names — the old ``""`` stub unless it says otherwise) or
+# COMPATIBILITY (it holds either way and guards the change's edges).
+
+
+def _bundled_thread() -> tuple[str, dict[str, str]]:
+    from memtomem_stm.demo_server import demo_issue_thread
+
+    fn = getattr(demo_issue_thread, "fn", demo_issue_thread)
+    text = fn()
+    return text, json.loads(text)
+
+
+def test_left_out_string_is_marked_not_emptied() -> None:
+    """BEHAVIOR. The bundled issue thread at the budget the proxy hands over under
+    the Korean preset (65% of 10,036): the one section with no room reads
+    ``"..."``, and no section reads ``""``."""
+    text, source = _bundled_thread()
+    out = json.loads(FieldExtractCompressor().compress(text, max_chars=6524))
+    assert list(out) == list(source)
+    assert out["Reproduction"] == "..."
+    assert "" not in out.values()
+    assert out["Final decision"] == source["Final decision"]
+
+
+def test_empty_source_string_stays_distinguishable_from_a_left_out_one() -> None:
+    """BEHAVIOR. An empty source value stays ``""`` and a left-out one reads
+    ``"..."``, so the two can be told apart."""
+    source = {"note": "", "body": "x" * 100, "id": 7}
+    raw = FieldExtractCompressor()._fit_extracted(source, 36)
+    assert raw == '{"note": "", "body": "...", "id": 7}'
+    assert len(raw) == 36  # no room for a character of ``body``
+
+
+def test_oversized_scalar_left_out_is_marked() -> None:
+    """BEHAVIOR. A non-string scalar too long to keep as its own stub is marked
+    the same way."""
+    source = {"n": 10**90, "body": "x" * 100, "id": 7}
+    out = json.loads(FieldExtractCompressor()._fit_extracted(source, 40))
+    assert out == {"n": "...", "body": "...", "id": 7}
+
+
+def test_string_no_longer_than_the_marker_is_its_own_stub() -> None:
+    """BEHAVIOR (against a stub that marks every non-empty string). Showing a
+    string whose JSON form fits in the marker's costs nothing more than marking
+    it, so it is kept; otherwise the all-marker skeleton (24 characters here)
+    would not fit this budget and the whole object would floor to ``{}``."""
+    out = FieldExtractCompressor()._fit_extracted({"a": "x", "b": "y" * 100}, 22)
+    assert out == '{"a": "x", "b": "..."}'
+    assert len(out) == 22
+
+
+def test_own_stub_rule_counts_serialized_length() -> None:
+    """BEHAVIOR (against ``len(value) <= 3``). The rule compares JSON forms, which
+    is what the budget counts: two newlines serialize to six characters and are
+    marked, two Hangul characters serialize to four and are kept."""
+    c = FieldExtractCompressor()
+    assert c._fit_extracted({"a": "\n\n", "b": "y" * 100}, 24) == '{"a": "...", "b": "..."}'
+    assert c._fit_extracted({"a": "한글", "b": "y" * 100}, 23) == '{"a": "한글", "b": "..."}'
+
+
+def test_literal_ellipsis_beside_a_left_out_value_scores_one_leaf() -> None:
+    """BEHAVIOR for the metric: a source value that is literally ``"..."`` beside a
+    left-out one gives two ``"..."`` values, of which one is the source's. Scoring
+    against the whole source pool counted both.
+
+    COMPATIBILITY for the compressor: the literal value survives as itself."""
+    source = {"a": "...", "b": "x" * 100}
+    out = json.loads(FieldExtractCompressor()._fit_extracted(source, 24))
+    assert out == {"a": "...", "b": "..."}
+    assert _preserved_leaves(out, source) == 1
+
+
+def test_left_out_marker_moves_the_skeleton_threshold() -> None:
+    """BEHAVIOR. The marker makes the all-stub skeleton 3 characters longer per
+    marked value, so the budget at which every key is kept moves up by that much.
+    Here it was 48 and is 51; from 48 to 50 the object now drops to the
+    keys-omitted marker, where it used to show ``a`` and ``b`` in full."""
+    c = FieldExtractCompressor()
+    data = {"a": [0, 1, 2, 3], "b": [0], "blob": "x" * 100}
+    for budget in (48, 49, 50):
+        assert c._fit_extracted(data, budget) == '{"_truncated": "3 of 3 keys omitted"}'
+    assert json.loads(c._fit_extracted(data, 51))["blob"] == "xxxxxxx..."
+
+
+def test_marker_can_cost_a_sibling_more_than_its_own_length() -> None:
+    """BEHAVIOR. The content given up for a marker is not bounded by its 3
+    characters: at a budget where a sibling fit exactly, that sibling becomes the
+    shortened value. With the ``""`` stub this budget kept the whole array."""
+    out = FieldExtractCompressor()._fit_extracted({"a": ["z" * 60, 1], "b": "x" * 100}, 83)
+    assert json.loads(out) == {
+        "a": ["z" * 27 + "...", "... (1 of 2 items omitted)"],
+        "b": "...",
+    }
+    assert len(out) <= 83
+
+
+def test_losses_the_marker_does_not_cover() -> None:
+    """BEHAVIOR (both outputs differ from the ``""`` stub's). The marker is for a
+    top-level value kept as its stub. Two paths stay unmarked and are reached at
+    these budgets only because the skeleton grew:
+
+    * a nested object pushed onto the shortened path can lose a trailing key with
+      no ``_truncated`` marker when that marker does not fit (``y`` here; with the
+      ``""`` stub both nested strings fit);
+    * when not even the keys-omitted marker fits, the object floors to ``{}``
+      (it was ``{"a": ""}``)."""
+    c = FieldExtractCompressor()
+    nested = c._fit_extracted({"a": {"x": "abc", "y": "def"}, "b": "z" * 100}, 41)
+    assert json.loads(nested) == {"a": {"x": "abc"}, "b": "..."}
+    assert c._fit_extracted({"a": "x" * 100}, 11) == "{}"
+
+
+def test_object_that_fits_whole_is_returned_whole() -> None:
+    """BEHAVIOR (against the marker without the whole-object check; with the old
+    ``""`` stub these budgets returned the object too). A shape stub can be longer
+    than its container — ``"[1 items]"`` for ``[0]`` — and the two markers add 6
+    more, so the all-stub skeleton (42 characters here, 36 with ``""`` stubs)
+    overflows budgets the compact object (36) fits. The object is returned, not
+    the keys-omitted marker. ``compress`` is given the indented form so the router's own
+    whole-value check (on that form, 52 characters) does not answer first."""
+    data = {"a": [0], "b": "xxxx", "c": "xxxx"}
+    compact = json.dumps(data)
+    assert len(compact) == 36
+    c = FieldExtractCompressor()
+    for budget in range(36, 52):
+        assert c.compress(json.dumps(data, indent=2), max_chars=budget) == compact, budget
+    assert c._fit_extracted(data, 35) == "{}"
+
+
+def test_metric_scores_by_place_not_by_text() -> None:
+    """BEHAVIOR for the metric. A generated placeholder whose text equals a real
+    value elsewhere in the source must not score.
+
+    * The keys-omitted marker ``"4 of 4 keys omitted"`` under the generated
+      ``_truncated`` key, in a source whose key ``d`` holds that very text.
+    * The left-out first item of a list whose second item is literally
+      ``"..."``.
+    * A shape stub whose text equals a string inside the container it replaced."""
+    source = {"a": "x" * 100, "b": "y" * 100, "c": "z" * 100, "d": "4 of 4 keys omitted"}
+    assert _preserved_leaves({"_truncated": "4 of 4 keys omitted"}, source) == 0
+    assert _preserved_leaves({"d": "4 of 4 keys omitted"}, source) == 1
+
+    listed = ["x" * 100, "..."]
+    assert _preserved_leaves(["...", "... (1 of 2 items omitted)"], listed) == 0
+    assert _preserved_leaves(["xx...", "..."], listed) == 2
+
+    # A shape stub standing where the source has a container, when that container
+    # holds a string with the stub's text.
+    assert _preserved_leaves({"a": "[2 items]"}, {"a": ["[2 items]", "x" * 100]}) == 0
+
+
+def test_bundled_thread_fill_is_monotone_and_within_budget() -> None:
+    """COMPATIBILITY. Over the bundled thread, output never exceeds the budget
+    and the source characters it preserves never decrease as the budget grows."""
+    text, source = _bundled_thread()
+    c = FieldExtractCompressor()
+
+    def preserved_chars(out: dict[str, str]) -> int:
+        total = 0
+        for key, value in out.items():
+            if key not in source:
+                continue  # the keys-omitted marker of the smallest budgets
+            src = source[key]
+            if value == src:
+                total += len(src)
+            elif value != "..." and value.endswith("...") and src.startswith(value[:-3]):
+                total += len(value) - 3
+        return total
+
+    prev = -1
+    for budget in range(40, len(text) + 60, 3):
+        raw = c.compress(text, max_chars=budget)
+        assert len(raw) <= budget, budget
+        chars = preserved_chars(json.loads(raw))
+        assert chars >= prev, budget
+        prev = chars
+    assert prev == sum(len(v) for v in source.values())
 
 
 _LIST_MONO_FIXTURES: dict[str, object] = {
@@ -857,9 +1043,15 @@ def test_dict_small_container_full_fits_after_larger_prefix_overflows() -> None:
     early-break search wrongly stubbed ``b``."""
     c = FieldExtractCompressor()
     data = {"a": [0, 1, 2, 3], "b": [0], "blob": "x" * 100}
-    out = c._fit_extracted(data, 48)
+    # 51 is the smallest budget the all-stub skeleton fits, now that ``blob``'s
+    # stub is the 3-character marker (it was 48), and so the budget at which the
+    # prefix-of-1 (``b`` still a stub) overflows while both full values fit. With
+    # the old ``""`` stub that prefix cost 49 and fit at 51, so the early-break
+    # scenario is exercised here only under the marker's cost. The shift itself
+    # is pinned in ``test_left_out_marker_moves_the_skeleton_threshold``.
+    out = c._fit_extracted(data, 51)
     parsed = json.loads(out)
-    assert len(out) <= 48
+    assert len(out) <= 51
     assert parsed["a"] == [0, 1, 2, 3]
     assert parsed["b"] == [0]  # the small container survives FULL, not "[1 items]"
 
