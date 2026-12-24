@@ -32,6 +32,7 @@ class _Host:
         self.registered: set[str] = set()
         self.failing: dict[str, Exception | int] = {}
         self.add_rc = 0
+        self.remove_rc = 0
         self.calls: list[list[str]] = []
         self.timeouts: list[int] = []
 
@@ -40,7 +41,7 @@ class _Host:
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         verb, name = argv[2], argv[3]
-        rc = self.add_rc if verb == "add" else 0
+        rc = {"add": self.add_rc, "remove": self.remove_rc}.get(verb, 0)
         if verb == "get":
             self.timeouts.append(timeout)
             failure = self.failing.get(name)
@@ -247,22 +248,23 @@ def test_a_failed_claude_add_does_not_fall_back_beside_an_alias_entry(config, ho
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("remove_rc", [0, 1], ids=["removed", "remove-failed"])
 @pytest.mark.parametrize("chosen", ["flag", "prompt"])
-def test_a_failed_replacement_says_the_old_registration_is_gone(config, host, chosen):
-    before = _mcp_json({"mms": {"command": "mms"}})
+def test_a_failed_replacement_falls_back_beside_an_alias_entry(config, host, chosen, remove_rc):
+    """The old registration may be gone, so keeping only ``mms`` could leave no STM at all."""
+    _mcp_json({"mms": {"command": "mms"}})
     host.registered = {"memtomem-stm"}
     host.add_rc = 1
+    host.remove_rc = remove_rc
     if chosen == "flag":
         result = _register(config, "claude", "--replace-registration")
     else:  # 1 = Claude Code, then 2 = Replace
         result = CliRunner().invoke(cli, ["register", "--config", str(config)], input="1\n2\n")
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 0, result.output
     assert [verb for verb, _ in host.did()] == ["get", "remove", "add"]
-    assert (
-        "the previous Claude Code registration was removed and the new one was not added; "
-        ".mcp.json has a server named 'mms'"
-    ) in result.output
-    assert Path(".mcp.json").read_text(encoding="utf-8") == before
+    servers = json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["mms"] == {"command": "mms"}
+    assert "memtomem-stm" in servers
 
 
 @pytest.mark.parametrize("chosen", ["flag", "prompt"])
