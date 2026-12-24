@@ -146,8 +146,8 @@ def description_budget_doctor_checks(
     is not itself a fault -- a deliberately lower per-server cap is a valid
     choice -- but it decides where an edit has to land, and getting that wrong
     is the silent failure this check exists for. A WARN spells it out and ends
-    with the scope note; a PASS shows the ``min(...)`` levels and one clause of
-    scope, and nothing else.
+    with the scope note; a PASS is its verdict (or why truncation was not
+    assessed), the ``min(...)`` levels and one clause of scope.
     """
     checks: list[DoctorCheck] = []
     global_cap = config.max_description_chars

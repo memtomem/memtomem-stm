@@ -103,13 +103,14 @@ changes inline only. See the deprecation policy in
 
 - `mms doctor` prints a short `description budget` row when there is nothing
   to change. Each passing row repeated the cap arithmetic, a sentence on which
-  level binds and a five-sentence scope note — about 600 characters per
+  level binds and a three-sentence scope note — about 700 characters per
   upstream — which buried the rows that did warn. **Behavior change**: a PASS
   detail is now `all N assessed descriptions fit whole (longest L chars); cap
   C = min(server …, global …[, host …]); as of the next start; exposure
   filtering and any host-side cut are not measured`. It says "assessed", and
   names tools hidden by config as not counted; when every discovered tool is
-  hidden it says so instead of `all 0 … (longest 0 chars)`. WARN rows keep
+  hidden it says so instead of `all 0 … (longest 0 chars)`, and with nothing
+  probed it keeps the reason truncation was not assessed. WARN rows keep
   the full text, whose scope note now says the effective configuration, not
   the config file. `--json` `detail` changes with the text; ids, labels and
   statuses do not.
