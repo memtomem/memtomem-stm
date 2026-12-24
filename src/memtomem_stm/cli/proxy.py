@@ -1381,9 +1381,10 @@ def _register_with_claude_code(
 ) -> tuple[bool, str]:
     """Run ``claude mcp add``; return ``(success, failure_reason)``.
 
-    ``failure_reason`` is one of ``"not_installed"``, ``"timeout"``,
-    ``"failed"``. After a timeout the entry may exist: the CLI writes it well
-    before it exits. The caller must not add a second one then (#1864).
+    ``failure_reason`` is ``"not_installed"``, ``"failed"`` when the CLI ended
+    with an error status, or else what cut it short, worded to follow
+    "`claude mcp add`". The entry may exist then, because the CLI writes it
+    well before it exits, so the caller must not add a second one (#1864).
     """
     cmd = ["claude", "mcp", "add", name, "-s", "user"]
     for key, value in (env or {}).items():
@@ -1394,11 +1395,13 @@ def _register_with_claude_code(
     except FileNotFoundError:
         return (False, "not_installed")
     except subprocess.TimeoutExpired:
-        return (False, "timeout")
-    except OSError:
-        return (False, "failed")
+        return (False, "timed out")
+    except OSError as exc:
+        return (False, f"gave no result ({type(exc).__name__})")
     if result.returncode == 0:
         return (True, "")
+    if result.returncode < 0:
+        return (False, f"was killed (status {result.returncode})")
     return (False, "failed")
 
 
@@ -2277,10 +2280,11 @@ def _fall_back_to_mcp_json(
             "the 'memtomem-stm' entry this project's .mcp.json already had was kept as it is "
             "and was not checked"
             if outcome == "kept"
-            else "STM is now registered in this project's .mcp.json only"
+            else "'memtomem-stm' was written to this project's .mcp.json instead"
         )
         click.echo(
-            f"{_warn('Note:')} the previous Claude Code registration was removed; {now}.",
+            f"{_warn('Note:')} the previous user-scope Claude Code registration was removed; "
+            f"{now}.",
             err=_SETUP_JSON_MODE.get(),
         )
     return alias_kept
@@ -2526,10 +2530,10 @@ def _run_mcp_integration(
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
             return False
 
-        if reason == "timeout":
+        if reason not in ("not_installed", "failed"):
             gone = "the previous registration was removed, and " if removed else ""
             raise click.ClickException(
-                f"`claude mcp add` timed out: {gone}it is not known whether the new one was "
+                f"`claude mcp add` {reason}: {gone}it is not known whether the new one was "
                 "added, so .mcp.json was not written either. Run `claude mcp get memtomem-stm` "
                 "by hand; if it finds no server, run "
                 f"{_register_command_hint('claude', config_path)}"

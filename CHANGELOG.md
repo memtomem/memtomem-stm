@@ -46,14 +46,15 @@ changes inline only. See the deprecation policy in
   step fails, or with none without saying so. With `--replace-registration`, a
   failed `claude mcp remove` was ignored and a second entry was added, in user
   scope beside a local- or project-scope one or in `.mcp.json`; and an add that
-  timed out fell back to `.mcp.json` although Claude Code may have written the
-  entry already. **Behavior change**: both now end the command with exit 1,
-  nothing further added, and the lookup to run by hand; a replacement is
-  refused, with nothing removed, when the current directory's `.mcp.json`
-  cannot take the entry, because a failed add falls back to it; and once the
-  old registration is removed, the output says so if the add then fails, in the
-  `--json` `message` too. `mms init` does the same at its registration step,
-  after the config is saved (#1864).
+  timed out or was killed fell back to `.mcp.json` although Claude Code may
+  have written the entry already. **Behavior change**: both now end the command
+  with exit 1, nothing further added, and the lookup to run by hand; a
+  replacement is refused, with nothing removed, when the current directory's
+  `.mcp.json` cannot take the entry, because a failed add falls back to it; and
+  once the old registration is removed, the output says so if the add then
+  fails: under `--json` in the `message` when the command fails, on stderr when
+  the fallback works. `mms init` does the same at its registration step, after
+  the config is saved (#1864).
 - **Tools past the first page of an upstream's `tools/list` are proxied
   (#1834).** STM read one page and ignored `nextCursor`, so later tools were
   neither advertised nor callable, and nothing was logged. Discovery, the

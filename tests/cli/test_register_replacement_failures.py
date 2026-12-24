@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,10 @@ NAME = "memtomem-stm"
 
 
 class _Claude:
-    """``claude mcp``: ``fails`` maps a verb to a status or an exception."""
+    """``claude mcp``: ``fails`` maps a verb to a status or an exception.
+
+    Project scope is the current directory's ``.mcp.json``, which only ``get`` reads.
+    """
 
     def __init__(self) -> None:
         self.scopes: dict[str, set[str]] = {"user": set(), "local": set()}
@@ -41,7 +45,8 @@ class _Claude:
         user = self.scopes["user"]
         rc = 0
         if verb == "get":
-            rc = 0 if any(name in scope for scope in self.scopes.values()) else 1
+            known = [*self.scopes.values(), self._project_scope()]
+            rc = 0 if any(name in scope for scope in known) else 1
         elif failure is None or self.acts_before_failing:
             rc = int((name in user) == (verb == "add"))
             (user.add if verb == "add" else user.discard)(name)
@@ -50,6 +55,14 @@ class _Claude:
         if isinstance(failure, Exception):
             raise failure
         return subprocess.CompletedProcess(argv, rc if failure is None else failure, "", "")
+
+    @staticmethod
+    def _project_scope() -> set[str]:
+        try:
+            servers = json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return set()
+        return set(servers) if isinstance(servers, dict) else set()
 
 
 @pytest.fixture
@@ -127,22 +140,32 @@ def test_a_registration_in_another_scope_is_not_joined_by_a_second(config, claud
     assert "a replacement changes user scope only" in told
 
 
-# ------------------------------------------------------------ the add times out
+# ------------------------------------------------------------ the add is cut short
 
 
+@pytest.mark.parametrize(
+    ("failure", "what"),
+    [
+        (subprocess.TimeoutExpired("claude", 5), "timed out"),
+        (-9, "was killed (status -9)"),
+        (PermissionError("x"), "gave no result (PermissionError)"),
+    ],
+    ids=["timeout", "killed", "os-error"],
+)
 @pytest.mark.parametrize("written", [True, False], ids=["written", "not-written"])
 @pytest.mark.parametrize("how", ["plain", "flag", "json", "prompt"])
-def test_a_timed_out_add_does_not_fall_back(config, claude, how, written):
+def test_an_add_cut_short_does_not_fall_back(config, claude, how, written, failure, what):
     replacing = how != "plain"
     if replacing:
         claude.scopes["user"] = {NAME}
-    claude.fails["add"] = subprocess.TimeoutExpired("claude", 5)
+    claude.fails["add"] = failure
     claude.acts_before_failing = written
     result, told = _run(config, how)
     assert result.exit_code == 1, result.output
     assert claude.verbs[-1] == "add"
     assert claude.scopes["user"] == ({NAME} if written else set())
     assert not Path(".mcp.json").exists()
+    assert f"`claude mcp add` {what}: " in told
     assert "it is not known whether the new one was added" in told
     assert ("the previous registration was removed" in told) is replacing
     assert "`claude mcp get memtomem-stm`" in told
@@ -158,12 +181,27 @@ BROKEN = {
     "entry": (b'{"mcpServers": {"memtomem-stm": 1}}', "entry must be an object, got int"),
     "digits": (b'{"n": ' + b"9" * 5000 + b"}", "could not be parsed (ValueError)"),
 }
+
+
+@pytest.fixture
+def default_digit_limit():
+    """The ``digits`` text is sized against the default; the environment can raise it."""
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+
 BAD_ENV = b'{"mcpServers": {"memtomem-stm": {"command": "x", "env": 1}}}'
 
 
 @REPLACING
 @pytest.mark.parametrize("kind", BROKEN)
-def test_an_unusable_fallback_refuses_before_the_remove(config, claude, how, kind):
+def test_an_unusable_fallback_refuses_before_the_remove(
+    config, claude, how, kind, default_digit_limit
+):
     text, cause = BROKEN[kind]
     Path(".mcp.json").write_bytes(text)
     claude.scopes["user"] = {NAME}
@@ -253,8 +291,19 @@ def test_a_fallback_after_a_remove_says_the_old_registration_is_gone(config, cla
     result, told = _run(config, how)
     assert result.exit_code == 0, result.output
     assert NAME in json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
-    assert "the previous Claude Code registration was removed" in told
-    assert "STM is now registered in this project's .mcp.json only" in told
+    assert "the previous user-scope Claude Code registration was removed" in told
+    assert "'memtomem-stm' was written to this project's .mcp.json instead" in told
+
+
+def test_a_fallback_does_not_claim_to_be_the_only_registration(config, claude):
+    """An entry that sat in local scope beside the user one is still there."""
+    claude.scopes = {"user": {NAME}, "local": {NAME}}
+    claude.fails["add"] = 1
+    result, told = _run(config, "flag")
+    assert result.exit_code == 0, result.output
+    assert claude.scopes == {"user": set(), "local": {NAME}}
+    assert "previous user-scope Claude Code registration was removed" in told
+    assert "only" not in told.split("Note: the previous")[1].splitlines()[0]
 
 
 def test_a_kept_project_entry_is_not_called_a_registration_of_stm(config, claude):
@@ -264,7 +313,7 @@ def test_a_kept_project_entry_is_not_called_a_registration_of_stm(config, claude
     result, told = _run(config, "prompt")
     assert result.exit_code == 0, result.output
     assert "was kept as it is and was not checked" in told
-    assert "STM is now registered" not in told
+    assert "was written to" not in told
 
 
 def test_a_first_fallback_does_not_mention_a_removal(config, claude):
@@ -274,18 +323,14 @@ def test_a_first_fallback_does_not_mention_a_removal(config, claude):
     assert "removed" not in told
 
 
-def test_an_add_that_cannot_be_run_falls_back(config, claude):
-    claude.fails["add"] = PermissionError("x")
-    result, told = _run(config, "plain")
-    assert result.exit_code == 0, result.output
-    assert "claude mcp add failed" in told
-    assert Path(".mcp.json").exists()
-
-
 @pytest.mark.parametrize("how", ["flag", "json"])
 def test_an_alias_entry_keeps_its_own_remedy(config, claude, how):
-    """Nothing was removed, so the failed add leaves ``mms`` in the file alone."""
-    Path(".mcp.json").write_text(json.dumps({"mcpServers": {"mms": {"command": "mms"}}}))
+    """Nothing was removed, so the failed add leaves ``mms`` in the file alone.
+
+    It appears while the add runs: the lookup would have found it before that.
+    """
+    text = json.dumps({"mcpServers": {"mms": {"command": "mms"}}})
+    claude.after["add"] = lambda: Path(".mcp.json").write_text(text, encoding="utf-8")
     claude.fails["add"] = 1
     result, told = _run(config, how)
     assert result.exit_code == 1, result.output
