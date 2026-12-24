@@ -7992,6 +7992,92 @@ class TestAddFromClients:
         assert "--command" in result.output
         assert "--header" in result.output
 
+    def _one_importable_candidate(self):
+        return [_cand("echo", "Claude Desktop", raw={"command": "python3", "args": ["-c", "pass"]})]
+
+    def test_import_alone_saves_the_candidate_the_rejection_tests_use(
+        self, runner, config, monkeypatch
+    ):
+        """Control for the rejection tests below: the same invocation without a
+        per-server option reaches the import and writes the candidate."""
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+
+        result = runner.invoke(cli, ["add", "--import", "--all", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        servers = json.loads(config.read_text(encoding="utf-8"))["upstream_servers"]
+        assert set(servers) == {"echo"}
+        assert servers["echo"]["compression"] == "auto"
+        assert "max_result_chars" not in servers["echo"]
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [
+            ("--transport", "sse"),
+            ("--compression", "truncate"),
+            ("--max-chars", "500"),
+            # Passing an option's own default is still passing an option the
+            # import does not read.
+            ("--transport", "stdio"),
+            ("--compression", "auto"),
+        ],
+    )
+    def test_rejects_a_per_server_option_the_import_does_not_apply(
+        self, runner, config, monkeypatch, option, value
+    ):
+        """The import writes each entry's transport from its discovered
+        definition, ``auto`` compression and no budget, so one of these options
+        next to it would be accepted and dropped (#1845)."""
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(cli, ["add", "--import", "--all", option, value, *_cfg_args(config)])
+
+        assert result.exit_code == 2, result.output
+        assert f"--from-clients cannot be combined with: {option}." in result.output
+        assert config.read_bytes() == before
+
+    def test_rejection_names_every_conflicting_input_at_once(self, runner, config, monkeypatch):
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(
+            cli,
+            [
+                "add",
+                "--import",
+                "--all",
+                "--max-chars",
+                "500",
+                "--compression",
+                "none",
+                "--transport",
+                "sse",
+                "--prefix",
+                "fs",
+                *_cfg_args(config),
+            ],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert (
+            "--from-clients cannot be combined with: "
+            "--prefix, --transport, --compression, --max-chars."
+        ) in result.output
+        assert config.read_bytes() == before
+
+    def test_help_lists_every_input_the_import_rejects(self, runner):
+        result = runner.invoke(cli, ["add", "--help"])
+
+        assert result.exit_code == 0, result.output
+        assert (
+            "Incompatible with NAME / --prefix / --command / --args / --url / --env / "
+            "--header / --transport / --compression / --max-chars."
+        ) in " ".join(result.output.split())
+
     def test_validate_flag_probes_only_picked_servers(self, runner, config, monkeypatch):
         """With --validate, the selected subset gets probed; unpicked
         candidates must not reach _probe_servers (would be surprising
@@ -17975,6 +18061,12 @@ class TestDoctor:
         assert check is not None
         assert check["status"] == "PASS"
         assert check["next_action"] is None
+        # A PASS is the verdict, the levels and one clause of scope.
+        assert check["detail"] == (
+            "all 1 assessed descriptions fit whole (longest 300 chars); "
+            "cap 4000 = min(server 4000 (default), global 4000 (default)); "
+            "as of the next start; exposure filtering and any host-side cut are not measured"
+        )
         payload = json.loads(result.output)
         assert set(payload["servers"]["fake"]) == {
             "connected",

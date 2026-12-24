@@ -51,6 +51,7 @@ mms try
 ```
 
 ```text
+Trial settings: selective compression with a configured budget of 2,000 characters
 Direct MCP: 10,036 text characters
 STM: 1,494 text characters including follow-up responses
 Follow-up calls: 1
@@ -61,6 +62,10 @@ Earlier decision: cache TTLs above one hour served stale issue data in the March
 
 These are measured text lengths for the bundled example, with memory surfacing
 off. STM retrieves the decision from the thread and checks its evidence. The
+`Trial settings` line names the settings the trial reads the thread under. A
+server you add gets `auto` compression with a configured budget of 16,000
+characters unless your config sets another; the bundled thread fits that
+budget, so under those defaults STM does not compress it. The
 last two lines come from a second read with surfacing on, against a bundled
 stand-in that returns one fixed memory; with your own
 [memtomem LTM server](https://github.com/memtomem/memtomem-stm/blob/main/docs/surfacing.md)
@@ -140,6 +145,19 @@ with `{"topic": "cache"}`. A client may display the same MCP wire tool as
 `mcp__memtomem-stm__demo__demo_search`; `demo__demo_search` is the alias STM
 advertises, while the leading `mcp__<client-server>__` portion is added only by
 some client UIs.
+
+Then ask it for the issue thread `mms try` reads:
+
+```text
+Use the demo__demo_issue_thread tool: what was the final decision?
+```
+
+STM returns a table of contents in place of the 10,036-character thread, and
+the client is expected to follow up with `stm_proxy_select_chunks` for the
+`Final decision` section. `mms stats --week --source mcp` shows the call and
+its follow-up; the
+[Getting Started guide](https://github.com/memtomem/memtomem-stm/blob/main/docs/getting-started.md#5-call-a-proxied-tool)
+has the line to expect.
 
 The filesystem path is separate from the bundled demo. Register it before
 asking for `fs__read_file`:
