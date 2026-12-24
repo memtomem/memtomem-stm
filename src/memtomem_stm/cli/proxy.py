@@ -4609,7 +4609,7 @@ mms import --apply writes ~/.mms/registry.toml instead.
     "Reuses init's discovery + TUI flow. Skips candidates already registered "
     "in this config. "
     "Incompatible with NAME / --prefix / --command / --args / --url / --env "
-    "/ --header.",
+    "/ --header / --transport / --compression / --max-chars.",
 )
 @click.option(
     "--all",
@@ -4715,6 +4715,19 @@ def add(
             conflicts.append("--env")
         if header_pairs:
             conflicts.append("--header")
+        # These three have defaults the import never reads either, so the
+        # question is whether the option was passed, not what value it holds:
+        # `--compression auto` next to `--import` is as unread as `truncate`.
+        # Click records a source only for a parsed command line: under
+        # `ctx.invoke(add, ...)` there is none, and all three count as passed.
+        ctx = click.get_current_context()
+        for param, flag in (
+            ("transport", "--transport"),
+            ("compression", "--compression"),
+            ("max_result_chars", "--max-chars"),
+        ):
+            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT:
+                conflicts.append(flag)
         if conflicts:
             raise click.UsageError(
                 f"--from-clients cannot be combined with: {', '.join(conflicts)}."
