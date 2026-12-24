@@ -157,6 +157,16 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms register` and `mms init` no longer add a second registration beside one
+  they failed to see. The check for an existing one asked for `memtomem-stm`
+  only, so an entry under `mms`, the shorter name `mms add` suggests, was
+  missed; and it read a lookup that ran out of time as "not registered",
+  which `claude mcp get` does when the registered gateway takes 5 seconds or
+  more to start. **Behavior change**: an existing `mms` entry in Claude Code,
+  Codex or the project `.mcp.json` is kept and reported, and
+  `--replace-registration` exits 1 without touching it; each lookup may take
+  15 seconds; and a lookup that times out or cannot be run ends the command
+  with exit 1 and nothing added, where it went on to add the entry (#1861).
 - `mms doctor` no longer concludes that memory surfacing is disabled from one
   unanswered daemon probe. With the shared-daemon route and no daemon for the
   settings doctor resolved, the `ltm server` row said LTM-dependent features

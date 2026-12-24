@@ -5862,6 +5862,7 @@ class TestInitMcpRegistration:
         ``claude mcp add`` runs successfully."""
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # `claude mcp get` → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=0),  # `claude mcp add` → success
         ]
         result = runner.invoke(
@@ -5869,11 +5870,12 @@ class TestInitMcpRegistration:
         )
         assert result.exit_code == 0, result.output
         assert "Registered with Claude Code" in result.output
-        assert len(fake_claude["calls"]) == 2
+        assert len(fake_claude["calls"]) == 3
         # First call: pre-check
         assert fake_claude["calls"][0][:4] == ["claude", "mcp", "get", "memtomem-stm"]
-        # Second call: actual add, with -s user and the server command
-        add_cmd = fake_claude["calls"][1]
+        assert fake_claude["calls"][1] == ["claude", "mcp", "get", "mms"]
+        # Last call: actual add, with -s user and the server command
+        add_cmd = fake_claude["calls"][2]
         assert add_cmd[:6] == ["claude", "mcp", "add", "memtomem-stm", "-s", "user"]
         assert "-e" in add_cmd
         assert any(arg.startswith("MEMTOMEM_STM_PROXY__CONFIG_PATH=") for arg in add_cmd)
@@ -5982,6 +5984,7 @@ class TestInitMcpRegistration:
         monkeypatch.chdir(tmp_path)
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # mcp get → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             subprocess.TimeoutExpired(cmd="claude", timeout=5),  # mcp add → timeout
         ]
         result = runner.invoke(
@@ -5999,6 +6002,7 @@ class TestInitMcpRegistration:
         monkeypatch.chdir(tmp_path)
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # mcp get → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=2, stderr="some unexpected error"),
         ]
         result = runner.invoke(
@@ -6053,6 +6057,7 @@ class TestInitMcpRegistration:
         the interactive prompt."""
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # pre-check: not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=0),  # add: success
         ]
         result = runner.invoke(
@@ -6063,7 +6068,7 @@ class TestInitMcpRegistration:
         assert result.exit_code == 0, result.output
         assert "Register memtomem-stm with an MCP client?" not in result.output
         assert "Registered with Claude Code" in result.output
-        assert len(fake_claude["calls"]) == 2
+        assert len(fake_claude["calls"]) == 3
 
     def test_mcp_flag_claude_keeps_existing_on_duplicate_noninteractive(
         self, runner, config, no_discovery, fake_claude
@@ -6612,13 +6617,14 @@ class TestRegisterCommand:
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),
+            _FakeClaudeResult(returncode=1),
             _FakeClaudeResult(returncode=0),
         ]
         result = runner.invoke(cli, ["register", "--client", "claude", *_cfg_args(config)])
         assert result.exit_code == 0, result.output
         assert "Registered with Claude Code" in result.output
         assert "Select" not in result.output
-        add_cmd = fake_claude["calls"][1]
+        add_cmd = fake_claude["calls"][2]
         assert os.path.isabs(add_cmd[add_cmd.index("--") + 1])
         assert "MEMTOMEM_STM_SURFACING__PERSIST_QUERY_TEXT=false" in add_cmd
         assert "MEMTOMEM_STM_SURFACING__USE_DAEMON=true" in add_cmd
@@ -6630,7 +6636,7 @@ class TestRegisterCommand:
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
         calls: list[list[str]] = []
-        script = [_FakeClaudeResult(returncode=1), _FakeClaudeResult(returncode=0)]
+        script = [_FakeClaudeResult(returncode=rc) for rc in (1, 1, 0)]
 
         def fake_codex(cmd, timeout=5):
             calls.append(list(cmd))
@@ -6641,9 +6647,10 @@ class TestRegisterCommand:
         assert result.exit_code == 0, result.output
         assert "Registered with Codex" in result.output
         assert calls[0][:4] == ["codex", "mcp", "get", "memtomem-stm"]
-        assert calls[1][:4] == ["codex", "mcp", "add", "memtomem-stm"]
-        assert "--env" in calls[1]
-        _assert_registration_channel(_cli_env(calls[1][: calls[1].index("--")], "--env"))
+        assert calls[1] == ["codex", "mcp", "get", "mms"]
+        assert calls[2][:4] == ["codex", "mcp", "add", "memtomem-stm"]
+        assert "--env" in calls[2]
+        _assert_registration_channel(_cli_env(calls[2][: calls[2].index("--")], "--env"))
 
     def test_register_json_keeps_existing_until_explicit_replace(
         self, runner, config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6691,7 +6698,7 @@ class TestRegisterCommand:
         from memtomem_stm.cli import proxy as proxy_mod
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -6706,7 +6713,7 @@ class TestRegisterCommand:
         from memtomem_stm.cli import proxy as proxy_mod
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -6728,7 +6735,7 @@ class TestRegisterCommand:
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
         register = Mock()
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: True)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: "memtomem-stm")
         monkeypatch.setattr(proxy_mod, "_capture_codex_registration", lambda: _CODEX_STDIO_SNAPSHOT)
         monkeypatch.setattr(proxy_mod, "_remove_from_codex", lambda: False)
         monkeypatch.setattr(proxy_mod, "_register_with_codex", register)
@@ -7129,7 +7136,7 @@ class TestRegisterCommand:
         monkeypatch.setattr(
             proxy_mod.shutil, "which", lambda command: "/bin/codex" if command == "codex" else None
         )
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -7186,7 +7193,7 @@ class TestRegisterCommand:
         monkeypatch.setattr(
             proxy_mod.shutil, "which", lambda command: "/bin/codex" if command == "codex" else None
         )
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod, "_register_with_codex", lambda *_args, **_kwargs: (True, "ok")
         )

@@ -210,7 +210,11 @@ Options:
 
 Re-runs the 3-way MCP-client registration prompt from `init` without re-entering the first-time setup wizard. Use this after `mms init` if you initially picked "skip", or when registering the same STM install with a second client.
 
-Requires that `mms init` has already been run so the config file exists — otherwise exits with an error and a hint. Safe to re-run: pre-checks existing Claude Code registration and defaults to **keep** when already registered (no-op — existing registration is preserved even with `--client claude`).
+Requires that `mms init` has already been run so the config file exists — otherwise exits with an error and a hint. Safe to re-run: pre-checks the selected client's existing registration and defaults to **keep** when already registered (no-op — existing registration is preserved even with `--client claude`).
+
+The pre-check looks for a server named `memtomem-stm` and then for `mms`, the shorter name the [`health --names`](#health) note suggests. An `mms` entry is kept and nothing is added beside it. That is a name match, so `--replace-registration` refuses instead of touching it, and names the command that removes it. If the entry is not STM, `--client skip` prints the manual steps.
+
+For Claude Code and Codex the pre-check runs `<client> mcp get` and waits up to 15 seconds for each name, because `claude mcp get` starts a registered server before it answers. If a lookup times out or cannot be run, the command adds nothing, exits 1, and names the lookup to run by hand. `init` does the same at its registration step, after the config is saved.
 
 ```bash
 mms register              # interactive prompt

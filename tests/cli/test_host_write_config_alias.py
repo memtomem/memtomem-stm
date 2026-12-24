@@ -450,7 +450,7 @@ def test_register_claude_fallback_to_the_config_as_mcp_json_is_refused(home, mon
     # fails and falls back to ./.mcp.json, which is the proxy config.
     config = home / "proj" / ".mcp.json"
     config.write_text(json.dumps(_config_doc(), indent=2), encoding="utf-8")
-    monkeypatch.setattr(proxy_module, "_check_already_registered", lambda *a, **k: False)
+    monkeypatch.setattr(proxy_module, "_registered_name", lambda *a, **k: None)
     monkeypatch.setattr(
         proxy_module, "_register_with_claude_code", lambda *a, **k: (False, "not_installed")
     )
@@ -706,7 +706,7 @@ def test_claude_first_registration_with_the_config_as_mcp_json_still_registers(h
         ["register", "--client", "claude", "--replace-registration", "--config", str(config)],
     )
     assert result.exit_code == 0, result.output
-    assert fake_claude.verbs() == ["get", "add"], fake_claude.calls
+    assert fake_claude.verbs() == ["get", "get", "add"], fake_claude.calls
 
 
 def _cwd_unreadable(monkeypatch) -> None:
@@ -930,7 +930,7 @@ def test_fresh_interactive_init_registers_claude_when_its_config_is_distinct(hom
     config = home / "proj" / ".mcp.json"
     result = CliRunner().invoke(cli, [*_FRESH_INIT, "--config", str(config)], input="1\n")
     assert result.exit_code == 0, result.output
-    assert fake_claude.verbs() == ["get", "add"], fake_claude.calls
+    assert fake_claude.verbs() == ["get", "get", "add"], fake_claude.calls
     assert config.exists()
 
 
