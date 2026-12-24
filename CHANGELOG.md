@@ -11,6 +11,56 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.4] — 2026-12-24
+
+### Upgrade notes
+
+- **Restart your MCP hosts. A daemon that 0.8.3 or earlier started is no
+  longer reached.** With the default hook settings the next eligible hook
+  call has a new one started and gets no memories itself; with
+  `hook.auto_spawn=false`, start one with `mms daemon start` under the
+  settings the hook runs with (on macOS and Linux, `--hook-command claude`
+  takes them from the installed Claude Code hook). An old daemon
+  whose `daemon.idle_timeout_seconds` is `0` or `inf` never exits by itself:
+  stop it as the [Upgrading runbook](docs/guides/operations.md#upgrading)
+  describes (#1820).
+- **`mms add --import` (`--from-clients`) rejects `--transport`,
+  `--compression` and `--max-chars`,** which it never read. Drop the option
+  to get the entries it saved before (#1856).
+- **The `langchain` extra needs `langgraph-sdk>=0.4.16` and
+  `langsmith>=0.16.11`.** An environment that pins either lower no longer
+  resolves with the extra (#1837).
+- **Probe errors, and what setup commands report under `--json`, show
+  `<REDACTED>` in more places:** for a configured URL's credentials or the
+  whole URL (#1841), and for its query, fragment and parameter values of four
+  or more characters (#1843). Where configured values are redacted,
+  ones that overlap become one `<REDACTED>` (#1830).
+- **`mms doctor`, `mms health`, `mms init` and `mms add` keep a probed stdio
+  server's stderr out of their output.** A failed probe prints at most its
+  last 20 non-blank lines, each cut to 500 characters, or only a note when
+  there is more than 1 MiB (#1829).
+- **`mms doctor` and `mms health` name a missing stdio LTM command on the
+  shared-daemon route** when no daemon answers; `--json` gains
+  `ltm_command_missing` there (#1828).
+- **`mms stats` prints what surfacing added to MCP calls and cache hits, and
+  counts trimmed hook and MCP calls under `--all-time`.** The metrics DB gains
+  columns, tables and triggers the next time the MCP server, `mms tune` or
+  `mms hook` opens it; `--json` gains `mcp_surfacing` and the cache's
+  `surfacing`, and `hook_surfacing` can hold counts under `--all-time`, where
+  it was `null` (#1819, #1822, #1824).
+- **`mms stats --all-time` no longer fails on a rollup trigger whose SQL is
+  not valid UTF-8,** and the documented schema rebuild repairs it (#1824).
+- **The cache `hit rate` line reads `n/a (no storable lookups)`** when every
+  recorded lookup was unstorable (#1838).
+- **`mms try` prints five more lines and a shorter question** (#1823, #1842,
+  #1844), and fails with `Local comparison failed` when the surfaced response
+  has no memory block (#1823).
+- **A newly run `mms init --demo` writes `tool_overrides` for the bundled
+  thread** and ends with a request to give your client. An existing config and the `--json`
+  output are unchanged (#1844).
+- **A memory block rendered again after a failed surfacing-event write can
+  hold fewer memories:** only those the first render delivered (#1835).
+
 ### Added
 
 - `mms try` shows memory surfacing. After the compression comparison it reads
@@ -18,7 +68,8 @@ changes inline only. See the deprecation policy in
   for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
   that returns one fixed memory), and prints the memory STM added to that
   response. The character counts are still measured with surfacing off.
-  **Behavior change**: the output has two more lines, a label and the memory,
+  **Behavior change**: the output has two more lines for this, a label and the
+  memory,
   and the command now also fails with `Local comparison failed` when that
   response carries no memory block (#1823).
 - `mms try` names the settings it ran under and the defaults for a server you
@@ -28,21 +79,22 @@ changes inline only. See the deprecation policy in
   compression with a configured budget of 16,000 characters, unless the config
   sets another). The bundled thread fits that budget, so under those defaults
   STM does not compress it; the README and `docs/getting-started.md` now say so.
-  **Behavior change**: the output has two more lines, the second and the last
-  (#1842).
+  **Behavior change**: the output has two more lines besides those #1823 adds,
+  the second and the last (#1842).
 - `mms init --demo` saves the bundled issue thread with the settings `mms try`
   reads it under, so a client set up by it gets the read the trial shows: a
   table of contents first, then the section it asks for with
   `stm_proxy_select_chunks`. The settings are a tool override on
   `demo_issue_thread` (selective compression, a configured budget of 2,000
-  characters); the server entry keeps `auto`, and `--lang ko` still adds its
-  token budget beside it. Before, the thread came back uncompressed, or under
-  `--lang ko` truncated, without its last section. The README, the
-  getting-started guide and the Korean guide give the request to make, and the
-  two guides show the `mms stats --week` line it leaves. The question is now
-  "What was the final decision?" in the guides and in `mms try`: a client asked
-  for the evidence as well can request every section and receive more text
-  than the direct call.
+  characters), so each read of the thread returns its own selection key and is
+  not served from the response cache; the server entry keeps `auto`, and
+  `--lang ko` still adds its token budget beside it. Before, the thread came
+  back uncompressed, or under `--lang ko` truncated, without its last section.
+  The README, the getting-started guide and the Korean guide give the request
+  to make, and the two guides show the `mms stats --week` line it leaves. The
+  question is now "What was the final decision?" in the guides and in `mms
+  try`: a client asked for the evidence as well can request every section and
+  receive more text than the direct call.
   **Behavior change**: a newly run `mms init --demo` writes `tool_overrides`
   into the `demo` entry (an existing config is not changed) and its output
   ends with two more lines, the request to give the client; `--json` output is
@@ -53,15 +105,15 @@ changes inline only. See the deprecation policy in
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
-  frozen stoplist match the trial record, every eligibility flag is 0 or 1,
-  the latest extractor run finished, no assignment predates the freeze, no
-  extractor gap outlasts the recorded stats retention, the frozen target is
-  reached and follow-up has run. `--analyze` refuses unless those pass, then
-  estimates the shown-minus-withheld difference for both outcomes with
-  missing-outcome bounds and a stream bootstrap interval, and prints one
-  document holding a report and a per-stream count export. `--replay`
-  recomputes every number the export determines, with the report's seed,
-  without either database. The estimators live in
+  frozen stoplist match the trial record, every eligibility flag of an
+  assigned memory is 0 or 1, the latest extractor run finished, no assignment
+  predates the freeze, no extractor gap outlasts the recorded stats retention,
+  the frozen target is reached and follow-up has run. `--analyze` refuses
+  unless those pass, then estimates the shown-minus-withheld difference for
+  both outcomes with missing-outcome bounds and a stream bootstrap interval,
+  and prints one document holding a report and a per-stream count export.
+  `--replay` recomputes every number the export determines, with the report's
+  seed, without either database. The estimators live in
   `memtomem_stm.surfacing.trial_analysis`, and
   `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for
   events the outcome resolver skips (#1818).
@@ -69,20 +121,22 @@ changes inline only. See the deprecation policy in
   `full`) chooses how much the injected memory block carries besides the
   previews. `compact` replaces the rating lines with one copyable
   `stm_surfacing_feedback` call, leaves the memory id off each bullet, and
-  leaves the namespace badge off a retrieved memory whose namespace the
-  call's repository scope searched; a badge it keeps is written
-  `[ns:<namespace>]`. It also previews a retrieved memory that opens with
-  YAML frontmatter from its `description:` line and body instead of from its
-  first keys (#1827). A compact block with a rating handle lets the agent
-  rate the block as a whole and gives it no id to rate one memory with, and
-  under a tight
-  `max_injection_chars` compact can keep a memory that `full` cuts. `full` renders the block it rendered before.
+  leaves the namespace badge off a retrieved memory whose namespace the call's
+  repository scope searched; a badge it keeps is written `[ns:<namespace>]`.
+  It also previews a retrieved memory that opens with a recognized YAML
+  frontmatter block followed by a body from its `description:` line, if it has
+  one, and its body instead of from its first keys (#1831, issue #1827); not
+  under `surfacing.result_format=compact`. A compact block with a rating
+  handle lets the agent rate the block as a whole and gives it no id to rate
+  one memory with, and under a tight `max_injection_chars` compact can keep a
+  memory that `full` cuts. `full` renders the block it rendered before, except
+  after a failed surfacing-event write (#1835, below).
   **Behavior change**: the setting is part of the daemon's config
   fingerprint, so after upgrading, a hook (or a proxy with
-  `surfacing.use_daemon`) no longer reaches a daemon an earlier build
+  `surfacing.use_daemon`) no longer reaches a daemon 0.8.3 or earlier
   started, whether or not the setting is set. With the defaults
-  (`hook.auto_spawn`, `hook.fallback=skip`) the first hook call that finds
-  no daemon has a new one started and gets no memories itself. The earlier
+  (`hook.auto_spawn`, `hook.fallback=skip`) the first eligible hook call that
+  finds no daemon has a new one started and gets no memories itself. The earlier
   daemon exits once idle (`daemon.idle_timeout_seconds`, 900 by default; `0`
   never). To stop it sooner, follow the
   [Upgrading runbook](docs/guides/operations.md#upgrading): on macOS and
@@ -98,9 +152,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**: successful MCP rows now store `surfacing_added_chars`,
   and `proxy_cache_daily` gains three columns the next time the MCP server,
   `mms tune` or `mms hook` opens the metrics DB. `mms stats` prints the new
-  lines when there are MCP calls or cache hits to describe (`surfacing added:
-  not recorded on …` for those from before the upgrade; for cache hits, once
-  the table has the columns), and `--json` gains
+  lines when there are successful MCP calls or cache hits to describe
+  (`surfacing added: not recorded on …` when all of them are from before the
+  upgrade; for cache hits, once the table has the columns), and `--json` gains
   `mcp_surfacing` in each compression summary and `surfacing` in `cache`. The
   cache line is all-time; for the MCP and structured lines under `--all-time`
   see the entry for issue #1821 below.
@@ -124,8 +178,8 @@ changes inline only. See the deprecation policy in
   triggers. After that `--all-time` prints the MCP and structured `surfacing
   added` lines, and `--json --all-time` carries the counts in `mcp_surfacing`,
   which stays `null` while the table does not agree with the daily rollup. In
-  the `hook` summary it is all zeros instead of `null` right away, whenever the
-  all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
+  the `hook` summary it is all zeros, whenever the all-time totals are
+  available and the DB has the column. Its `not_kept_calls` counts the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
 ### Changed
@@ -144,10 +198,15 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
-  not valid UTF-8, which only an edit from outside STM can cause. Before,
+- The next open by the MCP server, `mms tune` or `mms hook` after the schema
+  stamp is cleared repairs a metrics rollup trigger whose stored SQL is not
+  valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
-  stamp was cleared every open failed, so no metrics were recorded (#1824).
+  stamp was cleared every open failed, so no metrics were recorded.
+  **Behavior change**: the all-time read of such a DB no longer fails. Until
+  the repair it leaves out, or counts from retained rows only, what the
+  damaged trigger keeps. Repairing the compression trigger moves the date
+  from which its totals are known to be complete (#1824).
 - `mms doctor` and `mms health` name a missing LTM command on the shared-daemon
   route. On an install without memtomem, doctor's `ltm server` row said only
   that the shared daemon was not reachable and advised `mms daemon status`,
@@ -173,10 +232,10 @@ changes inline only. See the deprecation policy in
   each other as one span. **Behavior change**: such a span shows a single
   `<REDACTED>` (#1830).
 - Probe errors replace the credentials in a configured URL together with the
-  other configured values. **Behavior change**: in these errors, and in
-  `--json` errors of setup commands, `<REDACTED>` replaces the credentials
-  (`***` before in probe errors), or the whole URL when its credentials cannot
-  be told apart from the rest of it (#1841).
+  other configured values. **Behavior change**: in these errors, and in the
+  errors and stderr messages of setup commands run with `--json`, `<REDACTED>`
+  replaces the credentials (`***` before in probe errors), or the whole URL
+  when its credentials cannot be told apart from the rest of it (#1841).
 - The same errors also replace the query and fragment of a configured URL, and
   the values of their parameters, when these have four or more characters.
   **Behavior change**: they show as `<REDACTED>`, including where an ordinary
