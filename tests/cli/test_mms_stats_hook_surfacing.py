@@ -120,7 +120,7 @@ class TestText:
         assert lines[hook + 1 : hook + 5] == [
             "      codex  calls: 1  chars: 30,000  (measured only: host cannot replace output)",
             "      claude calls: 1  chars: 20,000 -> 10,000  (saved 50.0%)",
-            "        status: compressed 1",
+            "        status: compressed 1 (20,000 chars)",
             expected,
         ]
 
@@ -132,7 +132,7 @@ class TestText:
 
         totals = lines.index("  calls: 2  (errors: 0)")
         assert lines[totals + 2 : totals + 4] == [
-            "    status: below_threshold 1, compressed 1",
+            "    status: below_threshold 1 (5,000 chars), compressed 1 (20,000 chars)",
             "    surfacing added 1,500 chars on 2 of 2 recorded hook calls; "
             "net 8,500 saved on those calls",
         ]

@@ -141,6 +141,17 @@ changes inline only. See the deprecation policy in
   at least these releases, which require meteorjson where they required
   orjson; an environment that pins either below its floor no longer resolves.
   Nothing changes without the extra (#1837, issue #1759).
+- `mms stats`: each count on a hook `status:` line is followed by the original
+  chars of the calls it counts, for example
+  `status: below_threshold 6,210 (21,292,943 chars), ineligible_tool 969 (42,111,802 chars)`.
+  `hook_status` in `--json` already carried the chars per status; the text
+  report printed the calls only, so the chars of calls a status rules out
+  could not be read off it. Trimmed calls whose status was not kept keep their
+  chars too. **Behavior change**: every entry of a `status:` line now ends
+  with `(N chars)`, `status not kept N` included, and each `by_host` entry of
+  `hook_status` in `--json` has one more key, `status_not_kept_chars`, a number
+  when `scope` is `all_time` and `null` under `retained`. The first `chars:`
+  line and its ratio are unchanged (issue #1849).
 
 ### Fixed
 
