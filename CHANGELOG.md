@@ -129,7 +129,7 @@ changes inline only. See the deprecation policy in
   lookup timed out or could not be run, the WARN says the registration could
   not be determined and names that lookup as the next step, not
   `mms register`; the not-detected detail names both names; and a
-  `.mcp.json` key whose entry is not an object no longer counts.
+  `.mcp.json` key whose entry is not an object no longer counts (#1850).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
