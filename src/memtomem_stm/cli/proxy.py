@@ -1282,9 +1282,18 @@ def _host_knows_server(
         return None
 
 
+def _register_command_hint(client: str, config_path: Path) -> str:
+    """``mms register`` for *client* and this config, quoted for a sentence."""
+    command = _shell_join(["mms", "register", "--client", client, "--config", str(config_path)])
+    if command == _HINT_UNRENDERABLE:
+        return f"`mms register --client {client}` with the same --config"
+    return f"`{command}`"
+
+
 def _registered_name(
     host: Literal["claude", "codex"],
     *,
+    config_path: Path,
     replacing: bool,
     before_lookup: Callable[[], None] | None = None,
 ) -> str | None:
@@ -1292,9 +1301,10 @@ def _registered_name(
 
     Asks for ``memtomem-stm``, then for the alias. An alias hit is a name
     match, not proof of what the entry launches. A missing host CLI is
-    ``None``: the ``mcp add`` that follows reports it. A lookup that times out
-    or cannot be run raises instead, because adding on no answer is how a
-    registered but slow gateway got a second entry (#1861).
+    ``None``: the ``mcp add`` that follows reports it. Any other lookup without
+    an answer raises, because adding on no answer is how a registered but slow
+    gateway got a second entry (#1861). Both CLIs exit 0 for a name they know
+    and 1 for one they do not; another status, a signal included, is no answer.
 
     ``before_lookup`` runs ahead of each lookup and may refuse by raising.
     """
@@ -1304,46 +1314,60 @@ def _registered_name(
         if before_lookup is not None:
             before_lookup()
         try:
-            if run(argv, timeout=_REGISTRATION_LOOKUP_TIMEOUT).returncode == 0:
-                return name
+            status = run(argv, timeout=_REGISTRATION_LOOKUP_TIMEOUT).returncode
         except FileNotFoundError:
             return None
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            what = (
-                f"gave no answer within {_REGISTRATION_LOOKUP_TIMEOUT}s"
-                if isinstance(exc, subprocess.TimeoutExpired)
-                else f"could not be run ({type(exc).__name__})"
-            )
-            remedy = (
-                f"remove the entry with `{host} mcp remove {name}` and run `mms register` again to replace it"
-                if replacing
-                else "if it finds no server, run `mms register` again"
-            )
-            raise click.ClickException(
-                f"could not tell whether STM is already registered: `{' '.join(argv)}` {what}, "
-                f"so nothing was added. Run it by hand; {remedy}"
-            ) from exc
+        except subprocess.TimeoutExpired:
+            what = f"gave no answer within {_REGISTRATION_LOOKUP_TIMEOUT}s"
+        except OSError as exc:
+            what = f"could not be run ({type(exc).__name__})"
+        else:
+            if status == 0:
+                return name
+            if status == 1:
+                continue
+            what = f"ended with status {status}"
+        again = _register_command_hint(host, config_path)
+        remedy = f"if it finds no server, run {again}"
+        if replacing:
+            # The canonical name is the entry being replaced. The alias may be
+            # another server's, so removing it waits on what the lookup shows.
+            subject = "the entry" if name == "memtomem-stm" else "the entry, if it is STM,"
+            remedy += f"; to replace it, remove {subject} with `{host} mcp remove {name}` first"
+        raise click.ClickException(
+            f"could not tell whether STM is already registered: `{' '.join(argv)}` {what}, "
+            f"so no registration was added. Run it by hand; {remedy}"
+        )
     return None
 
 
-def _keep_alias_registration(where: str, *, remove: str, replacing: bool) -> None:
+def _keep_alias_registration(
+    where: str, *, remove: str, config_path: Path, replacing: bool, before: str = ""
+) -> None:
     """Report an entry named after the alias, which stands in for a registration.
 
     Never replaced: the name does not show that the entry is STM's, and adding
-    ``memtomem-stm`` beside it would start a second gateway.
+    ``memtomem-stm`` beside it would start a second gateway. *before* is what
+    this run already changed elsewhere, for the refusal to say.
     """
     if replacing:
         raise click.ClickException(
-            f"{where} already has a server named '{_REGISTRATION_ALIAS}', which "
-            "--replace-registration does not touch, so nothing was changed. If it is STM, "
-            f"{remove} and re-run"
+            f"{before}{where} has a server named '{_REGISTRATION_ALIAS}', which "
+            "--replace-registration does not touch, so it was left as it is and 'memtomem-stm' "
+            f"was not added. If it is STM, {remove} and re-run"
         )
+    # ``--json`` drops stdout and replays stderr; without the notice its
+    # ``ok`` would hide that a server of that name stood in the way.
+    err = _SETUP_JSON_MODE.get()
     click.echo(
         f"  {_ok('Kept existing registration')}: {where} already has a server named "
-        f"'{_REGISTRATION_ALIAS}', so 'memtomem-stm' was not added."
+        f"'{_REGISTRATION_ALIAS}', so 'memtomem-stm' was not added.",
+        err=err,
     )
     click.echo(
-        "    If that server is not STM, `mms register --client skip` prints the manual steps."
+        f"    If that server is not STM, {_register_command_hint('skip', config_path)} prints "
+        "the manual steps.",
+        err=err,
     )
 
 
@@ -1886,8 +1910,11 @@ def _write_mcp_json_for_stm(
     *,
     proxy_config: Path,
     replace_existing: bool = False,
-) -> tuple[Path, bool]:
+) -> tuple[Path, Literal["written", "kept", "alias"]]:
     """Write or merge ``<target_dir>/.mcp.json`` with the memtomem-stm entry.
+
+    ``"kept"`` leaves an existing entry; ``"alias"`` leaves the file because it
+    has no such entry but one named after the alias (#1861).
 
     Aborts (``SystemExit(1)``, same convention as ``_load``) when an existing
     file cannot be read or parsed as a JSON object: merging is impossible, and
@@ -1974,7 +2001,9 @@ def _write_mcp_json_for_stm(
         # Existing host registrations are keep-by-default.  Managed daemon /
         # timeout values are applied only to a new entry or an explicit
         # `--replace-registration` refresh.
-        return mcp_path, False
+        return mcp_path, "kept"
+    if current_entry is None and isinstance(servers.get(_REGISTRATION_ALIAS), dict):
+        return mcp_path, "alias"
 
     # On explicit refresh, retain fields STM does not own and merge environment
     # values key-by-key.  This preserves host-specific metadata and operator
@@ -2020,7 +2049,7 @@ def _write_mcp_json_for_stm(
     except OSError:
         file_mode = 0o644
     atomic_write_text(mcp_path, serialized, mode=file_mode, durable=True)
-    return mcp_path, True
+    return mcp_path, "written"
 
 
 def _claude_desktop_config_hint() -> str:
@@ -2104,20 +2133,10 @@ def _register_in_mcp_json(
     server_env: dict[str, str],
     *,
     replacing: bool,
+    before: str = "",
 ) -> None:
     """Register in the current directory's ``.mcp.json`` and print the paste hints."""
-    # A file that cannot be read as an object is the writer's to report.
-    servers = (_read_json_safely(Path.cwd() / ".mcp.json") or {}).get("mcpServers")
-    if (
-        isinstance(servers, dict)
-        and "memtomem-stm" not in servers
-        and isinstance(servers.get(_REGISTRATION_ALIAS), dict)
-    ):
-        _keep_alias_registration(
-            ".mcp.json", remove="remove that entry from the file", replacing=replacing
-        )
-        return
-    mcp_path, written = _write_mcp_json_for_stm(
+    mcp_path, outcome = _write_mcp_json_for_stm(
         Path.cwd(),
         server_cmd,
         server_args,
@@ -2125,7 +2144,16 @@ def _register_in_mcp_json(
         proxy_config=config_path,
         replace_existing=replacing,
     )
-    if written:
+    if outcome == "alias":
+        _keep_alias_registration(
+            ".mcp.json",
+            remove="remove that entry from the file",
+            config_path=config_path,
+            replacing=replacing,
+            before=before,
+        )
+        return
+    if outcome == "written":
         click.echo(f"  {_ok('Wrote')} {mcp_path}")
     else:
         _echo_kept_registration(mcp_path)
@@ -2171,11 +2199,14 @@ def _run_mcp_integration(
     if client_mode == "codex":
         _SETUP_RESOLVED_CLIENT.set("codex")
         restore: _CodexRestorePlan | None = None
-        registered = _registered_name("codex", replacing=replace_registration)
+        registered = _registered_name(
+            "codex", config_path=config_path, replacing=replace_registration
+        )
         if registered == _REGISTRATION_ALIAS:
             _keep_alias_registration(
                 "Codex",
                 remove=f"remove it with `codex mcp remove {_REGISTRATION_ALIAS}`",
+                config_path=config_path,
                 replacing=replace_registration,
             )
             return
@@ -2261,6 +2292,7 @@ def _run_mcp_integration(
         _emit_skip_hints(config_path)
         return
 
+    fallback_after = ""  # what a failed Claude Code replacement already changed
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
         removed: bool | None = None  # None: no remove ran
@@ -2274,6 +2306,7 @@ def _run_mcp_integration(
 
         registered = _registered_name(
             "claude",
+            config_path=config_path,
             replacing=replace_registration,
             before_lookup=refuse_if_claude_config_is_the_proxy_config,
         )
@@ -2281,6 +2314,7 @@ def _run_mcp_integration(
             _keep_alias_registration(
                 "Claude Code",
                 remove=f"remove it with `claude mcp remove {_REGISTRATION_ALIAS}`",
+                config_path=config_path,
                 replacing=replace_registration,
             )
             return
@@ -2343,10 +2377,20 @@ def _run_mcp_integration(
         }.get(reason, "claude mcp add failed")
         click.echo(f"  {_warn(reason_msg)} — falling back to .mcp.json.")
 
+        if removed is True:
+            fallback_after = (
+                "the previous Claude Code registration was removed and the new one was not added; "
+            )
+
     # choice == 2, or choice == 1 fallback
     _SETUP_RESOLVED_CLIENT.set("json")
     _register_in_mcp_json(
-        config_path, server_cmd, server_args, server_env, replacing=replace_registration
+        config_path,
+        server_cmd,
+        server_args,
+        server_env,
+        replacing=replace_registration,
+        before=fallback_after,
     )
 
 

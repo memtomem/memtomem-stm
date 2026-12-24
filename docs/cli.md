@@ -212,9 +212,9 @@ Re-runs the 3-way MCP-client registration prompt from `init` without re-entering
 
 Requires that `mms init` has already been run so the config file exists — otherwise exits with an error and a hint. Safe to re-run: pre-checks the selected client's existing registration and defaults to **keep** when already registered (no-op — existing registration is preserved even with `--client claude`).
 
-The pre-check looks for a server named `memtomem-stm` and then for `mms`, the shorter name the [`health --names`](#health) note suggests. An `mms` entry is kept and nothing is added beside it. That is a name match, so `--replace-registration` refuses instead of touching it, and names the command that removes it. If the entry is not STM, `--client skip` prints the manual steps.
+The pre-check looks for a server named `memtomem-stm` and, when there is none, for `mms`, the shorter name the [`health --names`](#health) note suggests. An `mms` entry is kept and nothing is added beside it. That is a name match, so `--replace-registration` refuses instead of touching it, and says how to remove it (a `<client> mcp remove` command, or editing `.mcp.json`). When both names exist, only the `memtomem-stm` entry is kept or replaced. If the `mms` entry is not STM, `--client skip` prints the manual steps.
 
-For Claude Code and Codex the pre-check runs `<client> mcp get` and waits up to 15 seconds for each name, because `claude mcp get` starts a registered server before it answers. If a lookup times out or cannot be run, the command adds nothing, exits 1, and names the lookup to run by hand. `init` does the same at its registration step, after the config is saved.
+For Claude Code and Codex the pre-check runs `<client> mcp get` and waits up to 15 seconds for each name, because `claude mcp get` starts a registered server before it answers. If a lookup times out, fails to run or ends with a status other than 0 or 1, the command adds nothing, exits 1, and names the lookup to run by hand. A client CLI that is not installed is not such a case: Claude Code falls back to `.mcp.json`, and Codex reports the missing CLI. `init` does the same at its registration step, after the config is saved.
 
 ```bash
 mms register              # interactive prompt

@@ -1286,14 +1286,15 @@ def test_claude_replacement_rechecks_the_claude_config_before_removing(
     assert config.read_bytes() == before
 
 
-def test_claude_registration_rechecks_the_claude_config_before_adding(
-    config, home, fake_claude, monkeypatch
+@pytest.mark.parametrize("lookups", [1, 2], ids=["before-second-get", "before-add"])
+def test_claude_registration_rechecks_the_claude_config_before_every_call(
+    config, home, fake_claude, monkeypatch, lookups
 ):
-    _claude_config_turns_into(monkeypatch, home / ".claude.json", config)
+    _claude_config_turns_into(monkeypatch, home / ".claude.json", config, after_checks=lookups)
     result = CliRunner().invoke(cli, ["register", "--client", "claude", "--config", str(config)])
     assert result.exit_code == 1, result.output
     assert ALIAS in result.output
-    assert fake_claude.verbs() == ["get"], fake_claude.calls
+    assert fake_claude.verbs() == ["get"] * lookups, fake_claude.calls
 
 
 def test_claude_replacement_says_when_the_old_registration_is_already_gone(

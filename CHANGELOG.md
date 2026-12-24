@@ -165,8 +165,9 @@ changes inline only. See the deprecation policy in
   more to start. **Behavior change**: an existing `mms` entry in Claude Code,
   Codex or the project `.mcp.json` is kept and reported, and
   `--replace-registration` exits 1 without touching it; each lookup may take
-  15 seconds; and a lookup that times out or cannot be run ends the command
-  with exit 1 and nothing added, where it went on to add the entry (#1861).
+  15 seconds; and a lookup that times out or fails ends the command with exit
+  1 and no registration added, where it went on to add one. A client CLI that
+  is not installed is handled as before (#1861).
 - `mms doctor` no longer concludes that memory surfacing is disabled from one
   unanswered daemon probe. With the shared-daemon route and no daemon for the
   settings doctor resolved, the `ltm server` row said LTM-dependent features

@@ -26,11 +26,11 @@ HOSTS = pytest.mark.parametrize(
 
 
 class _Host:
-    """One host CLI: ``registered`` answers ``get``; ``failing`` raises for a name."""
+    """One host CLI: ``registered`` answers ``get``; ``failing`` is a name's error or status."""
 
     def __init__(self) -> None:
         self.registered: set[str] = set()
-        self.failing: dict[str, Exception] = {}
+        self.failing: dict[str, Exception | int] = {}
         self.add_rc = 0
         self.calls: list[list[str]] = []
         self.timeouts: list[int] = []
@@ -40,12 +40,13 @@ class _Host:
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         verb, name = argv[2], argv[3]
-        rc = self.add_rc
+        rc = self.add_rc if verb == "add" else 0
         if verb == "get":
             self.timeouts.append(timeout)
-            if name in self.failing:
-                raise self.failing[name]
-            rc = 0 if name in self.registered else 1
+            failure = self.failing.get(name)
+            if isinstance(failure, Exception):
+                raise failure
+            rc = failure if failure is not None else 0 if name in self.registered else 1
         return subprocess.CompletedProcess(argv, rc, "", "")
 
     def did(self) -> list[tuple[str, str]]:
@@ -96,7 +97,8 @@ def test_an_alias_registration_is_kept_and_nothing_is_added(config, host, client
         "'memtomem-stm' was not added."
     ) in result.output
     # A name match can be someone else's server, so there is a way past it.
-    assert "`mms register --client skip` prints the manual steps" in result.output
+    skip = proxy_mod._shell_join(["mms", "register", "--client", "skip", "--config", str(config)])
+    assert f"If that server is not STM, `{skip}` prints the manual steps." in result.output
     assert not Path(".mcp.json").exists()
 
 
@@ -115,7 +117,7 @@ def test_replace_does_not_touch_an_alias_registration(config, host, client, labe
     result = _register(config, client, "--replace-registration")
     assert result.exit_code == 1, result.output
     assert host.did() == [("get", "memtomem-stm"), ("get", "mms")]
-    assert "nothing was changed" in result.output
+    assert "it was left as it is and 'memtomem-stm' was not added" in result.output
     assert f"`{client} mcp remove mms`" in result.output
 
 
@@ -126,8 +128,10 @@ def test_replace_does_not_touch_an_alias_registration(config, host, client, labe
     [
         (subprocess.TimeoutExpired("x", 15), "gave no answer within 15s"),
         (PermissionError("x"), "could not be run (PermissionError)"),
+        (-9, "ended with status -9"),
+        (2, "ended with status 2"),
     ],
-    ids=["timeout", "not-runnable"],
+    ids=["timeout", "not-runnable", "killed", "usage-error"],
 )
 def test_a_lookup_without_an_answer_adds_nothing(config, host, client, label, name, error, what):
     """No answer is not "not registered", and there is no ``.mcp.json`` fallback either."""
@@ -136,17 +140,27 @@ def test_a_lookup_without_an_answer_adds_nothing(config, host, client, label, na
     assert result.exit_code == 1, result.output
     assert not [verb for verb, _ in host.did() if verb != "get"]
     assert host.did()[-1] == ("get", name)
-    assert f"`{client} mcp get {name}` {what}, so nothing was added" in result.output
-    assert "if it finds no server, run `mms register` again" in result.output
+    assert f"`{client} mcp get {name}` {what}, so no registration was added" in result.output
+    again = proxy_mod._shell_join(["mms", "register", "--client", client, "--config", str(config)])
+    assert f"if it finds no server, run `{again}`" in result.output
+    assert "mcp remove" not in result.output
     assert not Path(".mcp.json").exists()
 
 
-def test_a_replacement_without_an_answer_names_the_remove_command(config, host):
-    host.failing = {"memtomem-stm": subprocess.TimeoutExpired("x", 15)}
+@pytest.mark.parametrize(
+    ("name", "advice"),
+    [
+        ("memtomem-stm", "remove the entry with `claude mcp remove memtomem-stm` first"),
+        # Nothing has shown that this one is STM's.
+        ("mms", "remove the entry, if it is STM, with `claude mcp remove mms` first"),
+    ],
+)
+def test_a_replacement_without_an_answer_says_what_to_remove(config, host, name, advice):
+    host.failing = {name: subprocess.TimeoutExpired("x", 15)}
     result = _register(config, "claude", "--replace-registration")
     assert result.exit_code == 1, result.output
-    assert host.did() == [("get", "memtomem-stm")]
-    assert "`claude mcp remove memtomem-stm`" in result.output
+    assert host.did()[-1] == ("get", name)
+    assert f"to replace it, {advice}" in result.output
 
 
 def test_no_answer_is_the_message_of_the_json_document(config, host):
@@ -156,6 +170,16 @@ def test_no_answer_is_the_message_of_the_json_document(config, host):
     payload = json.loads(result.stdout)
     assert payload["ok"] is False
     assert "could not tell whether STM is already registered" in payload["message"]
+
+
+@HOSTS
+def test_json_mode_reports_a_kept_alias_on_stderr(config, host, client, label):
+    """The document says ``ok``; what stood in the way must not vanish with stdout."""
+    host.registered = {"mms"}
+    result = _register(config, client, "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["ok"] is True
+    assert f"{label} already has a server named 'mms'" in result.stderr
 
 
 @HOSTS
@@ -185,16 +209,26 @@ def _mcp_json(servers: dict[str, Any]) -> str:
     return text
 
 
-def test_an_alias_entry_in_mcp_json_is_kept(config, host):
-    before = _mcp_json({"mms": {"command": "mms"}})
+# A null canonical entry is no registration, so it does not hide the alias one.
+ALIAS_ONLY = pytest.mark.parametrize(
+    "servers",
+    [{"mms": {"command": "mms"}}, {"memtomem-stm": None, "mms": {"command": "mms"}}],
+    ids=["alias", "null-canonical"],
+)
+
+
+@ALIAS_ONLY
+def test_an_alias_entry_in_mcp_json_is_kept(config, host, servers):
+    before = _mcp_json(servers)
     result = _register(config, "json")
     assert result.exit_code == 0, result.output
     assert ".mcp.json already has a server named 'mms'" in result.output
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
-def test_replace_does_not_touch_an_alias_entry_in_mcp_json(config, host):
-    before = _mcp_json({"mms": {"command": "mms"}})
+@ALIAS_ONLY
+def test_replace_does_not_touch_an_alias_entry_in_mcp_json(config, host, servers):
+    before = _mcp_json(servers)
     result = _register(config, "json", "--replace-registration")
     assert result.exit_code == 1, result.output
     assert "remove that entry from the file" in result.output
@@ -205,7 +239,24 @@ def test_a_failed_claude_add_does_not_fall_back_beside_an_alias_entry(config, ho
     before = _mcp_json({"mms": {"command": "mms"}})
     host.add_rc = 1
     result = _register(config, "claude")
+    assert result.exit_code == 0, result.output
+    assert host.did() == [("get", "memtomem-stm"), ("get", "mms"), ("add", "memtomem-stm")]
     assert "falling back to .mcp.json" in result.output
+    assert ".mcp.json already has a server named 'mms'" in result.output
+    assert Path(".mcp.json").read_text(encoding="utf-8") == before
+
+
+def test_a_failed_replacement_says_the_old_registration_is_gone(config, host):
+    before = _mcp_json({"mms": {"command": "mms"}})
+    host.registered = {"memtomem-stm"}
+    host.add_rc = 1
+    result = _register(config, "claude", "--replace-registration")
+    assert result.exit_code == 1, result.output
+    assert [verb for verb, _ in host.did()] == ["get", "remove", "add"]
+    assert (
+        "the previous Claude Code registration was removed and the new one was not added; "
+        ".mcp.json has a server named 'mms'"
+    ) in result.output
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
