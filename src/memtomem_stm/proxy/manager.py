@@ -570,6 +570,10 @@ class _UpstreamConnectionOwner:
     close_requested: asyncio.Event
     task: asyncio.Task[None] | None = None
     cleanup_error: BaseException | None = None
+    # Until the session is published, a ``tools/list_changed`` from it has no
+    # connection to refresh, so it is kept here (see ``_mark_published``).
+    published: bool = False
+    tools_changed: bool = False
 
     async def close(self) -> None:
         """Ask the owner to unwind its contexts and surface cleanup failure."""
@@ -2829,7 +2833,7 @@ class ProxyManager:
                             correlator=correlator,
                         ),
                         CorrelatingWriteStream(streams[1], correlator),
-                        message_handler=self._make_message_handler(name),
+                        message_handler=self._make_message_handler(name, owner),
                     )
                 )
                 await session.initialize()
@@ -3077,6 +3081,7 @@ class ProxyManager:
         )
         self._tool_catalog_revision += 1
         self._note_tool_listing(cfg.prefix, tools)
+        self._mark_published(name, owner)
         # A successful connect clears any prior startup-failure record (#580).
         self._failed_servers.pop(name, None)
         logger.info("Connected to '%s' (%s tools discovered)", name, len(tools))
@@ -3349,6 +3354,7 @@ class ProxyManager:
             # skips its own; a failed attempt leaves it unchanged so the next
             # caller retries rather than silently skipping.
             conn.reconnect_generation += 1
+            self._mark_published(name, owner)
 
             if old_owner is not None or old_stack is not None:
                 retired = _RetiredConnectionResources(
@@ -3379,7 +3385,9 @@ class ProxyManager:
             # below depends on it.
             await self._announce_catalogue_change(name)
 
-    def _make_message_handler(self, name: str) -> Any:
+    def _make_message_handler(
+        self, name: str, owner: _UpstreamConnectionOwner | None = None
+    ) -> Any:
         """Per-upstream MCP message handler wired into ``ClientSession``.
 
         The only message acted on is ``notifications/tools/list_changed``. The
@@ -3403,9 +3411,25 @@ class ProxyManager:
             # ``RequestResponder`` and stream errors as ``Exception``; both
             # fail the isinstance check and fall through.
             if isinstance(message, mcp_types.ToolListChangedNotification):
-                self._schedule_tools_refresh(name)
+                if owner is not None and not owner.published:
+                    owner.tools_changed = True
+                else:
+                    self._schedule_tools_refresh(name)
 
         return _handler
+
+    def _mark_published(self, name: str, owner: _UpstreamConnectionOwner | None) -> None:
+        """Let *owner*'s notifications refresh the server, starting with one it kept.
+
+        Call it right after the connection's session and tools are installed. A
+        refresh started earlier finds no connection, or on a reconnect lists the
+        outgoing session, and the notification is spent either way (#1869).
+        """
+        if owner is None:
+            return
+        owner.published = True
+        if owner.tools_changed:
+            self._schedule_tools_refresh(name)
 
     def _schedule_tools_refresh(self, name: str) -> None:
         """Coalesce ``tools/list_changed`` notifications into at most one
@@ -3451,13 +3475,28 @@ class ProxyManager:
 
         If a refresh raises (upstream torn down mid-call, transport error) the
         loop exits and the failure is logged by ``_on_background_task_done``;
-        the server may remain marked dirty, and the next notification — or the
-        error-driven reconnect, which re-lists on the new session — heals it.
+        the next notification — or the error-driven reconnect, which re-lists
+        on the new session — heals it. The exception is a notification that
+        arrived during the failed pass: it may come from that new session, so
+        it gets one more pass. Only one in a row, or an upstream that notifies
+        and then fails on every ``tools/list`` would keep this loop running.
         """
         try:
+            retrying = False
             while name in self._tools_refresh_dirty:
                 self._tools_refresh_dirty.discard(name)
-                await self._refresh_server_tools(name)
+                try:
+                    await self._refresh_server_tools(name)
+                    retrying = False
+                except Exception as exc:
+                    if retrying or name not in self._tools_refresh_dirty:
+                        raise
+                    retrying = True
+                    logger.warning(
+                        "Refresh of '%s' failed; running it again for a newer notification: %s",
+                        name,
+                        _safe_error_text(exc),
+                    )
         finally:
             # Identity guard (#868): a double-start can leave an older task
             # for this server alive while a newer one is registered. The older
