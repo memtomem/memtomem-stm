@@ -152,6 +152,11 @@ changes inline only. See the deprecation policy in
 - Redaction of configured values in error text replaces values that overlap
   each other as one span. **Behavior change**: such a span shows a single
   `<REDACTED>` (#1830).
+- Probe errors replace the credentials in a configured URL together with the
+  other configured values. **Behavior change**: in these errors, and in
+  `--json` errors of setup commands, `<REDACTED>` replaces the credentials
+  (`***` before in probe errors), or the whole URL when its credentials cannot
+  be told apart from the rest of it (#1841).
 - A memory block rendered again after a failed surfacing-event write lists
   only the memories the first render delivered. The second render leaves the
   rating lines out, and under a tight `max_injection_chars` the room that

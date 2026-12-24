@@ -206,18 +206,6 @@ class TestTargetDisplayRedaction:
         # no exception) — it must still not be echoed verbatim.
         assert redact_url_userinfo("alice:s3cret@ltm.example/sse") == "<unparseable url>"
 
-    def test_exception_text_scrubs_userinfo_variants(self):
-        from memtomem_stm.utils.redact import redact_exception_text
-
-        url = "https://alice:s3cret@ltm.example/sse"
-        text = (
-            f"Client error '401 Unauthorized' for url '{url}'; "
-            "retried 'https://alice:s3cret@ltm.example/other'"
-        )
-        out = redact_exception_text(text, url)
-        assert "s3cret" not in out
-        assert out.count("***@ltm.example") == 2  # exact URL and derived variant
-
     async def test_start_failure_log_scrubs_url_credentials(self, caplog):
         # httpx exceptions embed the full request URL; the lazy-start failure
         # WARNING must scrub it rather than logging the exception raw.

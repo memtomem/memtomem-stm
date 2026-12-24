@@ -94,7 +94,6 @@ from memtomem_stm.utils.json_equal import json_equal
 from memtomem_stm.utils.redact import (
     diagnostic_url as _diagnostic_url,
     exception_summary,
-    redact_exception_text,
     root_cause_exc as _root_cause_exc,
     sanitize_secrets,
 )
@@ -12212,9 +12211,13 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
     header back), and the mapping redactors only cover structured output.
 
     Trivially short values are dropped (see ``_MIN_REDACTABLE_SECRET_LEN``)
-    so redaction can't mangle ordinary diagnostic text.
+    so redaction can't mangle ordinary diagnostic text. A short URL userinfo is
+    kept with its ``@``, which makes an accidental match less likely. A URL that
+    ``diagnostic_url`` does not show, or whose userinfo is not written as it
+    was parsed, is also kept whole.
     """
     values: list[str] = []
+    url_values: list[str] = []
     for key in ("env", "headers"):
         mapping = cfg.get(key)
         if isinstance(mapping, dict):
@@ -12225,6 +12228,13 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
             userinfo = urlsplit(url).netloc.rpartition("@")[0]
         except ValueError:
             userinfo = ""
+        # ``urlsplit`` drops tabs and newlines, so an echo of the URL may not
+        # contain the userinfo as it was read.
+        as_written = url.partition("//")[2].startswith(f"{userinfo}@")
+        if _diagnostic_url(url) == "<unparseable url>" or (userinfo and not as_written):
+            url_values.append(url)
+        if 0 < len(userinfo) < _MIN_REDACTABLE_SECRET_LEN:
+            url_values.append(f"{userinfo}@")
         if userinfo:
             # Add the combined ``user:pass`` plus the individual username and
             # password (and their percent-decoded forms): an exception may
@@ -12236,7 +12246,7 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
                     decoded = unquote(part)
                     if decoded != part:
                         values.append(decoded)
-    return [v for v in values if len(v) >= _MIN_REDACTABLE_SECRET_LEN]
+    return [*url_values, *(v for v in values if len(v) >= _MIN_REDACTABLE_SECRET_LEN)]
 
 
 def _sanitize_probe_error(text: str, cfg: dict[str, Any]) -> str:
@@ -12247,19 +12257,14 @@ def _sanitize_probe_error(text: str, cfg: dict[str, Any]) -> str:
     wrote on an ``invalid server response`` line (#1085). An upstream holds the
     URL and token it was sent, so it can echo one as a key.
 
-    ``redact_exception_text`` runs first: it rewrites the configured URL as a
-    whole (``***@``, or ``<unparseable url>`` when it does not parse), which the
-    value list below cannot do for a URL ``urlsplit`` rejects or a userinfo
-    that overlaps another secret. Then ``sanitize_secrets`` replaces the env
-    and header values, the URL userinfo and the string ``args``, except values
-    shorter than ``_MIN_REDACTABLE_SECRET_LEN``.
+    The values of ``_probe_secret_values`` and the string ``args`` of at least
+    ``_MIN_REDACTABLE_SECRET_LEN`` characters are replaced in one
+    ``sanitize_secrets`` call. Rewriting some of them in an earlier step would
+    hide an overlap with the rest.
     """
-    url = cfg.get("url", "")
-    if isinstance(url, str) and url:
-        text = redact_exception_text(text, url)
     # Launch args carry tokens too (``--api-key …``) and health/doctor never
     # show them, so an exception echoing one is scrubbed as well (#1077).
-    # Probe-only: ``_all_config_secret_values`` keeps its env/headers scope.
+    # Probe-only: ``_all_config_secret_values`` leaves args out.
     raw_args = cfg.get("args")
     args = [
         arg
@@ -12270,12 +12275,12 @@ def _sanitize_probe_error(text: str, cfg: dict[str, Any]) -> str:
 
 
 def _all_config_secret_values(data: dict[str, Any]) -> list[str]:
-    """Every secret value across all configured upstream servers.
+    """The ``_probe_secret_values`` of all configured upstream servers.
 
     Used to scrub free-form diagnostics that aren't bound to one server —
     a pydantic schema-validation error can embed the rejected ``input_value``
     (or a validator message quoting it), so a malformed ``headers``/``env``
-    value could otherwise reach ``mms doctor`` output.
+    value could otherwise reach a setup command's ``--json`` output.
     """
     servers = data.get("upstream_servers", {})
     if not isinstance(servers, dict):
