@@ -214,7 +214,9 @@ changes inline only. See the deprecation policy in
   marker, or comes back as `{}` when that marker does not fit either. The marker covers
   top-level values only: a nested object that is shortened can still lose
   trailing keys with no mark, and a source value that is literally `"..."`
-  reads the same as a marked one (#1855).
+  reads the same as a marked one. The response-cache key schema moves to v13,
+  so the cache is emptied once on its first successful open after the upgrade;
+  without that a hit could still return the old `""` (#1855).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
