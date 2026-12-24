@@ -265,6 +265,25 @@ def test_a_failed_replacement_says_the_old_registration_is_gone(config, host, ch
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("chosen", ["flag", "prompt"])
+def test_only_the_flag_replaces_a_project_entry_after_a_failed_add(config, host, chosen):
+    """Replace at the prompt is about Claude Code's entry, not the one in the project file."""
+    before = _mcp_json({"memtomem-stm": {"command": "legacy"}})
+    host.registered = {"memtomem-stm"}
+    host.add_rc = 1
+    if chosen == "flag":
+        result = _register(config, "claude", "--replace-registration")
+    else:
+        result = CliRunner().invoke(cli, ["register", "--config", str(config)], input="1\n2\n")
+    assert result.exit_code == 0, result.output
+    assert [verb for verb, _ in host.did()] == ["get", "remove", "add"]
+    after = Path(".mcp.json").read_text(encoding="utf-8")
+    if chosen == "flag":
+        assert json.loads(after)["mcpServers"]["memtomem-stm"]["command"] != "legacy"
+    else:
+        assert after == before
+
+
 @pytest.mark.parametrize("servers", [{"mms": None}, {"other": {"command": "x"}}])
 def test_mcp_json_without_an_alias_entry_is_written(config, host, servers):
     _mcp_json(servers)

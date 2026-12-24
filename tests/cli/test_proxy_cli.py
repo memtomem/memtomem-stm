@@ -15133,6 +15133,46 @@ def test_init_prunes_no_original_beside_a_kept_alias(runner, config, monkeypatch
     assert (removed, noted) == ((False, True) if registered else (True, False)), result.output
 
 
+@pytest.mark.parametrize("route", ["claude", "codex", "json", "claude-to-json"])
+def test_every_route_that_keeps_an_alias_skips_the_prune(runner, config, monkeypatch, route):
+    """Each route reports the kept server on its own; init must hear it from all of them.
+
+    The command the note gives is run too: it must be one ``mms prune`` accepts.
+    """
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        if cmd[2] == "get":
+            known = route in ("claude", "codex") and cmd[3] == "mms"
+            return _FakeClaudeResult(returncode=0 if known else 1)
+        return _FakeClaudeResult(returncode=1 if cmd[2] == "add" else 0)
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", fake_run)
+    monkeypatch.setattr(proxy_mod, "_run_codex_mcp", fake_run)
+    candidate = _cand("mms", entry={"transport": "stdio", "command": "some-other-server"})
+    monkeypatch.setattr(proxy_mod, "_discover_candidates", lambda _cwd: [candidate])
+    pruned: list[object] = []
+    monkeypatch.setattr(proxy_mod, "_handle_source_prune", lambda *a, **k: pruned.append(a))
+    monkeypatch.chdir(config.parent)
+    if "json" in route:
+        text = json.dumps({"mcpServers": {"mms": {"command": "some-other-server"}}})
+        Path(".mcp.json").write_text(text, encoding="utf-8")
+
+    client = "claude" if route == "claude-to-json" else route
+    result = runner.invoke(
+        cli,
+        ["init", "--no-validate", "--prune-originals", "--client", client, *_cfg_args(config)],
+        input="all\n\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "already has a server named 'mms'" in result.output
+    assert pruned == []
+    args = ["prune", "--all", "--config", str(config)]
+    assert f"remove them with: {proxy_mod._shell_join(['mms', *args])}" in result.output
+    assert runner.invoke(cli, [*args, "--dry-run"]).exit_code == 0
+
+
 # ── init --prune-originals integration ───────────────────────────────────
 
 

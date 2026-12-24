@@ -2137,7 +2137,10 @@ def _register_in_mcp_json(
 ) -> bool:
     """Register in the current directory's ``.mcp.json`` and print the paste hints.
 
-    ``True`` when an entry named after the alias was kept instead.
+    ``True`` when an entry named after the alias was kept instead. *before* is
+    set when a Claude Code replacement already removed the old registration:
+    a kept alias entry is then a failure, but only *replacing* covers the
+    ``memtomem-stm`` entry of this file.
     """
     mcp_path, outcome = _write_mcp_json_for_stm(
         Path.cwd(),
@@ -2153,7 +2156,7 @@ def _register_in_mcp_json(
             client="json",
             remove="remove that entry from the file",
             config_path=config_path,
-            replacing=replacing,
+            replacing=replacing or bool(before),
             before=before,
         )
         return True
@@ -2400,8 +2403,7 @@ def _run_mcp_integration(
         server_cmd,
         server_args,
         server_env,
-        # Replace can also have been chosen at the prompt.
-        replacing=replace_registration or bool(fallback_after),
+        replacing=replace_registration,
         before=fallback_after,
     )
 
@@ -8864,7 +8866,7 @@ def init(
     # * a server named ``mms`` was kept → nothing is pruned: it may not be STM,
     #   and it can be one of the imported originals itself (#1861).
     if imported_candidates and alias_kept:
-        prune_later = _shell_join(["mms", "prune", "--config", str(resolved)])
+        prune_later = _shell_join(["mms", "prune", "--all", "--config", str(resolved)])
         click.echo(
             f"{_warn('Note:')} the imported servers' original client entries were left in "
             f"place, because the server named '{_REGISTRATION_ALIAS}' may not be STM. Once STM "
@@ -8955,8 +8957,9 @@ def register(
     * Skip and print manual instructions
 
     Requires that ``mms init`` has been run so ``~/.memtomem/stm_proxy.json``
-    (or the ``--config`` path) exists. Safe to re-run; pre-checks existing
-    Claude Code registration and defaults to 'keep' when already registered.
+    (or the ``--config`` path) exists. Safe to re-run; pre-checks the selected
+    client's existing registration and defaults to 'keep' when already
+    registered. A server named ``mms`` counts as one and is never replaced.
     ``--client`` selects the downstream client; ``--mcp`` is the older flag, kept
     for older scripts.
     """
