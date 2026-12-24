@@ -374,19 +374,25 @@ def test_probe_error_that_echoes_configured_values_is_scrubbed(
 
 def _keyed_validation_error(*keys: str) -> Exception:
     """An ``initialize`` reply that fails validation at keys the upstream wrote,
-    which a probe failure message renders as its location (#1085)."""
-    from mcp.types import InitializeResult
-    from pydantic import ValidationError
+    which a probe failure message renders as its location (#1085).
+
+    The reply is validated against a model of this file's own, shaped like the
+    part of ``InitializeResult`` that fails. How many failing keys the SDK's
+    model lists is its choice (mcp 2.3 lists all of them, 2.4.1 the first),
+    and every key here has to reach the scrubbing.
+    """
+    from pydantic import BaseModel, ValidationError
+
+    class _Capabilities(BaseModel):
+        experimental: dict[str, dict[str, Any]]
+
+    class _Reply(BaseModel):
+        capabilities: _Capabilities
 
     try:
-        InitializeResult.model_validate(
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"experimental": dict.fromkeys(keys, 1)},
-                "serverInfo": {"name": "x", "version": "1"},
-            }
-        )
+        _Reply.model_validate({"capabilities": {"experimental": dict.fromkeys(keys, 1)}})
     except ValidationError as exc:
+        assert [error["loc"][-1] for error in exc.errors()] == list(keys)  # none dropped
         return exc
     raise AssertionError("expected a ValidationError")
 
@@ -526,15 +532,33 @@ def test_ltm_probe_error_that_echoes_url_credentials_is_scrubbed(monkeypatch):
     assert [c for c in _LTM_CANARIES if c in status["error"]] == []
 
 
-def test_ltm_probe_error_location_that_echoes_configured_values_is_scrubbed(monkeypatch):
+def _sdk_keyed_validation_error(key: str) -> Exception:
+    """The same failure raised by the SDK's own ``InitializeResult``, at one key."""
+    from mcp.types import InitializeResult
+    from pydantic import ValidationError
+
+    try:
+        InitializeResult.model_validate(
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"experimental": {key: 1}},
+                "serverInfo": {"name": "x", "version": "1"},
+            }
+        )
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("expected a ValidationError")
+
+
+def _ltm_status_after(monkeypatch, error: Exception) -> dict[str, Any]:
+    """The LTM row's status when its probe raises ``error``, with canary
+    values configured in the URL, a header and an argument."""
     from types import SimpleNamespace
 
     from memtomem_stm.cli import proxy as proxy_mod
 
     async def failing_probe(*args, **kwargs):
-        raise _keyed_validation_error(
-            "http://cnryLtmUser:cnryLtmPass@127.0.0.1:9/mcp", "cnryLtmHdr", "cnryLtmArg"
-        )
+        raise error
 
     monkeypatch.setattr(proxy_mod, "_probe_ltm_mcp_server", failing_probe)
     surfacing = SimpleNamespace(
@@ -545,7 +569,35 @@ def test_ltm_probe_error_location_that_echoes_configured_values_is_scrubbed(monk
         ltm_mcp_url="http://cnryLtmUser:cnryLtmPass@127.0.0.1:9/mcp",
         ltm_mcp_headers={"Authorization": "cnryLtmHdr"},
     )
-    status = proxy_mod._ltm_mcp_status(surfacing, 3.0)
+    return proxy_mod._ltm_mcp_status(surfacing, 3.0)
+
+
+@pytest.mark.parametrize(
+    ("echoed", "shown"),
+    [
+        ("http://cnryLtmUser:cnryLtmPass@127.0.0.1:9/mcp", "http://***@127.0.0.1:9/mcp"),
+        ("cnryLtmHdr", "<REDACTED>"),
+        ("cnryLtmArg", "<REDACTED>"),
+    ],
+    ids=["url", "header-value", "argument"],
+)
+def test_ltm_probe_scrubs_a_location_the_sdk_itself_reports(monkeypatch, echoed, shown):
+    """One echoed value per reply, so the number of failing keys the SDK's
+    model lists does not matter."""
+    status = _ltm_status_after(monkeypatch, _sdk_keyed_validation_error(echoed))
+    assert status["error"] == (
+        "http://***@127.0.0.1:9/mcp: invalid server response: "
+        f"capabilities.experimental.{shown} (dict_type)"
+    )
+
+
+def test_ltm_probe_error_location_that_echoes_configured_values_is_scrubbed(monkeypatch):
+    status = _ltm_status_after(
+        monkeypatch,
+        _keyed_validation_error(
+            "http://cnryLtmUser:cnryLtmPass@127.0.0.1:9/mcp", "cnryLtmHdr", "cnryLtmArg"
+        ),
+    )
     assert status["error"] == (
         "http://***@127.0.0.1:9/mcp: invalid server response: "
         "capabilities.experimental.http://***@127.0.0.1:9/mcp (dict_type); "

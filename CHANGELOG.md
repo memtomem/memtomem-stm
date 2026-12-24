@@ -108,6 +108,20 @@ changes inline only. See the deprecation policy in
   all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
+### Changed
+
+- deps: the `langchain` extra requires `langgraph-sdk>=0.4.16` and
+  `langsmith>=0.16.11`, the releases in which each stopped depending on
+  orjson. orjson's advisories PYSEC-2026-4403 to -4406 have no fixed release,
+  and the earlier floors (`0.4.4` and `0.8.18`) let an install of the extra
+  resolve a release that requires it. The extras and dev dependency audits no
+  longer ignore PYSEC-2026-4403, -4405 and -4406: the locked closure holds no
+  orjson. **Behavior change**: installing or upgrading
+  `memtomem-stm[langchain]` moves an older langgraph-sdk or langsmith up to
+  at least these releases, which require meteorjson where they required
+  orjson; an environment that pins either below its floor no longer resolves.
+  Nothing changes without the extra (#1837, issue #1759).
+
 ### Fixed
 
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
@@ -138,6 +152,25 @@ changes inline only. See the deprecation policy in
 - Redaction of configured values in error text replaces values that overlap
   each other as one span. **Behavior change**: such a span shows a single
   `<REDACTED>` (#1830).
+- A memory block rendered again after a failed surfacing-event write lists
+  only the memories the first render delivered. The second render leaves the
+  rating lines out, and under a tight `max_injection_chars` the room that
+  freed let it list memories the first render had cut. Those reached the
+  agent without a session dedup claim, a `seen_memories` row or a place in
+  the webhook payload, so the same session could be shown them again. It
+  takes a failed event write and a block that holds more memories without
+  the rating lines than with them. **Behavior change**: in that case the
+  response carries the memories the first render delivered, fewer than
+  before, and `... (memory block truncated)` stays the last line of the
+  memory block, with no `**Working Memory:**` line after a memory that was
+  cut. A block that held every memory and lost only `**Working Memory:**`
+  lines can still show more of those the second time (#1835, issue #1825).
+- `mms stats` no longer ends the cache `hit rate` line with a trailing
+  `of storable lookups` when there are none. **Behavior change**: when every
+  recorded lookup was unstorable, the line reads
+  `hit rate: n/a (no storable lookups)`; it read
+  `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
+  percentage is unchanged (#1838).
 
 ## [0.8.3] — 2026-12-19
 

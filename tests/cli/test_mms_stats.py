@@ -2049,7 +2049,7 @@ class TestStatsCache:
         self._seed(tmp_path, {("2026-11-21", "s", "t"): [0, 0, 2, 3, 0, 0, 0]})
         result = runner.invoke(cli, ["stats"])
         assert result.exit_code == 0, result.output
-        assert "hit rate: n/a (no storable lookups) of storable lookups" in result.output
+        assert "  hit rate: n/a (no storable lookups)\n" in result.output
         data = json.loads(runner.invoke(cli, ["stats", "--json"]).output)
         assert data["cache"]["storable_hit_rate"] is None
 
