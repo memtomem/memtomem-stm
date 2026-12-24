@@ -1168,8 +1168,13 @@ class TestStatus:
         result = runner.invoke(cli, ["status", *_cfg_args(config)])
 
         assert result.exit_code == 0, result.output
-        assert "Tuning : ready for 1 tool(s)" in result.output
-        assert "mms tune" in result.output
+        # The count is over every retained row and `mms tune` reads a window,
+        # so the line names both instead of promising recommendations.
+        assert (
+            "Tuning : 1 tool(s) have 5+ retained samples; `mms tune` previews the last 24h "
+            "(--since-hours widens it)"
+        ) in result.output.splitlines()
+        assert "ready for" not in result.output
 
     def test_tuning_readiness_ignores_malformed_summary_rows(self, monkeypatch):
         """A summary row missing a key must be filtered, not crash ``status``."""
@@ -17855,6 +17860,39 @@ class TestDoctor:
         payload = json.loads(result.output)
         return next((c for c in payload["checks"] if c["id"] == check_id), None)
 
+    def test_tuning_row_names_the_window_mms_tune_reads(self, runner, config, monkeypatch):
+        """The row counts retained rows; ``mms tune`` reads a window by default.
+
+        The hours come from the ``--since-hours`` option itself, so the text
+        cannot drift from the command it sends the reader to.
+        """
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        self._stub_probe(monkeypatch)
+        self._healthy_config(config)
+        monkeypatch.setattr(
+            proxy_mod,
+            "_tuning_readiness",
+            lambda data: {
+                "available": True,
+                "ready": True,
+                "sample_threshold": 5,
+                "tools": [{"server": "docs", "tool": "search", "calls": 7}],
+            },
+        )
+        (option,) = [p for p in proxy_mod.tune.params if p.name == "since_hours"]
+
+        result = runner.invoke(cli, ["doctor", "--json", *_cfg_args(config)])
+
+        row = self._check_by_id(result, "tuning")
+        assert row["status"] == "PASS"
+        assert row["detail"] == (
+            "1 tool(s) have at least 5 retained samples; `mms tune` previews the last "
+            f"{option.default:g}h (--since-hours widens it)"
+        )
+        assert option.default == 24.0
+        assert row["next_action"].startswith("mms tune ")
+
     def test_description_budget_warns_from_probe_lengths(self, runner, config, monkeypatch):
         """#1015: the cap is enforced but silent — doctor has to say it bit.
 
@@ -20642,6 +20680,93 @@ class TestTune:
         assert result.output.splitlines()[-1] == "No recommendations."
         assert config.read_bytes() == before
         assert not list(config.parent.glob("stm_proxy.json.bak-*"))
+
+    @staticmethod
+    def _age_metrics(metrics_db: Path, hours: float) -> None:
+        import sqlite3
+
+        db = sqlite3.connect(str(metrics_db))
+        try:
+            db.execute("UPDATE proxy_metrics SET created_at = created_at - ?", (hours * 3600.0,))
+            db.commit()
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize(("flag", "shown"), [((), "24h"), (("--since-hours", "0.5"), "0.5h")])
+    def test_no_recommendations_names_the_window_it_read(
+        self, runner, config, tmp_path, flag, shown
+    ):
+        """Rows older than the window leave nothing to analyse; say which window.
+
+        `mms status` and `mms doctor` count every retained row when they point
+        here, so a bare "No recommendations." read as "nothing to tune at all".
+        """
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        self._age_metrics(metrics_db, 48)
+
+        result = runner.invoke(cli, ["tune", *flag, *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines()[-2:] == [
+            f"Analysed the last {shown}; --since-hours widens the window.",
+            "No recommendations.",
+        ]
+
+    def test_a_wider_window_finds_the_aged_rows_and_prints_no_window_line(
+        self, runner, config, tmp_path
+    ):
+        """Control: the same rows are recommendations once the window reaches them."""
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        self._age_metrics(metrics_db, 48)
+
+        result = runner.invoke(cli, ["tune", "--since-hours", "72", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert "Tuning recommendations (last 72h): 1 tool(s)" in result.output
+        assert "Analysed the last" not in result.output
+        assert "No recommendations." not in result.output
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            ("--since-hours", "-1"),
+            ("--since-hours", "0"),
+            ("--since-hours", "nan"),
+            # An unbounded window reads every row, so only a filter empties it.
+            ("--since-hours", "inf", "--tool", "missing_tool"),
+        ],
+    )
+    def test_a_value_that_is_no_elapsed_time_gets_no_window_line(
+        self, runner, config, tmp_path, flags
+    ):
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        self._age_metrics(metrics_db, 48)
+
+        result = runner.invoke(cli, ["tune", *flags, *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines()[-1] == "No recommendations."
+        assert "Analysed the last" not in result.output
+
+    def test_a_skipped_recommendation_gets_no_window_line(self, runner, config, tmp_path):
+        """A recommendation that cannot be written is not a window problem."""
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db, server="ghost")
+
+        result = runner.invoke(cli, ["tune", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert lines[0].startswith("Skipped: ghost/big_tool: ")
+        assert lines[-1] == "No recommendations."
+        assert "Analysed the last" not in result.output
 
     def test_json_with_apply_is_a_usage_error(self, runner, config, tmp_path):
         self._seed_config(config, tmp_path / "metrics.db")
