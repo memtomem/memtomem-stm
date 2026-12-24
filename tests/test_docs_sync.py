@@ -1655,6 +1655,61 @@ def test_first_success_guides_use_real_separate_upstreams() -> None:
         assert "mcp__memtomem-stm__" in body
 
 
+def test_first_success_guides_give_one_thread_request_and_name_its_follow_up() -> None:
+    """Each guide carries the request as one copyable block, word for word the
+    one ``mms init --demo`` prints (the Korean guide its own sentence), and
+    names the tool and the section of the follow-up."""
+    from memtomem_stm.cli._defaults import DEMO_CLIENT_PROMPT
+
+    korean = (
+        "memtomem-stm의 demo__demo_issue_thread MCP 도구로 이슈 스레드를 읽고, 최종 결정을 알려줘."
+    )
+    for relative, prompt in (
+        ("README.md", DEMO_CLIENT_PROMPT),
+        ("docs/getting-started.md", DEMO_CLIENT_PROMPT),
+        ("docs/guides/vibe-coding-getting-started-ko.md", korean),
+    ):
+        body = _read(relative)
+        blocks = re.findall(r"```text\n([^`]*demo__demo_issue_thread[^`]*)\n```", body)
+        assert blocks == [prompt], relative
+        after = body.split(f"```text\n{prompt}\n```", 1)[1]
+        follow_up = " ".join(after.split("```", 1)[0].split())
+        assert "`stm_proxy_select_chunks`" in follow_up, relative
+        assert "`Final decision`" in follow_up, relative
+
+
+def test_try_guides_give_the_trial_and_an_added_server_their_own_settings() -> None:
+    """In each guide's section on ``mms try``, the trial has the settings the
+    command runs under and an added server has the config models' defaults."""
+    from memtomem_stm.cli._defaults import DEMO_TOOL_OVERRIDES
+    from memtomem_stm.proxy.config import ProxyConfig, UpstreamServerConfig
+
+    trial = DEMO_TOOL_OVERRIDES["demo_issue_thread"]
+    trial_pair = (trial["compression"], f"{trial['max_result_chars']:,}")
+    default_strategy = UpstreamServerConfig.model_fields["compression"].default.value
+    default_pair = (
+        default_strategy,
+        f"{ProxyConfig.model_fields['default_max_result_chars'].default:,}",
+    )
+    pair = r"`?(\w+)`? compression with a configured budget of ([\d,]+) characters"
+
+    def section(relative: str, heading: str) -> str:
+        after = _read(relative).split(f"\n{heading}\n", 1)[1]
+        return " ".join(re.split(r"\n## ", after, maxsplit=1)[0].split())
+
+    readme = section("README.md", "## Try a long MCP response")
+    guide = section("docs/getting-started.md", "## Try compression before registering a client")
+    assert re.findall(rf"Trial settings: {pair}", readme) == [trial_pair]
+    assert re.findall(rf"The trial reads the thread under {pair}", guide) == [trial_pair]
+    for text in (readme, guide):
+        assert re.findall(rf"A server you add gets {pair}", text) == [default_pair]
+        assert len(re.findall(pair, text)) == 2
+
+    korean = " ".join(_read("docs/guides/vibe-coding-getting-started-ko.md").split())
+    assert re.findall(r"`?(\w+)`? 압축과 ([\d,]+)자 설정 예산으로 읽은", korean) == [trial_pair]
+    assert re.findall(r"직접 추가한 서버는 `(\w+)` 압축으로 시작", korean) == [default_strategy]
+
+
 def test_cli_docs_track_live_init_doctor_and_auto_hook_contracts() -> None:
     """Pin safety-sensitive help behavior rather than a stale option snapshot."""
     from click.testing import CliRunner
