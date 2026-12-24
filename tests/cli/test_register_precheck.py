@@ -245,14 +245,12 @@ def test_a_failed_first_add_does_not_fall_back_beside_an_alias_entry(config, hos
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
-@pytest.mark.parametrize("remove_rc", [0, 1], ids=["removed", "remove-failed"])
 @pytest.mark.parametrize("chosen", ["flag", "prompt"])
-def test_a_failed_replacement_falls_back_beside_an_alias_entry(config, host, chosen, remove_rc):
-    """The old registration may be gone, so keeping only ``mms`` could leave no STM at all."""
+def test_a_failed_replacement_falls_back_beside_an_alias_entry(config, host, chosen):
+    """The old registration is gone, so keeping only ``mms`` could leave no STM at all."""
     _mcp_json({"mms": {"command": "mms"}})
     host.registered = {"memtomem-stm"}
     host.add_rc = 1
-    host.remove_rc = remove_rc
     if chosen == "flag":
         result = _register(config, "claude", "--replace-registration")
     else:  # 1 = Claude Code, then 2 = Replace

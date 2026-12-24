@@ -1282,11 +1282,14 @@ def _host_knows_server(
         return None
 
 
-def _register_command_hint(client: str, config_path: Path) -> str:
+def _register_command_hint(client: str, config_path: Path, *, replacing: bool = False) -> str:
     """``mms register`` for *client* and this config, quoted for a sentence."""
-    command = _shell_join(["mms", "register", "--client", client, "--config", str(config_path)])
+    argv = ["mms", "register", "--client", client]
+    if replacing:
+        argv.append("--replace-registration")
+    command = _shell_join([*argv, "--config", str(config_path)])
     if command == _HINT_UNRENDERABLE:
-        return f"`mms register --client {client}` with the same --config"
+        return f"`{_shell_join(argv)}` with the same --config"
     return f"`{command}`"
 
 
@@ -1379,8 +1382,8 @@ def _register_with_claude_code(
     """Run ``claude mcp add``; return ``(success, failure_reason)``.
 
     ``failure_reason`` is one of ``"not_installed"``, ``"timeout"``,
-    ``"failed"`` — callers map each to a user-facing message and always
-    fall back to ``.mcp.json``.
+    ``"failed"``. After a timeout the entry may exist: the CLI writes it well
+    before it exits. The caller must not add a second one then (#1864).
     """
     cmd = ["claude", "mcp", "add", name, "-s", "user"]
     for key, value in (env or {}).items():
@@ -1392,20 +1395,23 @@ def _register_with_claude_code(
         return (False, "not_installed")
     except subprocess.TimeoutExpired:
         return (False, "timeout")
+    except OSError:
+        return (False, "failed")
     if result.returncode == 0:
         return (True, "")
     return (False, "failed")
 
 
 def _remove_from_claude_code(name: str = "memtomem-stm") -> bool:
-    """Best-effort ``claude mcp remove``; swallow errors (caller re-adds next).
+    """Run ``claude mcp remove`` for user scope; whether the CLI reported success.
 
-    Returns whether the CLI reported success, for a caller that must say
-    what became of the old registration.
+    ``False`` is not proof that the entry is still there: a killed process may
+    have deleted it. Nor is it rare: ``claude mcp get`` finds a name in any
+    scope, and this fails for one registered in another (#1864).
     """
     try:
         return _run_claude_mcp(["claude", "mcp", "remove", name, "-s", "user"]).returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (subprocess.TimeoutExpired, OSError):
         return False
 
 
@@ -1900,6 +1906,162 @@ def _refuse_registration(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
+class _McpJsonRefusal(Exception):
+    """``.mcp.json`` cannot take the memtomem-stm entry.
+
+    ``cause`` is one line for a caller's own sentence. ``lines`` is what the
+    direct writer prints: the ``Error:`` line, then any remedy.
+    """
+
+    def __init__(self, cause: str, *lines: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
+        self.lines = lines
+
+
+_MCP_JSON_ABORTED = "    Registration aborted; the file was not modified."
+
+
+def _plan_mcp_json_for_stm(
+    mcp_path: Path,
+    server_cmd: str,
+    server_args: list[str],
+    env: dict[str, str] | None,
+    *,
+    proxy_config: Path,
+    replace_existing: bool,
+    beside_alias: bool,
+) -> tuple[Literal["written", "kept", "alias"], str]:
+    """What :func:`_write_mcp_json_for_stm` would do, and the text it would write.
+
+    Writes nothing, so a replacement can ask before it removes anything
+    (#1864). The text is empty unless the outcome is ``"written"``. Raises
+    :class:`_McpJsonRefusal` when the entry cannot be merged into the file.
+    """
+    shown = _disp(str(mcp_path))
+    alias = _proxy_config_alias_error(mcp_path, proxy_config)
+    if alias is not None:
+        # One line, and the last on stderr: the ``--json`` setup wrapper
+        # reports the last stderr line as its ``message``.
+        raise _McpJsonRefusal(_disp(alias), f"{_disp(alias)}.")
+    existing: dict[str, Any]
+    if mcp_path.exists():
+        try:
+            raw = read_regular_text(mcp_path)
+        except UnicodeDecodeError as exc:
+            # Not an OSError — the read raises it from the decode step.
+            raise _McpJsonRefusal(
+                f"{shown} is not valid UTF-8",
+                f"{mcp_path} is not valid UTF-8: {exc}",
+                _MCP_JSON_ABORTED,
+            ) from exc
+        except OSError as exc:
+            raise _McpJsonRefusal(
+                f"{shown} could not be read ({type(exc).__name__})",
+                f"Could not read {mcp_path}: {exc}",
+                _MCP_JSON_ABORTED,
+            ) from exc
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            where = f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
+            raise _McpJsonRefusal(
+                f"{shown} is not valid JSON: {where}",
+                f"Failed to parse {mcp_path}: {where}.",
+                f"{_MCP_JSON_ABORTED} Fix the JSON "
+                f"(python3 -m json.tool {shlex.quote(str(mcp_path))}) or rename the "
+                "file aside (e.g. .mcp.json.bak) and re-run.",
+            ) from exc
+        except (ValueError, RecursionError) as exc:
+            # Neither is a JSONDecodeError: an integer literal past the digit
+            # limit, or nesting past the recursion limit (#1179). No position
+            # to report, and the conversion's text is not quoted.
+            raise _McpJsonRefusal(
+                f"{shown} could not be parsed ({type(exc).__name__})",
+                f"Failed to parse {shown}: {type(exc).__name__}.",
+                _MCP_JSON_ABORTED,
+            ) from exc
+        if not isinstance(loaded, dict):
+            what = f"top-level must be a JSON object, got {type(loaded).__name__}"
+            raise _McpJsonRefusal(
+                f"{shown} {what}",
+                f"{mcp_path} {what}. Registration aborted; the file was not modified.",
+            )
+        existing = loaded
+    else:
+        existing = {}
+    servers = existing.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        what = f"'mcpServers' must be an object, got {type(servers).__name__}"
+        raise _McpJsonRefusal(
+            f"{shown} {what}",
+            f"{mcp_path} {what}. Registration aborted; the file was not modified.",
+        )
+    current_entry = servers.get("memtomem-stm")
+    if current_entry is not None and not isinstance(current_entry, dict):
+        what = f"'memtomem-stm' entry must be an object, got {type(current_entry).__name__}"
+        raise _McpJsonRefusal(
+            f"{shown} {what}",
+            f"{mcp_path} {what}. Registration aborted; the file was not modified.",
+            "    Remove the 'memtomem-stm' entry manually, then re-run registration.",
+        )
+    if current_entry is not None and not replace_existing:
+        # Existing host registrations are keep-by-default.  Managed daemon /
+        # timeout values are applied only to a new entry or an explicit
+        # `--replace-registration` refresh.
+        return "kept", ""
+    alias_only = current_entry is None and isinstance(servers.get(_REGISTRATION_ALIAS), dict)
+    if alias_only and not beside_alias:
+        return "alias", ""
+
+    # On explicit refresh, retain fields STM does not own and merge environment
+    # values key-by-key.  This preserves host-specific metadata and operator
+    # variables while updating only the command/args and managed STM keys.
+    entry: dict[str, Any] = dict(current_entry or {})
+    entry["command"] = server_cmd
+    if server_args:
+        entry["args"] = server_args
+    else:
+        entry.pop("args", None)
+    if env:
+        current_env = entry.get("env")
+        if current_env is not None and not isinstance(current_env, dict):
+            what = f"'memtomem-stm.env' must be an object, got {type(current_env).__name__}"
+            raise _McpJsonRefusal(
+                f"{shown} {what}",
+                f"{mcp_path} {what}. Registration aborted; the file was not modified.",
+            )
+        entry["env"] = {**(current_env or {}), **env}
+    servers["memtomem-stm"] = entry
+    try:
+        return "written", json.dumps(existing, indent=2) + "\n"
+    except RecursionError as exc:
+        # The decoder above survived this file's nesting; the encoder runs at
+        # a deeper stack and may not (#1280). Same outcome as a parse failure.
+        what = "nested too deeply to serialize (RecursionError)"
+        raise _McpJsonRefusal(
+            f"{shown} is {what}",
+            f"Failed to rewrite {shown}: {what}.",
+            _MCP_JSON_ABORTED,
+        ) from exc
+
+
+def _store_mcp_json(mcp_path: Path, serialized: str) -> None:
+    """Replace ``.mcp.json`` atomically, keeping an existing file's mode."""
+    # Atomic like every sibling config writer (_save, _desktop_json_remove_entry):
+    # Claude Code re-reads .mcp.json at project load, and a crash/disk-full
+    # mid-write must leave the prior contents, not truncated JSON. Unlike
+    # those secret-bearing configs, .mcp.json is a shared project file: keep
+    # an existing file's mode, default new ones to 0o644 — without an
+    # explicit mode the helper's mkstemp temp (0600) survives the rename and
+    # silently makes the file unreadable to group/other.
+    try:
+        file_mode = mcp_path.stat().st_mode & 0o777
+    except OSError:
+        file_mode = 0o644
+    atomic_write_text(mcp_path, serialized, mode=file_mode, durable=True)
+
+
 def _write_mcp_json_for_stm(
     target_dir: Path,
     server_cmd: str,
@@ -1922,135 +2084,25 @@ def _write_mcp_json_for_stm(
     registration already in the file. On abort the file is left untouched.
     """
     mcp_path = target_dir / ".mcp.json"
-    alias = _proxy_config_alias_error(mcp_path, proxy_config)
-    if alias is not None:
-        # One line, and the last on stderr: the ``--json`` setup wrapper
-        # reports the last stderr line as its ``message``.
-        click.echo(f"{_err('Error:')} {_disp(alias)}.", err=True)
-        raise SystemExit(1)
-    existing: dict[str, Any]
-    if mcp_path.exists():
-        try:
-            raw = read_regular_text(mcp_path)
-        except UnicodeDecodeError as exc:
-            # Not an OSError — the read raises it from the decode step.
-            click.echo(f"{_err('Error:')} {mcp_path} is not valid UTF-8: {exc}", err=True)
-            click.echo("    Registration aborted; the file was not modified.", err=True)
-            raise SystemExit(1) from exc
-        except OSError as exc:
-            click.echo(f"{_err('Error:')} Could not read {mcp_path}: {exc}", err=True)
-            click.echo("    Registration aborted; the file was not modified.", err=True)
-            raise SystemExit(1) from exc
-        try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            click.echo(
-                f"{_err('Error:')} Failed to parse {mcp_path}: {exc.msg} "
-                f"(line {exc.lineno}, column {exc.colno}).",
-                err=True,
-            )
-            click.echo(
-                "    Registration aborted; the file was not modified. Fix the JSON "
-                f"(python3 -m json.tool {shlex.quote(str(mcp_path))}) or rename the "
-                "file aside (e.g. .mcp.json.bak) and re-run.",
-                err=True,
-            )
-            raise SystemExit(1) from exc
-        except (ValueError, RecursionError) as exc:
-            # Neither is a JSONDecodeError: an integer literal past the digit
-            # limit, or nesting past the recursion limit (#1179). No position
-            # to report, and the conversion's text is not quoted.
-            click.echo(
-                f"{_err('Error:')} Failed to parse {_disp(str(mcp_path))}: {type(exc).__name__}.",
-                err=True,
-            )
-            click.echo("    Registration aborted; the file was not modified.", err=True)
-            raise SystemExit(1) from exc
-        if not isinstance(loaded, dict):
-            click.echo(
-                f"{_err('Error:')} {mcp_path} top-level must be a JSON object, "
-                f"got {type(loaded).__name__}. Registration aborted; the file was "
-                "not modified.",
-                err=True,
-            )
-            raise SystemExit(1)
-        existing = loaded
-    else:
-        existing = {}
-    servers = existing.setdefault("mcpServers", {})
-    if not isinstance(servers, dict):
-        click.echo(
-            f"{_err('Error:')} {mcp_path} 'mcpServers' must be an object, got "
-            f"{type(servers).__name__}. Registration aborted; the file was not modified.",
-            err=True,
-        )
-        raise SystemExit(1)
-    current_entry = servers.get("memtomem-stm")
-    if current_entry is not None and not isinstance(current_entry, dict):
-        click.echo(
-            f"{_err('Error:')} {mcp_path} 'memtomem-stm' entry must be an object, got "
-            f"{type(current_entry).__name__}. Registration aborted; the file was not modified.",
-            err=True,
-        )
-        click.echo(
-            "    Remove the 'memtomem-stm' entry manually, then re-run registration.",
-            err=True,
-        )
-        raise SystemExit(1)
-    if current_entry is not None and not replace_existing:
-        # Existing host registrations are keep-by-default.  Managed daemon /
-        # timeout values are applied only to a new entry or an explicit
-        # `--replace-registration` refresh.
-        return mcp_path, "kept"
-    alias_only = current_entry is None and isinstance(servers.get(_REGISTRATION_ALIAS), dict)
-    if alias_only and not beside_alias:
-        return mcp_path, "alias"
-
-    # On explicit refresh, retain fields STM does not own and merge environment
-    # values key-by-key.  This preserves host-specific metadata and operator
-    # variables while updating only the command/args and managed STM keys.
-    entry: dict[str, Any] = dict(current_entry or {})
-    entry["command"] = server_cmd
-    if server_args:
-        entry["args"] = server_args
-    else:
-        entry.pop("args", None)
-    if env:
-        current_env = entry.get("env")
-        if current_env is not None and not isinstance(current_env, dict):
-            click.echo(
-                f"{_err('Error:')} {mcp_path} 'memtomem-stm.env' must be an object, got "
-                f"{type(current_env).__name__}. Registration aborted; the file was not modified.",
-                err=True,
-            )
-            raise SystemExit(1)
-        entry["env"] = {**(current_env or {}), **env}
-    servers["memtomem-stm"] = entry
-    # Atomic like every sibling config writer (_save, _desktop_json_remove_entry):
-    # Claude Code re-reads .mcp.json at project load, and a crash/disk-full
-    # mid-write must leave the prior contents, not truncated JSON. Unlike
-    # those secret-bearing configs, .mcp.json is a shared project file: keep
-    # an existing file's mode, default new ones to 0o644 — without an
-    # explicit mode the helper's mkstemp temp (0600) survives the rename and
-    # silently makes the file unreadable to group/other.
     try:
-        serialized = json.dumps(existing, indent=2) + "\n"
-    except RecursionError as exc:
-        # The decoder above survived this file's nesting; the encoder runs at
-        # a deeper stack and may not (#1280). Same outcome as a parse failure.
-        click.echo(
-            f"{_err('Error:')} Failed to rewrite {_disp(str(mcp_path))}: nested too deeply "
-            "to serialize (RecursionError).",
-            err=True,
+        outcome, serialized = _plan_mcp_json_for_stm(
+            mcp_path,
+            server_cmd,
+            server_args,
+            env,
+            proxy_config=proxy_config,
+            replace_existing=replace_existing,
+            beside_alias=beside_alias,
         )
-        click.echo("    Registration aborted; the file was not modified.", err=True)
+    except _McpJsonRefusal as exc:
+        first, *rest = exc.lines
+        click.echo(f"{_err('Error:')} {first}", err=True)
+        for line in rest:
+            click.echo(line, err=True)
         raise SystemExit(1) from exc
-    try:
-        file_mode = mcp_path.stat().st_mode & 0o777
-    except OSError:
-        file_mode = 0o644
-    atomic_write_text(mcp_path, serialized, mode=file_mode, durable=True)
-    return mcp_path, "written"
+    if outcome == "written":
+        _store_mcp_json(mcp_path, serialized)
+    return mcp_path, outcome
 
 
 def _claude_desktop_config_hint() -> str:
@@ -2134,12 +2186,10 @@ def _register_in_mcp_json(
     server_env: dict[str, str],
     *,
     replacing: bool,
-    beside_alias: bool = False,
 ) -> bool:
     """Register in the current directory's ``.mcp.json`` and print the paste hints.
 
-    ``True`` when an entry named after the alias was kept instead,
-    which *beside_alias* rules out.
+    ``True`` when an entry named after the alias was kept instead.
     """
     mcp_path, outcome = _write_mcp_json_for_stm(
         Path.cwd(),
@@ -2148,8 +2198,18 @@ def _register_in_mcp_json(
         server_env,
         proxy_config=config_path,
         replace_existing=replacing,
-        beside_alias=beside_alias,
     )
+    return _report_mcp_json_outcome(mcp_path, outcome, config_path=config_path, replacing=replacing)
+
+
+def _report_mcp_json_outcome(
+    mcp_path: Path,
+    outcome: Literal["written", "kept", "alias"],
+    *,
+    config_path: Path,
+    replacing: bool,
+) -> bool:
+    """Print what became of ``.mcp.json``; ``True`` when an alias entry was kept."""
     if outcome == "alias":
         _keep_alias_registration(
             ".mcp.json",
@@ -2165,6 +2225,65 @@ def _register_in_mcp_json(
         _echo_kept_registration(mcp_path)
     _emit_mcp_paste_hints()
     return False
+
+
+def _fall_back_to_mcp_json(
+    reason: str,
+    config_path: Path,
+    server_cmd: str,
+    server_args: list[str],
+    server_env: dict[str, str],
+    *,
+    replacing: bool,
+    removed: bool,
+) -> bool:
+    """Register in ``.mcp.json`` after ``claude mcp add`` failed for *reason*.
+
+    *removed* says the Claude Code registration was removed first. The entry
+    is then written even beside an alias one, and every outcome says that the
+    old registration is gone (#1864). Returns as :func:`_register_in_mcp_json`.
+    """
+    failure: str | None = None
+    try:
+        mcp_path = Path.cwd() / ".mcp.json"
+        outcome, serialized = _plan_mcp_json_for_stm(
+            mcp_path,
+            server_cmd,
+            server_args,
+            server_env,
+            proxy_config=config_path,
+            replace_existing=replacing,
+            beside_alias=removed,
+        )
+        if outcome == "written":
+            _store_mcp_json(mcp_path, serialized)
+    except _McpJsonRefusal as exc:
+        failure = exc.cause
+    except (OSError, RuntimeError) as exc:
+        # A cwd that is gone, a symlink loop, a failed write. Type only: the
+        # OS message quotes the path.
+        failure = f"the fallback .mcp.json could not be written ({type(exc).__name__})"
+    if failure is not None:
+        gone = ", the previous Claude Code registration was already removed" if removed else ""
+        raise click.ClickException(
+            f"{reason}{gone}, and this run registered STM nowhere: {failure}. Once that is "
+            f"fixed, run {_register_command_hint('claude', config_path)}"
+        )
+    alias_kept = _report_mcp_json_outcome(
+        mcp_path, outcome, config_path=config_path, replacing=replacing
+    )
+    if removed:
+        now = (
+            "the 'memtomem-stm' entry this project's .mcp.json already had was kept as it is "
+            "and was not checked"
+            if outcome == "kept"
+            else "STM is now registered in this project's .mcp.json only"
+        )
+        click.echo(
+            f"{_warn('Note:')} the previous Claude Code registration was removed; {now}.",
+            err=_SETUP_JSON_MODE.get(),
+        )
+    return alias_kept
 
 
 def _run_mcp_integration(
@@ -2304,12 +2423,9 @@ def _run_mcp_integration(
         _emit_skip_hints(config_path)
         return False
 
-    # A failed Claude Code replacement may have left no registration behind, so
-    # its fallback adds one even beside an alias entry in the project file.
-    replaced = False
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
-        removed: bool | None = None  # None: no remove ran
+        removed = False
 
         # Before any `claude` subprocess, each `get` included (#1648): the CLI
         # writes Claude Code's global config, and no fallback either.
@@ -2359,27 +2475,50 @@ def _run_mcp_integration(
                     f"{fallback_alias} — it is where a failed replacement falls back to, so "
                     "the existing Claude Code registration was not removed"
                 )
+            # The same question for a file that cannot take the entry, asked
+            # with the arguments the fallback would use (#1864).
+            try:
+                _plan_mcp_json_for_stm(
+                    Path.cwd() / ".mcp.json",
+                    server_cmd,
+                    server_args,
+                    server_env,
+                    proxy_config=config_path,
+                    replace_existing=replace_registration,
+                    beside_alias=True,
+                )
+            except (_McpJsonRefusal, OSError, RuntimeError) as exc:
+                cause = exc.cause if isinstance(exc, _McpJsonRefusal) else type(exc).__name__
+                raise click.ClickException(
+                    "the existing Claude Code registration was not removed, because .mcp.json, "
+                    f"where a failed replacement falls back to, cannot be used: {cause}"
+                ) from exc
             # Asked again: Claude Code's config can have changed while
             # `claude mcp get` ran or the Keep/Replace prompt was open.
             alias = _registration_alias_error("claude", config_path)
             if alias is not None:
                 _refuse_registration(alias)
             removed = _remove_from_claude_code()
-            replaced = True
+            if not removed:
+                # Adding now could leave two (#1864). No removal by hand is
+                # advised: beside another server's alias entry, the run after
+                # it would keep that one and register nothing.
+                raise click.ClickException(
+                    "`claude mcp remove` did not report success, so the previous Claude Code "
+                    "registration may still be there, and nothing was added. "
+                    "`claude mcp get memtomem-stm` shows whether it is and in which scope; "
+                    "a replacement changes user scope only. If it is in user scope, or gone, run "
+                    f"{_register_command_hint('claude', config_path, replacing=True)}"
+                )
 
         # Before the add as well: a first registration's `get`, or a
         # replacement's remove, ran since the last check.
         alias = _registration_alias_error("claude", config_path)
         if alias is not None:
-            if removed is True:
+            if removed:
                 alias += (
                     " — the previous Claude Code registration was already removed; register "
                     "again once Claude Code's config is not the proxy config"
-                )
-            elif removed is False:
-                alias += (
-                    " — `claude mcp remove` did not report success, so the previous Claude Code "
-                    "registration may still be there"
                 )
             _refuse_registration(alias)
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
@@ -2387,13 +2526,29 @@ def _run_mcp_integration(
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
             return False
 
-        reason_msg = {
-            "not_installed": "claude CLI not found",
-            "timeout": "claude mcp add timed out",
-        }.get(reason, "claude mcp add failed")
+        if reason == "timeout":
+            gone = "the previous registration was removed, and " if removed else ""
+            raise click.ClickException(
+                f"`claude mcp add` timed out: {gone}it is not known whether the new one was "
+                "added, so .mcp.json was not written either. Run `claude mcp get memtomem-stm` "
+                "by hand; if it finds no server, run "
+                f"{_register_command_hint('claude', config_path)}"
+            )
+        reason_msg = (
+            "claude CLI not found" if reason == "not_installed" else "claude mcp add failed"
+        )
         click.echo(f"  {_warn(reason_msg)} — falling back to .mcp.json.")
+        _SETUP_RESOLVED_CLIENT.set("json")
+        return _fall_back_to_mcp_json(
+            reason_msg,
+            config_path,
+            server_cmd,
+            server_args,
+            server_env,
+            replacing=replace_registration,
+            removed=removed,
+        )
 
-    # choice == 2, or choice == 1 fallback
     _SETUP_RESOLVED_CLIENT.set("json")
     return _register_in_mcp_json(
         config_path,
@@ -2401,7 +2556,6 @@ def _run_mcp_integration(
         server_args,
         server_env,
         replacing=replace_registration,
-        beside_alias=replaced,
     )
 
 
