@@ -113,7 +113,7 @@ changes inline only. See the deprecation policy in
   probed it keeps the reason truncation was not assessed. WARN rows keep
   the full text, whose scope note now says the effective configuration, not
   the config file. `--json` `detail` changes with the text; ids, labels and
-  statuses do not.
+  statuses do not (#1852).
 - deps: the `langchain` extra requires `langgraph-sdk>=0.4.16` and
   `langsmith>=0.16.11`, the releases in which each stopped depending on
   orjson. orjson's advisories PYSEC-2026-4403 to -4406 have no fixed release,
