@@ -151,7 +151,7 @@ changes inline only. See the deprecation policy in
   with `(N chars)`, `status not kept N` included, and each `by_host` entry of
   `hook_status` in `--json` has one more key, `status_not_kept_chars`, a number
   when `scope` is `all_time` and `null` under `retained`. The first `chars:`
-  line and its ratio are unchanged (issue #1849).
+  line and its ratio are unchanged (#1859, issue #1849).
 
 ### Fixed
 
