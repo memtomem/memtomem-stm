@@ -12014,6 +12014,19 @@ def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
 
 _DISCOVERY_KEY_ERROR = _discovery_key_error()
 
+# How doctor's ``ltm server`` WARN ends. The first is for every cause but one;
+# the second for a daemon route whose daemon did not answer this probe.
+_LTM_FEATURES_DISABLED = (
+    "only LTM-dependent features (memory surfacing) are disabled; the proxy core is unaffected"
+)
+_LTM_DAEMON_NOT_REACHED = (
+    "doctor reached no daemon for the settings it resolved during this probe, which alone does "
+    "not show that memory surfacing is off: a hook asks for a daemon to be started when it finds "
+    "none, and a hook or client started with other MEMTOMEM_STM_* settings may use a different "
+    "daemon, which the next-step command can show when it shares this data directory; the proxy "
+    "core is unaffected"
+)
+
 
 def _ltm_daemon_status(
     config: Any,
@@ -14628,12 +14641,30 @@ def doctor(
                         "export MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND=<memtomem-server>"
                         "  # see docs/surfacing.md"
                     )
+                # One failed ping of the daemon for the settings doctor
+                # resolved is not "surfacing is off": a hook asks for a daemon
+                # when it finds none (``daemon.client.surface``), and a hook or
+                # client started with other ``MEMTOMEM_STM_*`` settings has a
+                # different fingerprint and so a daemon of its own. Every
+                # other cause here — surfacing disabled, no LTM command, an
+                # unusable key, a daemon that answers without a warm LTM, the
+                # direct route — keeps the plain statement.
+                daemon_not_reached = (
+                    isinstance(ltm, dict)
+                    and ltm.get("route") == "daemon"
+                    and ltm.get("daemon_reachable") is False
+                    and ltm.get("skipped") != "surfacing_disabled"
+                    and not ltm.get("ltm_command_missing")
+                    and not ltm.get("discovery_key_unusable")
+                )
+                consequence = (
+                    _LTM_DAEMON_NOT_REACHED if daemon_not_reached else _LTM_FEATURES_DISABLED
+                )
                 check(
                     "ltm",
                     "ltm server",
                     "WARN",
-                    f"{cause} — only LTM-dependent features (memory surfacing) are "
-                    f"disabled; the proxy core is unaffected{view_suffix}",
+                    f"{cause} — {consequence}{view_suffix}",
                     ltm_advice,
                 )
 

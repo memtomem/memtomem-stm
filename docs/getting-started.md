@@ -145,9 +145,11 @@ mms doctor
 ```
 
 Setup is complete when `mms doctor` exits 0 and the client lists at least one
-proxied tool. WARNs are allowed. An `ltm server` warning only means proactive
-memory surfacing is unavailable; it does not disable proxying, compression, or
-caching, and it does not change the client's own memory settings.
+proxied tool. WARNs are allowed. An `ltm server` warning concerns proactive
+memory surfacing only — usually that it is unavailable, or, when the row says
+doctor reached no daemon, that doctor could not confirm it from its own
+settings. It does not disable proxying, compression, or caching, and it does
+not change the client's own memory settings.
 
 Use these commands when more detail is needed:
 

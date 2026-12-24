@@ -115,6 +115,18 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor` no longer concludes that memory surfacing is disabled from one
+  unanswered daemon probe. With the shared-daemon route and no daemon for the
+  settings doctor resolved, the `ltm server` row said LTM-dependent features
+  "are disabled" — also while a hook started with other `MEMTOMEM_STM_*`
+  settings was being served by a daemon of its own. **Behavior change**: in
+  that one case the WARN detail ends by saying that doctor reached no daemon
+  for the settings it resolved, that this alone does not show surfacing is
+  off, and that `mms daemon status` can show a daemon under other settings in
+  the same data directory. Every other cause (surfacing disabled, a missing
+  LTM command, an unusable discovery key, a daemon that answers without a
+  warm LTM, the direct route) keeps its text, as do the status and the next
+  step.
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
