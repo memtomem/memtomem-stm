@@ -157,6 +157,21 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `extract_fields` marks a string value it leaves out of an object. Such a
+  value was written as `""`, the same as a value that is empty in the source;
+  it is now `"..."`, the notation a shortened value already ends with. A string
+  whose JSON form is no longer than the marker's is kept as it is, so a
+  top-level `""` is always a value the source had. A top-level number over 80
+  characters long that is left out is marked the same way. This reaches every object `auto` sends to `extract_fields` and
+  every tool configured with it. **Behavior change**: each marker takes 3
+  characters of the budget, and the content given up for them is not bounded
+  by that. At a budget where a sibling value fit exactly, that sibling can
+  become the shortened one; an object whose keys-only form fit by fewer
+  characters than its markers need drops trailing keys into the `_truncated`
+  marker, or comes back as `{}` when that marker does not fit either. The marker covers
+  top-level values only: a nested object that is shortened can still lose
+  trailing keys with no mark, and a source value that is literally `"..."`
+  reads the same as a marked one (#1855).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
