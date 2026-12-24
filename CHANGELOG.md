@@ -157,6 +157,21 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor` finds STM registered under the name `mms`, and no longer reads
+  a slow host lookup as a missing registration. The `host registration` row
+  asked Codex and Claude Code for `memtomem-stm` only, so a registration under
+  the shorter name that `mms add` and the CLI reference suggest was reported
+  as not detected, with `mms register` as the next step — which adds a second
+  entry. `claude mcp get` also starts a registered server before it answers,
+  and a gateway that took 5 seconds or more to start ran out the lookup's
+  wait and read as unregistered. **Behavior change**: when nothing answers to
+  `memtomem-stm`, the row asks for `mms` and passes with
+  `(a server named 'mms')` after the host; each lookup may run for
+  `--timeout` seconds (at least 5); when no registration is found and a
+  lookup timed out or could not be run, the WARN says the registration could
+  not be determined and names that lookup as the next step, not
+  `mms register`; the not-detected detail names both names; and a
+  `.mcp.json` key whose entry is not an object no longer counts (#1850).
 - `extract_fields` marks a string value it leaves out of an object. Such a
   value was written as `""`, the same as a value that is empty in the source;
   it is now `"..."`, the notation a shortened value already ends with. A string

@@ -184,6 +184,22 @@ def _no_real_codex_discovery(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_host_lookup(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let ``mms doctor`` ask a developer's real ``codex`` / ``claude`` CLI.
+
+    Its ``host registration`` row runs ``<host> mcp get`` for each CLI on
+    PATH, up to twice per host, and ``claude mcp get`` starts a registered
+    server before it answers. Tests that are about something else would make
+    those calls on a machine that has the CLIs and none in CI. Report "not
+    registered" by default; a test of the row marks itself
+    ``real_host_lookup`` and scripts the host CLIs itself.
+    """
+    if request.node.get_closest_marker("real_host_lookup"):
+        return
+    monkeypatch.setattr("memtomem_stm.cli.proxy._host_knows_server", lambda *_a, **_k: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_teardown_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never let a test arm the real hard-exit backstop.
 
