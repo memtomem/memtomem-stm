@@ -11,6 +11,115 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Changed
+
+- `mms stats`: each count on a hook `status:` line is followed by the original
+  chars of the calls it counts, for example
+  `status: below_threshold 6,210 (21,292,943 chars), ineligible_tool 969 (42,111,802 chars)`.
+  `hook_status` in `--json` already carried the chars per status; the text
+  report printed the calls only, so the chars of calls a status rules out
+  could not be read off it. Trimmed calls whose status was not kept keep their
+  chars too. **Behavior change**: every entry of a `status:` line now ends
+  with `(N chars)`, `status not kept N` included, and each `by_host` entry of
+  `hook_status` in `--json` has one more key, `status_not_kept_chars`, a number
+  when `scope` is `all_time` and `null` under `retained`. The first `chars:`
+  line and its ratio are unchanged (#1859, issue #1849).
+
+### Fixed
+
+- `mms register` and `mms init` no longer add a second registration beside one
+  they failed to see. The check for an existing one asked for `memtomem-stm`
+  only, so an entry under `mms`, the shorter name `mms add` suggests, was
+  missed; and it read a lookup that ran out of time as "not registered",
+  which `claude mcp get` does when the registered gateway takes 5 seconds or
+  more to start. **Behavior change**: an existing `mms` entry in Claude Code,
+  Codex or the project `.mcp.json` is kept and reported when there is no
+  `memtomem-stm` one, `--replace-registration` then exits 1 without touching
+  it, and `mms init` leaves the imported servers' original entries in place,
+  `--prune-originals` included; each lookup may take
+  15 seconds; and a lookup that times out or fails ends the command with exit
+  1 and no registration added, where it went on to add one. A client CLI that
+  is not installed is handled as before (#1861, #1866).
+- **Tools past the first page of an upstream's `tools/list` are proxied
+  (#1834).** STM read one page and ignored `nextCursor`, so later tools were
+  neither advertised nor callable, and nothing was logged. Discovery, the
+  refresh after `tools/list_changed`, the `mms` upstream and LTM probes, and
+  the rerank probe now read every page. If a later page is answered with an
+  error or is malformed, a cursor repeats, or the pages after the first run out
+  of time (10 seconds, or half of what is left of a shorter deadline) or number
+  more than 99, STM keeps the tools read so far and logs a warning; a refresh
+  that stops early removes no tool. A lost connection still fails the read.
+  **Behavior change**: an upstream that pages its listing can advertise more
+  tools after the upgrade.
+
+## [0.8.4] — 2026-12-24
+
+### Upgrade notes
+
+- **Restart your MCP hosts. A daemon that 0.8.3 or earlier started is no
+  longer reached.** With the default hook settings the next eligible hook
+  call has a new one started and gets no memories itself; with
+  `hook.auto_spawn=false`, start one with `mms daemon start` in the
+  environment the hook runs in (on macOS and Linux, `--hook-command claude`
+  applies the installed Claude Code hook's options on top). An old daemon
+  whose `daemon.idle_timeout_seconds` is `0` or `inf` never exits by itself:
+  stop it as the [Upgrading runbook](docs/guides/operations.md#upgrading)
+  describes (#1820).
+- **`mms add --import` (`--from-clients`) rejects `--transport`,
+  `--compression` and `--max-chars`,** which it never read. Drop the option
+  to get the entries it saved before (#1856).
+- **The `langchain` extra needs `langgraph-sdk>=0.4.16` and
+  `langsmith>=0.16.11`.** An environment that pins either lower no longer
+  resolves with the extra (#1837).
+- **`extract_fields` writes `"..."`, not `""`, for a top-level string value it
+  leaves out of an object,** including the objects `auto` sends to it. The
+  markers take part of the budget, so a neighbouring value or a trailing key
+  can be shortened or dropped where it fit before. An object that fits the
+  budget as one-line JSON is now returned whole. The response cache is
+  emptied once, on its first successful open after the upgrade (#1855, #1860).
+- **Probe errors, and what setup commands report under `--json`, show
+  `<REDACTED>` in more places:** for a configured URL's credentials or the
+  whole URL (#1841), and for its query, fragment and parameter values of four
+  or more characters (#1843). Where configured values are redacted,
+  ones that overlap become one `<REDACTED>` (#1830).
+- **`mms doctor`, `mms health`, `mms init` and `mms add` keep a probed stdio
+  server's stderr out of their output.** A failed probe prints at most its
+  last 20 non-blank lines, each cut to 500 characters, or only a note when
+  there is more than 1 MiB (#1829).
+- **`mms doctor` and `mms health` name a missing stdio LTM command on the
+  shared-daemon route** when no daemon answers; `--json` gains
+  `ltm_command_missing` there (#1828).
+- **`mms doctor` no longer says LTM-dependent features are disabled when all it
+  found is that no daemon answers** for the settings it resolved; it points to
+  `mms daemon status` (#1853).
+- **`mms doctor` finds STM registered as `mms`,** and when a host lookup gives
+  no answer and no registration is found, it says the registration could not be
+  determined instead of advising `mms register`. Each lookup may now run for
+  `--timeout` seconds, at least 5 (#1850).
+- **A passing `description budget` row in `mms doctor` is one short verdict,**
+  in the `--json` `detail` too (#1852).
+- **The tuning hints of `mms status` and `mms doctor` name the window a
+  preview reads,** and so does a text-mode `mms tune` that finds nothing to
+  recommend and skipped nothing (#1851).
+- **`mms stats` prints what surfacing added to MCP calls and cache hits, and
+  counts trimmed hook and MCP calls under `--all-time`.** The metrics DB gains
+  columns, tables and triggers the next time the MCP server, `mms tune` or
+  `mms hook` opens it; `--json` gains `mcp_surfacing` and the cache's
+  `surfacing`, and `hook_surfacing` can hold counts under `--all-time`, where
+  it was `null` (#1819, #1822, #1824).
+- **`mms stats --all-time` no longer fails on a rollup trigger whose SQL is
+  not valid UTF-8,** and the documented schema rebuild repairs it (#1824).
+- **The cache `hit rate` line reads `n/a (no storable lookups)`** when every
+  recorded lookup was unstorable (#1838).
+- **`mms try` prints five more lines and a shorter question** (#1823, #1842,
+  #1844), and fails with `Local comparison failed` when the surfaced response
+  has no memory block (#1823).
+- **A newly run `mms init --demo` writes `tool_overrides` for the bundled
+  thread** and ends with a request to give your client. An existing config and the `--json`
+  output are unchanged (#1844).
+- **A memory block rendered again after a failed surfacing-event write can
+  hold fewer memories:** only those the first render delivered (#1835).
+
 ### Added
 
 - `mms try` shows memory surfacing. After the compression comparison it reads
@@ -18,7 +127,8 @@ changes inline only. See the deprecation policy in
   for the LTM server (`memtomem_stm.demo_ltm_server`, one `mem_search` tool
   that returns one fixed memory), and prints the memory STM added to that
   response. The character counts are still measured with surfacing off.
-  **Behavior change**: the output has two more lines, a label and the memory,
+  **Behavior change**: the output has two more lines for this, a label and the
+  memory,
   and the command now also fails with `Local comparison failed` when that
   response carries no memory block (#1823).
 - `mms try` names the settings it ran under and the defaults for a server you
@@ -28,21 +138,22 @@ changes inline only. See the deprecation policy in
   compression with a configured budget of 16,000 characters, unless the config
   sets another). The bundled thread fits that budget, so under those defaults
   STM does not compress it; the README and `docs/getting-started.md` now say so.
-  **Behavior change**: the output has two more lines, the second and the last
-  (#1842).
+  **Behavior change**: the output has two more lines besides those #1823 adds,
+  the second and the last (#1842).
 - `mms init --demo` saves the bundled issue thread with the settings `mms try`
   reads it under, so a client set up by it gets the read the trial shows: a
   table of contents first, then the section it asks for with
   `stm_proxy_select_chunks`. The settings are a tool override on
   `demo_issue_thread` (selective compression, a configured budget of 2,000
-  characters); the server entry keeps `auto`, and `--lang ko` still adds its
-  token budget beside it. Before, the thread came back uncompressed, or under
-  `--lang ko` truncated, without its last section. The README, the
-  getting-started guide and the Korean guide give the request to make, and the
-  two guides show the `mms stats --week` line it leaves. The question is now
-  "What was the final decision?" in the guides and in `mms try`: a client asked
-  for the evidence as well can request every section and receive more text
-  than the direct call.
+  characters), so each read of the thread returns its own selection key and is
+  not served from the response cache; the server entry keeps `auto`, and
+  `--lang ko` still adds its token budget beside it. Before, the thread came
+  back uncompressed, or under `--lang ko` truncated, without its last section.
+  The README, the getting-started guide and the Korean guide give the request
+  to make, and the two guides show the `mms stats --week` line it leaves. The
+  question is now "What was the final decision?" in the guides and in `mms
+  try`: a client asked for the evidence as well can request every section and
+  receive more text than the direct call.
   **Behavior change**: a newly run `mms init --demo` writes `tool_overrides`
   into the `demo` entry (an existing config is not changed) and its output
   ends with two more lines, the request to give the client; `--json` output is
@@ -53,15 +164,15 @@ changes inline only. See the deprecation policy in
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
-  frozen stoplist match the trial record, every eligibility flag is 0 or 1,
-  the latest extractor run finished, no assignment predates the freeze, no
-  extractor gap outlasts the recorded stats retention, the frozen target is
-  reached and follow-up has run. `--analyze` refuses unless those pass, then
-  estimates the shown-minus-withheld difference for both outcomes with
-  missing-outcome bounds and a stream bootstrap interval, and prints one
-  document holding a report and a per-stream count export. `--replay`
-  recomputes every number the export determines, with the report's seed,
-  without either database. The estimators live in
+  frozen stoplist match the trial record, every eligibility flag of an
+  assigned memory is 0 or 1, the latest extractor run finished, no assignment
+  predates the freeze, no extractor gap outlasts the recorded stats retention,
+  the frozen target is reached and follow-up has run. `--analyze` refuses
+  unless those pass, then estimates the shown-minus-withheld difference for
+  both outcomes with missing-outcome bounds and a stream bootstrap interval,
+  and prints one document holding a report and a per-stream count export.
+  `--replay` recomputes every number the export determines, with the report's
+  seed, without either database. The estimators live in
   `memtomem_stm.surfacing.trial_analysis`, and
   `memtomem_stm.surfacing.trial.event_facts` reports per-event facts for
   events the outcome resolver skips (#1818).
@@ -69,20 +180,22 @@ changes inline only. See the deprecation policy in
   `full`) chooses how much the injected memory block carries besides the
   previews. `compact` replaces the rating lines with one copyable
   `stm_surfacing_feedback` call, leaves the memory id off each bullet, and
-  leaves the namespace badge off a retrieved memory whose namespace the
-  call's repository scope searched; a badge it keeps is written
-  `[ns:<namespace>]`. It also previews a retrieved memory that opens with
-  YAML frontmatter from its `description:` line and body instead of from its
-  first keys (#1827). A compact block with a rating handle lets the agent
-  rate the block as a whole and gives it no id to rate one memory with, and
-  under a tight
-  `max_injection_chars` compact can keep a memory that `full` cuts. `full` renders the block it rendered before.
+  leaves the namespace badge off a retrieved memory whose namespace the call's
+  repository scope searched; a badge it keeps is written `[ns:<namespace>]`.
+  It also previews a retrieved memory that opens with a recognized YAML
+  frontmatter block followed by a body from its `description:` line, if it has
+  one, and its body instead of from its first keys (#1831, issue #1827); not
+  under `surfacing.result_format=compact`. A compact block with a rating
+  handle lets the agent rate the block as a whole and gives it no id to rate
+  one memory with, and under a tight `max_injection_chars` compact can keep a
+  memory that `full` cuts. `full` renders the block it rendered before, except
+  after a failed surfacing-event write (#1835, below).
   **Behavior change**: the setting is part of the daemon's config
   fingerprint, so after upgrading, a hook (or a proxy with
-  `surfacing.use_daemon`) no longer reaches a daemon an earlier build
+  `surfacing.use_daemon`) no longer reaches a daemon 0.8.3 or earlier
   started, whether or not the setting is set. With the defaults
-  (`hook.auto_spawn`, `hook.fallback=skip`) the first hook call that finds
-  no daemon has a new one started and gets no memories itself. The earlier
+  (`hook.auto_spawn`, `hook.fallback=skip`) the first eligible hook call that
+  finds no daemon has a new one started and gets no memories itself. The earlier
   daemon exits once idle (`daemon.idle_timeout_seconds`, 900 by default; `0`
   never). To stop it sooner, follow the
   [Upgrading runbook](docs/guides/operations.md#upgrading): on macOS and
@@ -98,9 +211,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**: successful MCP rows now store `surfacing_added_chars`,
   and `proxy_cache_daily` gains three columns the next time the MCP server,
   `mms tune` or `mms hook` opens the metrics DB. `mms stats` prints the new
-  lines when there are MCP calls or cache hits to describe (`surfacing added:
-  not recorded on …` for those from before the upgrade; for cache hits, once
-  the table has the columns), and `--json` gains
+  lines when there are successful MCP calls or cache hits to describe
+  (`surfacing added: not recorded on …` when all of them are from before the
+  upgrade; for cache hits, once the table has the columns), and `--json` gains
   `mcp_surfacing` in each compression summary and `surfacing` in `cache`. The
   cache line is all-time; for the MCP and structured lines under `--all-time`
   see the entry for issue #1821 below.
@@ -124,8 +237,8 @@ changes inline only. See the deprecation policy in
   triggers. After that `--all-time` prints the MCP and structured `surfacing
   added` lines, and `--json --all-time` carries the counts in `mcp_surfacing`,
   which stays `null` while the table does not agree with the daily rollup. In
-  the `hook` summary it is all zeros instead of `null` right away, whenever the
-  all-time totals are available and the DB has the column. `mcp_surfacing` gains `not_kept_calls`, the
+  the `hook` summary it is all zeros, whenever the all-time totals are
+  available and the DB has the column. Its `not_kept_calls` counts the
   successful calls whose value was not kept; it is `0` without `--all-time`.
 
 ### Changed
@@ -157,19 +270,6 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- `mms register` and `mms init` no longer add a second registration beside one
-  they failed to see. The check for an existing one asked for `memtomem-stm`
-  only, so an entry under `mms`, the shorter name `mms add` suggests, was
-  missed; and it read a lookup that ran out of time as "not registered",
-  which `claude mcp get` does when the registered gateway takes 5 seconds or
-  more to start. **Behavior change**: an existing `mms` entry in Claude Code,
-  Codex or the project `.mcp.json` is kept and reported when there is no
-  `memtomem-stm` one, `--replace-registration` then exits 1 without touching
-  it, and `mms init` leaves the imported servers' original entries in place,
-  `--prune-originals` included; each lookup may take
-  15 seconds; and a lookup that times out or fails ends the command with exit
-  1 and no registration added, where it went on to add one. A client CLI that
-  is not installed is handled as before (#1861, #1866).
 - `mms doctor` no longer concludes that memory surfacing is disabled from one
   unanswered daemon probe. With the shared-daemon route and no daemon for the
   settings doctor resolved, the `ltm server` row said LTM-dependent features
@@ -185,15 +285,15 @@ changes inline only. See the deprecation policy in
   step (#1853).
 - `mms status`, `mms doctor` and `mms tune` say which window a tuning preview
   reads. The readiness hint counts the retained MCP calls eligible for tuning,
-  whatever their age, and sent the reader to `mms tune`, which analyses the last 24 hours by default, so the hint
-  could say tools were ready while the command answered only
-  `No recommendations.` **Behavior change**: the `Tuning :` line of
+  whatever their age, and sent the reader to `mms tune`, which analyses the
+  last 24 hours by default, so the hint could say tools were ready while the
+  command answered only `No recommendations.` **Behavior change**: the `Tuning :` line of
   `mms status` reads `N tool(s) have 5+ retained samples; mms tune previews
   the last 24h (a larger --since-hours widens it)` (with backticks around
-  `mms tune`)
-  in place of `ready for N tool(s); run mms tune to preview
+  `mms tune`) in place of `ready for N tool(s); run mms tune to preview
   recommendations`; doctor's `compression tuning` detail carries the same
-  clause; and a text-mode `mms tune` with nothing to recommend prints
+  clause; and a text-mode `mms tune` that finds nothing to recommend, skipped
+  nothing and was given a positive, finite window prints
   `Analysed the last <N>h; a larger --since-hours widens the window.` before
   its last line, which is still `No recommendations.` `mms status --json` and
   `mms tune --json` are unchanged; in `mms doctor --json` the same check's
@@ -205,8 +305,9 @@ changes inline only. See the deprecation policy in
   as not detected, with `mms register` as the next step — which adds a second
   entry. `claude mcp get` also starts a registered server before it answers,
   and a gateway that took 5 seconds or more to start ran out the lookup's
-  wait and read as unregistered. **Behavior change**: when nothing answers to
-  `memtomem-stm`, the row asks for `mms` and passes with
+  wait and read as unregistered. **Behavior change**: when no registration
+  is found under `memtomem-stm`, the row looks for `mms`, in `.mcp.json` and
+  on the hosts that answered the first lookup, and passes with
   `(a server named 'mms')` after the host; each lookup may run for
   `--timeout` seconds (at least 5); when no registration is found and a
   lookup timed out or could not be run, the WARN says the registration could
@@ -218,22 +319,35 @@ changes inline only. See the deprecation policy in
   it is now `"..."`, the notation a shortened value already ends with. A string
   whose JSON form is no longer than the marker's is kept as it is, so a
   top-level `""` is always a value the source had. A top-level number over 80
-  characters long that is left out is marked the same way. This reaches every object `auto` sends to `extract_fields` and
-  every tool configured with it. **Behavior change**: each marker takes 3
-  characters of the budget, and the content given up for them is not bounded
-  by that. At a budget where a sibling value fit exactly, that sibling can
-  become the shortened one; an object whose keys-only form fit by fewer
-  characters than its markers need drops trailing keys into the `_truncated`
-  marker, or comes back as `{}` when that marker does not fit either. The marker covers
+  characters long that is left out is marked the same way. This reaches every
+  object `auto` sends to `extract_fields` and every tool configured with it.
+  **Behavior change**: each marker takes 3 characters of the budget, and the
+  content given up for them is not bounded by that. At a budget where a sibling
+  value fit exactly, that sibling can become the shortened one; an object whose
+  keys-only form fit by fewer characters than its markers need drops trailing
+  keys into the `_truncated` marker, or comes back as `{}` when that marker
+  does not fit either. A short string kept as it is takes its own length too,
+  with the same effect. When a result ends up below the retention floor this
+  way and the response is longer than one chunk, STM first tries to deliver a
+  first chunk with a `stm_proxy_read_more` key instead of the compressed JSON;
+  if that fails, the response can be cut without a key. The marker covers
   top-level values only: a nested object that is shortened can still lose
   trailing keys with no mark, and a source value that is literally `"..."`
-  reads the same as a marked one. The response-cache key schema moves to v13,
+  reads the same as a marked one. An object that fits the budget as one-line
+  JSON is now returned whole; before, one whose container placeholders (`"[1
+  items]"` for `[0]`) are longer than the containers could lose keys, or come
+  back as `{}`, at a budget it fit. The response-cache key schema moves to v13,
   so the cache is emptied once on its first successful open after the upgrade;
-  without that a hit could still return the old `""` (#1855).
-- Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
-  not valid UTF-8, which only an edit from outside STM can cause. Before,
+  without that a hit could still return the old `""` (#1855, #1860).
+- The next open by the MCP server, `mms tune` or `mms hook` after the schema
+  stamp is cleared repairs a metrics rollup trigger whose stored SQL is not
+  valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
-  stamp was cleared every open failed, so no metrics were recorded (#1824).
+  stamp was cleared every open failed, so no metrics were recorded.
+  **Behavior change**: the all-time read of such a DB no longer fails. Until
+  the repair it leaves out, or counts from retained rows only, what the
+  damaged trigger keeps. Repairing the compression trigger moves the date
+  from which its totals are known to be complete (#1824).
 - `mms doctor` and `mms health` name a missing LTM command on the shared-daemon
   route. On an install without memtomem, doctor's `ltm server` row said only
   that the shared daemon was not reachable and advised `mms daemon status`,
@@ -259,10 +373,10 @@ changes inline only. See the deprecation policy in
   each other as one span. **Behavior change**: such a span shows a single
   `<REDACTED>` (#1830).
 - Probe errors replace the credentials in a configured URL together with the
-  other configured values. **Behavior change**: in these errors, and in
-  `--json` errors of setup commands, `<REDACTED>` replaces the credentials
-  (`***` before in probe errors), or the whole URL when its credentials cannot
-  be told apart from the rest of it (#1841).
+  other configured values. **Behavior change**: in these errors, and in the
+  errors and stderr messages of setup commands run with `--json`, `<REDACTED>`
+  replaces the credentials (`***` before in probe errors), or the whole URL
+  when its credentials cannot be told apart from the rest of it (#1841).
 - The same errors also replace the query and fragment of a configured URL, and
   the values of their parameters, when these have four or more characters.
   **Behavior change**: they show as `<REDACTED>`, including where an ordinary

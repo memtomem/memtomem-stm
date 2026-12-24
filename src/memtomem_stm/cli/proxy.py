@@ -3793,7 +3793,8 @@ def _hook_status(value: dict[str, Any] | None) -> dict[str, Any] | None:
     and ``status`` are ``None`` where the row recorded none. ``scope`` is
     ``all_time`` once the status rollup counts the trimmed rows too; each
     host's ``status_not_kept_calls`` then counts its trimmed calls whose
-    status was not kept, and is ``None`` under ``retained``.
+    status was not kept and ``status_not_kept_chars`` their original chars,
+    and both are ``None`` under ``retained``.
     """
     if value is None:
         return None
@@ -3801,15 +3802,16 @@ def _hook_status(value: dict[str, Any] | None) -> dict[str, Any] | None:
 
     all_time = value["scope"] == "all_time"
     grouped: dict[str | None, dict[str | None, dict[str, int]]] = {}
-    not_kept: dict[str | None, int] = {}
+    not_kept: dict[str | None, dict[str, int]] = {}
     for row in value["rows"]:
         host = hook_host_of(str(row["server"]))
         statuses = grouped.setdefault(host, {})
-        not_kept.setdefault(host, 0)
-        if row["not_kept"]:
-            not_kept[host] += row["calls"]
-            continue
-        entry = statuses.setdefault(row["status"], {"calls": 0, "original_chars": 0})
+        lost = not_kept.setdefault(host, {"calls": 0, "original_chars": 0})
+        entry = (
+            lost
+            if row["not_kept"]
+            else statuses.setdefault(row["status"], {"calls": 0, "original_chars": 0})
+        )
         entry["calls"] += row["calls"]
         entry["original_chars"] += row["original_chars"]
     by_host = []
@@ -3818,7 +3820,7 @@ def _hook_status(value: dict[str, Any] | None) -> dict[str, Any] | None:
         grouped.items(),
         key=lambda item: (
             item[0] is None,
-            -(sum(e["calls"] for e in item[1].values()) + not_kept[item[0]]),
+            -(sum(e["calls"] for e in item[1].values()) + not_kept[item[0]]["calls"]),
             item[0] or "",
         ),
     ):
@@ -3829,7 +3831,8 @@ def _hook_status(value: dict[str, Any] | None) -> dict[str, Any] | None:
             {
                 "host": host,
                 "statuses": [{"status": name, **entry} for name, entry in ordered],
-                "status_not_kept_calls": not_kept[host] if all_time else None,
+                "status_not_kept_calls": not_kept[host]["calls"] if all_time else None,
+                "status_not_kept_chars": not_kept[host]["original_chars"] if all_time else None,
             }
         )
     return {"scope": value["scope"], "by_host": by_host}
@@ -3838,7 +3841,8 @@ def _hook_status(value: dict[str, Any] | None) -> dict[str, Any] | None:
 def _hook_status_line(
     hook_status: dict[str, Any] | None, host: str | None, indent: str, all_time: bool
 ) -> list[str]:
-    """``status:`` counts for one host's rows, or nothing to add.
+    """``status:`` counts for one host's rows, each with the original chars of
+    the calls it counts, or nothing to add.
 
     Nothing to add: no status was read, the host has no rows in scope, or the
     host itself was not recorded and neither was any status nor a trimmed
@@ -3857,14 +3861,18 @@ def _hook_status_line(
         if entry["host"] == host:
             statuses = entry["statuses"]
             not_kept = entry["status_not_kept_calls"] or 0
+            not_kept_chars = entry["status_not_kept_chars"] or 0
             break
     else:
         return []
     if host is None and not not_kept and all(item["status"] is None for item in statuses):
         return []
-    parts = [f"{item['status'] or 'not recorded'} {item['calls']:,}" for item in statuses]
+    parts = [
+        f"{item['status'] or 'not recorded'} {item['calls']:,} ({item['original_chars']:,} chars)"
+        for item in statuses
+    ]
     if not_kept:
-        parts.append(f"status not kept {not_kept:,}")
+        parts.append(f"status not kept {not_kept:,} ({not_kept_chars:,} chars)")
     if not parts:
         return []
     scope = "  (retained rows)" if all_time and hook_status["scope"] == "retained" else ""
@@ -11507,6 +11515,7 @@ async def _probe_upstream(
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     from memtomem_stm.utils.mcp_transport import streamable_http_transport
+    from memtomem_stm.utils.tool_listing import list_all_tools
 
     deadline = asyncio.get_running_loop().time() + timeout
 
@@ -11569,12 +11578,17 @@ async def _probe_upstream(
             async with ClientSession(streams[0], streams[1]) as session:
                 await asyncio.wait_for(session.initialize(), timeout=remaining())
                 stage = ProbeStage.MCP_INITIALIZED
-                result = await asyncio.wait_for(session.list_tools(), timeout=remaining())
+                listing = await asyncio.wait_for(
+                    list_all_tools(
+                        session, server=_disp(str(cfg.get("prefix", ""))), deadline=deadline
+                    ),
+                    timeout=remaining(),
+                )
                 prefix = cfg.get("prefix", "")
                 # The proxy's ingest rule (#1090): a tool named outside the MCP
                 # grammar is counted and dropped before any per-tool field
                 # below can carry its name into a report.
-                listed, nonconforming_tools = tool_name_budget.conforming_tools(result.tools)
+                listed, nonconforming_tools = tool_name_budget.conforming_tools(listing.tools)
                 tools = len(listed)
                 overflowing = tuple(
                     t.name for t in listed if tool_name_budget.overflows(prefix, t.name)
@@ -11759,6 +11773,7 @@ async def _probe_ltm_mcp_server(
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     from memtomem_stm.utils.mcp_transport import streamable_http_transport
+    from memtomem_stm.utils.tool_listing import list_all_tools
 
     deadline = asyncio.get_running_loop().time() + timeout
 
@@ -11795,8 +11810,19 @@ async def _probe_ltm_mcp_server(
             streams = await stack.enter_async_context(ctx)
         async with ClientSession(streams[0], streams[1]) as session:
             await asyncio.wait_for(session.initialize(), timeout=remaining())
-            tools_result = await asyncio.wait_for(session.list_tools(), timeout=remaining())
-            tool_names = {t.name for t in tools_result.tools}
+            ltm_listing = await asyncio.wait_for(
+                list_all_tools(session, server="LTM", deadline=deadline), timeout=remaining()
+            )
+            tool_names = {t.name for t in ltm_listing.tools}
+            if "mem_search" not in tool_names and not ltm_listing.complete:
+                return {
+                    "connected": False,
+                    "version": None,
+                    "error": (
+                        "server initialized but its tool listing could not be read to "
+                        "the end, and 'mem_search' was not in the part that was read"
+                    ),
+                }
             if "mem_search" not in tool_names:
                 return {
                     "connected": False,
