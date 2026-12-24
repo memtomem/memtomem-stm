@@ -298,7 +298,8 @@ class CallMetrics:
     # ``ratio_violation`` is set True when the compressed length falls below
     # the dynamic ``min_result_retention`` budget enforced in ProxyManager.
     # This flags calls where compression cut more than the configured floor
-    # — useful for auditing R4 (min_retention bypass) after the fact.
+    # — useful for auditing R4 (min_retention bypass) after the fact. A shorter
+    # result that is the same JSON as the source cut nothing and is not flagged.
     compression_strategy: str | None = None
     # Did the AUTO selector run for this call? The column above cannot say —
     # AUTO is resolved before it is written — so a reader generalizing about

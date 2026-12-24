@@ -1634,6 +1634,21 @@ class TestSdkTextWrapperMirror:
         assert len(delivered) < len(_LONG_BODY)
         assert res.structured_content == {"result": delivered}
 
+    async def test_complete_json_below_the_floor_replaces_the_full_body(self, make_mgr):
+        """A strategy can shorten JSON without leaving anything out; the copy then
+        holds the compact form, and the response is not cached (#1868)."""
+        text = json.dumps({f"part{i}": {"body": "캐시 적중률을 비교했다. " * 40} for i in range(4)})
+        mgr, _, _ = _wrapper_mgr(make_mgr, budget=3700, with_cache=True)
+        mgr._connections["srv"].config.compression = CompressionStrategy.AUTO
+        _set_upstream(mgr, _sdk_result(text))
+        for calls in (1, 2):
+            res = await mgr._call_tool_inner("srv", "tool", {}, cfg_snap=mgr._config)
+            assert isinstance(res, CallToolResult)
+            copy = res.structured_content["result"]
+            assert copy == res.content[0].text != text
+            assert json.loads(copy) == json.loads(text)
+            assert mgr._connections["srv"].session.call_tool.await_count == calls
+
     @pytest.mark.parametrize(
         "structured",
         [
