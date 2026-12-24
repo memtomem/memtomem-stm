@@ -13,6 +13,21 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- `truncate` keeps the keys that follow a long string in a flat JSON object.
+  It kept the start of the text, so `{"stdout": …, "exit_code": 1, "error": …}`
+  over budget lost the exit code and the error, often with no key to fetch
+  them. `auto` picks `truncate` for such an object. **Behavior change**: for an
+  object of two or more keys with no nested object or array, `truncate`, chosen
+  by `auto` or configured, now cuts the strings that take more than 80
+  characters as JSON and returns JSON with every key and every shorter value,
+  where it returned the start of the text and a `(truncated, …)` note. The text
+  is still cut by position when the object does not fit even with `"..."` for
+  each such string, when a number is that long, or when writing the JSON again
+  would change it (a duplicate key, a lone surrogate, `9007199254740993.0`,
+  `1e400`, `1.00`). The same holds where another strategy falls back to
+  `truncate`, which may then no longer hand over a `stm_proxy_read_more` key,
+  and for Bash output that `mms hook` compresses. The response cache is emptied once, on its first
+  successful open after the upgrade (#1846).
 - `mms stats`: each count on a hook `status:` line is followed by the original
   chars of the calls it counts, for example
   `status: below_threshold 6,210 (21,292,943 chars), ineligible_tool 969 (42,111,802 chars)`.

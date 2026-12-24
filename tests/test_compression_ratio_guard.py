@@ -2096,3 +2096,49 @@ class TestSameJson:
         monkeypatch.setattr(compression.json, "loads", counting)
         assert compression.same_json(json.dumps(list(range(10_000))), "[0, 1, 2]") is False
         assert len(decoded) == 3 + 4
+
+
+class TestTruncateKeepsTheKeysOfAFlatObject:
+    """``truncate`` on a flat JSON object, through ``call_tool`` (#1846)."""
+
+    async def _call(self, tmp_path, text, *, strategy=CompressionStrategy.AUTO, budget=3700):
+        mgr, store = _make_manager_with_store(
+            tmp_path, compression=strategy, max_result_chars=budget
+        )
+        mgr._connections["srv"].session.call_tool.return_value = _make_result(text)
+        try:
+            return await mgr.call_tool("srv", "tool", {}), _latest_row(store)
+        finally:
+            store.close()
+
+    @pytest.mark.parametrize("indent", [None, 2])
+    @pytest.mark.parametrize("strategy", [CompressionStrategy.AUTO, CompressionStrategy.TRUNCATE])
+    async def test_the_result_after_a_long_log_reaches_the_client(self, tmp_path, strategy, indent):
+        data = {"stdout": "building target\n" * 600, "exit_code": 1, "error": "test_x failed"}
+        result, row = await self._call(tmp_path, json.dumps(data, indent=indent), strategy=strategy)
+
+        assert row["compression_strategy"] == "truncate"
+        kept = json.loads(result)
+        assert (kept["exit_code"], kept["error"]) == (1, "test_x failed")
+        assert len(kept["stdout"]) > 1000
+
+    @pytest.mark.parametrize(("lines", "budget"), [(195, 1000), (255, 2672)])
+    async def test_a_cut_before_an_escape_is_not_over_compression(self, tmp_path, lines, budget):
+        """The cut has to stop one character short of the floor. The guard replaced
+        the result with cut text, or past 4,000 characters with a longer first
+        chunk."""
+        text = json.dumps({"stdout": "line for build\n" * lines, "exit_code": 1})
+        result, row = await self._call(tmp_path, text, budget=budget)
+
+        assert row["compression_strategy"] == "truncate"
+        assert row["ratio_violation"] == 0
+        assert json.loads(result)["exit_code"] == 1
+        assert len(result) == max(budget, math.ceil(0.65 * len(text)))
+
+    async def test_repeated_lines_still_hand_over_a_key_to_the_rest(self, tmp_path):
+        data = {f"test_{i:03d}": "passed" for i in range(100)}
+        data["error"] = "actual failure:" + "x" * 2400 + " Fatal"
+        result, row = await self._call(tmp_path, json.dumps(data, indent=2))
+
+        assert row["compression_strategy"] == "truncate→progressive_fallback"
+        assert "stm_proxy_read_more" in result

@@ -36,7 +36,7 @@ flowchart TD
 | **auto** (default) | All responses | Content-aware: picks the best strategy per response based on content type |
 | **hybrid** | Large structured docs | Preserves first ~5K chars + TOC for the remainder |
 | **selective** | Large structured data | 2-phase: returns TOC only, then retrieve selected sections on demand |
-| **truncate** | Simple limiting | Section-aware for markdown (minimum representation for ALL sections, then enriches by relevance); query-aware budget allocation when `_context_query` is provided |
+| **truncate** | Simple limiting | Section-aware for markdown (minimum representation for ALL sections, then enriches by relevance); query-aware budget allocation when `_context_query` is provided; cuts the long strings of a [flat JSON object](#truncate-on-a-flat-json-object) and keeps its keys |
 | **extract_fields** | JSON configs | Keeps top-level keys with nested structure + first values, shortening values to fit. A top-level string with no room is left out as `"..."`. At very small budgets trailing keys, or the whole object, are dropped |
 | **schema_pruning** | Large JSON arrays | Recursive pruning: first 2 + last 1 items sampled per array |
 | **skeleton** | API docs | All headings + first content line per section |
@@ -48,6 +48,10 @@ JSON-aware tiers emit strict JSON after compression. If Python parses upstream
 extension tokens such as `NaN`, `Infinity`, or `-Infinity`, STM maps those
 non-finite numeric values to `null` before any tier re-serializes the payload.
 Responses that already fit the budget still pass through unchanged.
+
+### Truncate on a flat JSON object
+
+Cutting `{"stdout": …, "exit_code": 1, "error": …}` after its first characters would drop the exit code and the error. For an object of two or more keys with no nested object or array, `truncate` instead cuts the strings that take more than 80 characters when STM writes them as JSON (quotes and escapes such as `\n` count, non-ASCII text is not escaped) and returns JSON with every key and every shorter value. It cuts the text by position, as for any other text, when the object does not fit even with `"..."` for each such string, when a number takes more than 80 characters, or when writing the JSON again would change it: a duplicate key, a lone surrogate, or a number such as `9007199254740993.0`, `1e400` or `1.00`. Because the result fills its budget, a hybrid tail or a failed LLM summary that is cut this way may no longer be replaced by a first chunk with a `stm_proxy_read_more` key. Output whose lines repeat keeps its own rule, which shows the lines that differ. The [retention ladder](#progressive-fallback-ladder) still applies to the result.
 
 ## The SDK's text copy in `structuredContent`
 

@@ -311,6 +311,70 @@ def same_json(source: str, output: str) -> bool:
         return False
 
 
+def _number_as_written(parse: Callable[[str], int | float]) -> Callable[[str], int | float]:
+    """``parse``, refusing a literal that ``json.dumps`` would write differently."""
+
+    def number(literal: str) -> int | float:
+        value = parse(literal)
+        if repr(value) != literal:
+            raise ValueError(f"number would be rewritten: {literal[:40]}")
+        return value
+
+    return number
+
+
+# Serialized size past which ``FieldExtractCompressor`` ranks a top-level value last.
+_LONG_VALUE_CHARS = 80
+
+
+def _shorten_long_strings(text: str, max_chars: int) -> str | None:
+    """``text`` with only its long strings cut, or ``None`` when that is not enough.
+
+    For a flat JSON object of two or more keys. The result keeps every key and
+    every value of up to ``_LONG_VALUE_CHARS`` serialized characters. ``None``
+    also when writing the object again would change what is kept: a duplicate
+    key, a lone surrogate, or a number such as ``9007199254740993.0``, ``1e400``
+    or ``1.00``.
+    """
+    if not text.lstrip(" \t\r\n").startswith("{"):
+        return None
+    try:
+        # Not ``_mm_json_loads``: it rewrites a lone surrogate, which can turn one
+        # key into another. ``encode`` refuses it here.
+        data = json.loads(
+            text,
+            parse_int=_number_as_written(int),
+            parse_float=_number_as_written(float),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_unique_members,
+        )
+        rewritten = json.dumps(data, ensure_ascii=False)
+        rewritten.encode()
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or len(data) < 2:
+        return None
+    spare = 0
+    for value in data.values():
+        if isinstance(value, (dict, list)):
+            return None
+        size = len(json.dumps(value, ensure_ascii=False))
+        if size > _LONG_VALUE_CHARS:
+            if not isinstance(value, str):
+                return None
+            spare += size - len('"..."')
+    if not spare or len(rewritten) - spare > max_chars:
+        return None
+    shortened = FieldExtractCompressor()._compress_json(data, max_chars)
+    if len(rewritten) <= max_chars:
+        return shortened
+    # A cut that stops before an escape (``\n``, ``\u0001``) leaves up to five
+    # characters unused. Where the budget is the retention floor, the ratio guard
+    # would take that for over-compression and replace the result, so fill them
+    # with JSON whitespace.
+    return shortened.ljust(max_chars)
+
+
 class Compressor(Protocol):
     def compress(self, text: str, *, max_chars: int) -> str: ...
 
@@ -469,6 +533,12 @@ class TruncateCompressor(_PlainTextRetention):
         result = self._tail_anomaly_truncate(text, max_chars)
         if result:
             return result
+
+        # A flat JSON object whose long strings are all that overflows: cut those
+        # and keep the keys after them, such as the exit code after a log (#1846).
+        shortened = _shorten_long_strings(text, max_chars)
+        if shortened is not None:
+            return shortened
 
         # Fallback: position-based truncation. Reserve the suffix out of the
         # budget so break_at + suffix never exceeds max_chars — the suffix used
@@ -2054,7 +2124,7 @@ class FieldExtractCompressor:
         size = len(json.dumps(value, ensure_ascii=False))
         if isinstance(value, str):
             return value if size <= len(json.dumps(marker)) else marker
-        return marker if size > 80 else value  # int / float / bool / None
+        return marker if size > _LONG_VALUE_CHARS else value  # int / float / bool / None
 
     @staticmethod
     def _scalar_pool(obj: object) -> list:
@@ -2133,7 +2203,7 @@ class FieldExtractCompressor:
             if isinstance(v, (dict, list)):
                 return (1, 0, i)  # collections: after short scalars, document order
             size = len(dump(v))
-            if size > 80:
+            if size > _LONG_VALUE_CHARS:
                 return (2, size, i)  # oversized scalars LAST (a huge blob is low value)
             return (0, size, i)  # short scalars FIRST, smallest first (ids/names/flags win)
 

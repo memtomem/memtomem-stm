@@ -2266,7 +2266,7 @@ class TestKeySchemaVersionPurge:
         try:
             assert reopened.stats()["total_entries"] == 0  # legacy rows wiped
             (version,) = reopened._db.execute("PRAGMA user_version").fetchone()
-            assert version == 14
+            assert version == 15
         finally:
             reopened.close()
 
@@ -2278,8 +2278,9 @@ class TestKeySchemaVersionPurge:
     # hold the SDK's full-body text copy in ``structuredContent`` (#1756); v11
     # may hold an upstream's reply to STM's ``_trace_id`` argument (#1813); v12
     # may hold ``""`` for a string ``extract_fields`` left out (#1855); v13 may
-    # hold cut text where the strategy's output was complete JSON (#1868).
-    @pytest.mark.parametrize("old_version", [4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+    # hold cut text where the strategy's output was complete JSON (#1868); v14 may
+    # hold a flat object without the keys after its long string (#1846).
+    @pytest.mark.parametrize("old_version", [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
     def test_prior_rows_are_purged_by_current_version_without_touching_other_tables(
         self, tmp_path, old_version
     ):
@@ -2299,7 +2300,7 @@ class TestKeySchemaVersionPurge:
         try:
             assert reopened.stats()["total_entries"] == 0
             (version,) = reopened._db.execute("PRAGMA user_version").fetchone()
-            assert version == 14
+            assert version == 15
             assert (
                 reopened._db.execute("SELECT value FROM unrelated_metrics").fetchone()[0] == "keep"
             )
@@ -2356,7 +2357,7 @@ class TestKeySchemaVersionPurge:
             assert "envelope_safe" in columns
             assert "envelope_json" in columns
             (version,) = cache._db.execute("PRAGMA user_version").fetchone()
-            assert version == 14
+            assert version == 15
         finally:
             cache.close()
 
@@ -2491,7 +2492,8 @@ class TestSurrogateRoundTrip:
         # v11 → v12 (#1813) rows replying to STM's ``_trace_id`` argument;
         # v12 → v13 (#1855) rows where ``""`` can stand for a string that
         # ``extract_fields`` left out; v13 → v14 (#1868) rows holding cut text
-        # that replaced a complete JSON result.)
+        # that replaced a complete JSON result; v14 → v15 (#1846) rows where
+        # ``truncate`` cut a flat object after its long string.)
         # Components chosen so BYTE length differs from character length in
         # three ways at once: a 3-byte CJK character, a 2-byte accented one,
         # and a lone surrogate that only ``surrogatepass`` can encode (3
@@ -2502,7 +2504,7 @@ class TestSurrogateRoundTrip:
         args = {"k": "\u4e2d"}
         fingerprint = "fp\ud800"
         parts = [
-            "14",
+            "15",
             server,
             tool,
             json.dumps(args, sort_keys=True, ensure_ascii=False),
@@ -2579,7 +2581,7 @@ class TestKeyedRowKeys:
                         json.dumps(self.QUERY, ensure_ascii=False),
                     )
                 )
-                for version in ("8", "9", "10", "11", "12", "13", "14")
+                for version in ("8", "9", "10", "11", "12", "13", "14", "15")
             ),
         }
         assert stored.isdisjoint(guesses)
