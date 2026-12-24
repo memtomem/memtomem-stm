@@ -213,6 +213,7 @@ from memtomem_stm.utils.local_key import LocalKeyError
 from memtomem_stm.utils.json_out import escape_lone_surrogates, scrub_lone_surrogates
 from memtomem_stm.utils.json_size import json_utf8_size, json_utf8_size_async
 from memtomem_stm.utils.keyed_locks import KeyedLocks
+from memtomem_stm.utils.tool_listing import list_all_tools
 from memtomem_stm.utils.trace_meta import trace_request_meta
 from memtomem_stm.utils.mcp_transport import (
     SSE_READ_TIMEOUT_SECONDS,
@@ -2832,9 +2833,9 @@ class ProxyManager:
                     )
                 )
                 await session.initialize()
-                result = await session.list_tools()
+                listing = await list_all_tools(session, server=name, deadline=deadline)
 
-            owner.ready.set_result((session, list(result.tools)))
+            owner.ready.set_result((session, listing.tools))
             await owner.close_requested.wait()
         except asyncio.CancelledError:
             if not owner.ready.done():
@@ -3483,7 +3484,7 @@ class ProxyManager:
         if conn is None:
             return
         session = conn.session
-        result = await session.list_tools()
+        listing = await list_all_tools(session, server=name)
         if self._connections.get(name) is not conn or conn.session is not session:
             # A reconnect replaced the session mid-refresh. Its ``list_tools``
             # ran against the new session; applying this (possibly older)
@@ -3491,8 +3492,14 @@ class ProxyManager:
             return
         cfg_snap = self._config
         old_names = {n for t in conn.tools if (n := getattr(t, "name", None)) is not None}
-        new_tools, nonconforming = self._ingest_tool_listing(name, result.tools)
+        new_tools, nonconforming = self._ingest_tool_listing(name, listing.tools)
         new_names = {t.name for t in new_tools}
+        if not listing.complete:
+            # Absence from a listing that stopped early is not a removal, and no
+            # later notification is owed that would bring the tool back.
+            new_tools += [t for t in conn.tools if getattr(t, "name", None) not in new_names]
+            new_names |= old_names
+            nonconforming = max(nonconforming, conn.nonconforming_tools)
         all_names = old_names | new_names
         was_eligible = {t: self._tool_cache_eligible(name, t, cfg_snap=cfg_snap) for t in all_names}
         conn.tools = new_tools
