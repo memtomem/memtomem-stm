@@ -157,6 +157,21 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms status`, `mms doctor` and `mms tune` say which window a tuning preview
+  reads. The readiness hint counts the retained MCP calls eligible for tuning,
+  whatever their age, and sent the reader to `mms tune`, which analyses the last 24 hours by default, so the hint
+  could say tools were ready while the command answered only
+  `No recommendations.` **Behavior change**: the `Tuning :` line of
+  `mms status` reads `N tool(s) have 5+ retained samples; mms tune previews
+  the last 24h (a larger --since-hours widens it)` (with backticks around
+  `mms tune`)
+  in place of `ready for N tool(s); run mms tune to preview
+  recommendations`; doctor's `compression tuning` detail carries the same
+  clause; and a text-mode `mms tune` with nothing to recommend prints
+  `Analysed the last <N>h; a larger --since-hours widens the window.` before
+  its last line, which is still `No recommendations.` `mms status --json` and
+  `mms tune --json` are unchanged; in `mms doctor --json` the same check's
+  `detail` carries the new text, with the document's shape as before (#1851).
 - `mms doctor` finds STM registered under the name `mms`, and no longer reads
   a slow host lookup as a missing registration. The `host registration` row
   asked Codex and Claude Code for `memtomem-stm` only, so a registration under
