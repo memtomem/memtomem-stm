@@ -196,6 +196,15 @@ changes inline only. See the deprecation policy in
   `hit rate: n/a (no storable lookups)`; it read
   `hit rate: n/a (no storable lookups) of storable lookups`. The line with a
   percentage is unchanged (#1838).
+- `mms add --import` rejects `--transport`, `--compression` and `--max-chars`.
+  The import never read them: it takes each entry's transport from the
+  discovered definition and writes `auto` compression and no budget, so an
+  import given one of them saved the same entries as one without it.
+  **Behavior change**: an `--import` / `--from-clients` command that was
+  accepted with one of the three, including a value equal to the option's
+  default (`--compression auto`, `--transport stdio`), now stops with a usage
+  error (exit 2) that names the option, before the config is written. Drop the
+  option to get the entries the command saved before (#1856, issue #1845).
 
 ## [0.8.3] — 2026-12-19
 
