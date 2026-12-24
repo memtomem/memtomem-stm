@@ -564,7 +564,10 @@ class CachedResponse(str):
 # that argument holds a reply to arguments this version does not send (#1813).
 # v13: ``extract_fields`` writes ``"..."`` for a top-level string it leaves out;
 # a v12 row holds ``""`` there, which now means an empty source value (#1855).
-_KEY_SCHEMA_VERSION = 13
+# v14: a compressed result that is the same JSON as its source is kept when it
+# is shorter than the retention floor; a v13 row may hold the cut text that
+# replaced it (#1868).
+_KEY_SCHEMA_VERSION = 14
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
 # sidecar key wrote the rows (see ``ProxyCache.initialize``).

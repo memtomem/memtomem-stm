@@ -1865,3 +1865,234 @@ class TestEmptyLLMSummaryThroughPipeline:
             assert row["compressed_chars"] > 1000
         finally:
             store.close()
+
+
+# ── Complete JSON below the floor (#1868) ────────────────────────────────
+
+_KO = "캐시 적중률과 지연 시간을 비교하고 기록을 남겼다. "
+
+# ``json.dumps`` escapes non-ASCII by default, so one Korean character takes six
+# in the source and one in a strategy's re-written output.
+_FOUR_OBJECTS = {f"part{i}": {"body": _KO * 20} for i in range(4)}
+_COMPLETE_CASES = {
+    # name: (upstream text, budget, strategy AUTO picks)
+    "escaped": (json.dumps(_FOUR_OBJECTS), 3700, "extract_fields"),
+    "indented": (
+        json.dumps(
+            {f"k{i}": {"rows": [[j, j + 1] for j in range(18)]} for i in range(6)}, indent=8
+        ),
+        3700,
+        "extract_fields",
+    ),
+    # TruncateCompressor's own path for an object of objects.
+    "truncate_two_objects": (json.dumps({c: {"body": _KO * 60} for c in "ab"}), 3700, "truncate"),
+    # No longer than one progressive chunk, so the ladder goes to truncate. The
+    # string beside the objects keeps truncate off its object-of-objects path,
+    # which can return this much text complete.
+    "under_one_chunk": (
+        json.dumps({**{f"part{i}": {"body": _KO * 6} for i in range(3)}, "note": _KO * 5}),
+        1500,
+        "extract_fields",
+    ),
+}
+# ``extract_fields`` also writes a JSON string again; AUTO never sends it one.
+_COMPLETE_STRING = json.dumps(_KO * 60)
+
+
+def _with_member(member: str) -> str:
+    """``_FOUR_OBJECTS`` as JSON text with ``member`` spliced in as written.
+
+    Built by hand: ``json.dumps`` would normalize the very spelling under test.
+    """
+    return "{" + member + ", " + json.dumps(_FOUR_OBJECTS)[1:]
+
+
+@pytest.mark.asyncio
+class TestCompleteJsonBelowTheFloor:
+    """The guard measures length, but a JSON strategy can shorten a response
+    without leaving anything out. Such output is delivered as it is (#1868)."""
+
+    @pytest.mark.parametrize("case", list(_COMPLETE_CASES))
+    async def test_a_complete_result_is_delivered(self, tmp_path, case):
+        text, budget, strategy = _COMPLETE_CASES[case]
+        mgr, store = _make_manager_with_store(
+            tmp_path, compression=CompressionStrategy.AUTO, max_result_chars=budget
+        )
+        mgr._connections["srv"].session.call_tool.return_value = _make_result(text)
+        try:
+            result = await mgr.call_tool("srv", "tool", {})
+            row = _latest_row(store)
+        finally:
+            store.close()
+
+        assert json.loads(result) == json.loads(text)
+        assert row["cleaned_chars"] == len(text)
+        assert row["compressed_chars"] == len(result) < 0.65 * len(text)
+        assert row["compression_strategy"] == strategy
+        assert row["ratio_violation"] == 0
+        assert "stm_proxy_read_more" not in result
+
+    async def test_a_complete_json_string_is_delivered(self, tmp_path):
+        mgr, store = _make_manager_with_store(
+            tmp_path, compression=CompressionStrategy.EXTRACT_FIELDS, max_result_chars=3700
+        )
+        mgr._connections["srv"].session.call_tool.return_value = _make_result(_COMPLETE_STRING)
+        try:
+            result = await mgr.call_tool("srv", "tool", {})
+            row = _latest_row(store)
+        finally:
+            store.close()
+
+        assert json.loads(result) == json.loads(_COMPLETE_STRING)
+        assert len(result) < 0.65 * len(_COMPLETE_STRING)
+        assert row["compression_strategy"] == "extract_fields"
+        assert row["ratio_violation"] == 0
+
+    @pytest.mark.parametrize(
+        "member",
+        [
+            # Equal to the rewritten value once both are Python floats / dicts.
+            '"n": 9007199254740993.0',
+            '"n": 1e-400',
+            '"n": {"a": "x", "a": "y"}',
+            # Equal to the rewritten ``null`` once the compressors' own parser
+            # has replaced non-finite numbers.
+            '"n": 1e400',
+            '"n": NaN',
+        ],
+        ids=["precision", "underflow", "duplicate_key", "overflow", "nan"],
+    )
+    async def test_a_changed_value_still_goes_to_the_ladder(self, tmp_path, member):
+        text = _with_member(member)
+        mgr, store = _make_manager_with_store(
+            tmp_path, compression=CompressionStrategy.AUTO, max_result_chars=3700
+        )
+        mgr._connections["srv"].session.call_tool.return_value = _make_result(text)
+        try:
+            result = await mgr.call_tool("srv", "tool", {})
+            row = _latest_row(store)
+        finally:
+            store.close()
+
+        assert row["compression_strategy"] == "extract_fields→progressive_fallback"
+        assert row["ratio_violation"] == 1
+        assert result.startswith("{" + member)  # the source text, as written
+        assert "stm_proxy_read_more" in result
+        assert row["compressed_chars"] == len(result)
+
+    @pytest.mark.parametrize("lost", ["nothing", "member", "string", "array_item", "array_order"])
+    async def test_valid_json_that_lost_something_goes_to_the_ladder(self, tmp_path, lost):
+        source = {**_FOUR_OBJECTS, "steps": ["build", "test", "ship"]}
+        output = json.loads(json.dumps(source))
+        if lost == "member":
+            del output["part3"]
+        elif lost == "string":
+            output["part3"]["body"] = output["part3"]["body"][:-1]
+        elif lost == "array_item":
+            output["steps"].pop()
+        elif lost == "array_order":
+            output["steps"].reverse()
+        mgr, store = _make_manager_with_store(tmp_path, max_result_chars=3700)
+        text = json.dumps(source)
+        mgr._connections["srv"].session.call_tool.return_value = _make_result(text)
+        compact = json.dumps(output, ensure_ascii=False)
+        mgr._apply_compression = AsyncMock(return_value=(compact, None))
+        try:
+            result = await mgr.call_tool("srv", "tool", {})
+            row = _latest_row(store)
+        finally:
+            store.close()
+
+        if lost == "nothing":  # the control: the same stand-in output, complete
+            assert result == compact
+            assert row["ratio_violation"] == 0
+            assert row["compression_strategy"] == "truncate"
+        else:
+            assert result.startswith(text[:3000])  # the source, not the output that lost it
+            assert "stm_proxy_read_more" in result
+            assert row["ratio_violation"] == 1
+            assert row["compression_strategy"] == "truncate→progressive_fallback"
+        assert row["compressed_chars"] == len(result)
+
+    async def test_a_complete_result_is_served_from_the_cache(self, tmp_path):
+        text, budget, _ = _COMPLETE_CASES["escaped"]
+        cache = ProxyCache(tmp_path / "cache.db", max_entries=100)
+        cache.initialize()
+        mgr, store = _make_manager_with_store(
+            tmp_path, compression=CompressionStrategy.AUTO, max_result_chars=budget
+        )
+        mgr._cache = cache
+        session = mgr._connections["srv"].session
+        session.call_tool.return_value = _make_result(text)
+        try:
+            first = await mgr.call_tool("srv", "tool", {})
+            second = await mgr.call_tool("srv", "tool", {})
+        finally:
+            cache.close()
+            store.close()
+
+        assert session.call_tool.call_count == 1
+        assert second == first
+        assert json.loads(second) == json.loads(text)
+        assert len(first) < 0.65 * len(text)  # the compact result, not the source
+
+
+class TestSameJson:
+    @pytest.mark.parametrize(
+        ("source", "output", "same"),
+        [
+            ('{"a": "\\uac00", "b": [1, 2.5]}', '{"a":"가","b":[1,2.5]}', True),
+            ('{"a": 1, "b": 2}', '{"b": 2, "a": 1}', True),
+            (" [1, 2]\n", "[1,2]", True),
+            ('"\\uac00"', '"가"', True),
+            ('"\\uac00\\uac01"', '"가"', False),
+            ('{"a": true}', '{"a": 1}', False),
+            ('{"a": "1"}', '{"a": 1}', False),
+            ('{"a": 1}', '{"a": ["number", "1"]}', False),
+            ('{"a": 1.00}', '{"a": 1.0}', False),
+            ('{"a": 1, "a": 1}', '{"a": 1}', False),
+            ('{"a": 1}', '{"a": 1, "a": 1}', False),
+            ('{"a": NaN}', '{"a": NaN}', False),
+            ("[1, 2]", "[1, 2", False),
+            ("1", "1", False),
+            # Whitespace to Python but not to JSON, so something was dropped.
+            ('\x1e{"a": "x"}\n', '{"a": "x"}', False),
+            ('\u00a0["x"]', '["x"]', False),
+            ("", "", False),
+        ],
+    )
+    def test_verdict(self, source, output, same):
+        from memtomem_stm.proxy.compression import same_json
+
+        assert same_json(source, output) is same
+
+    def test_input_too_deep_to_decode_is_not_the_same(self, monkeypatch):
+        """The depth that raises differs between interpreters, so it is injected."""
+        from memtomem_stm.proxy import compression
+
+        assert compression.same_json("[1]", "[1]") is True
+
+        def too_deep(*_args, **_kwargs):
+            raise RecursionError
+
+        monkeypatch.setattr(compression.json, "loads", too_deep)
+        assert compression.same_json("[1]", "[1]") is False
+
+    def test_a_cut_numeric_array_is_refused_without_decoding_it_all(self, monkeypatch):
+        """Each number costs a tuple, which for a 40 MB array came to over a
+        gigabyte. The source is refused at the first number the output lacks."""
+        from memtomem_stm.proxy import compression
+
+        decoded = []
+        real_loads = json.loads
+
+        def counting(text, *, parse_int, **kwargs):
+            def count(literal):
+                decoded.append(literal)
+                return parse_int(literal)
+
+            return real_loads(text, parse_int=count, **kwargs)
+
+        monkeypatch.setattr(compression.json, "loads", counting)
+        assert compression.same_json(json.dumps(list(range(10_000))), "[0, 1, 2]") is False
+        assert len(decoded) == 3 + 4
