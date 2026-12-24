@@ -323,24 +323,40 @@ def _number_as_written(parse: Callable[[str], int | float]) -> Callable[[str], i
     return number
 
 
-# Serialized size past which ``FieldExtractCompressor`` ranks a top-level value last.
+# A string of a flat JSON object may be cut once it takes more than this as JSON.
 _LONG_VALUE_CHARS = 80
 
 
-def _shorten_long_strings(text: str, max_chars: int) -> str | None:
+def _cut_json_string(encoded: str, chars: int) -> str:
+    """The first ``chars`` characters of a JSON string's body, ``"..."`` added.
+
+    Stops up to five characters earlier rather than inside an escape.
+    """
+    end = 1 + chars
+    while True:
+        try:
+            return json.loads(encoded[:end] + '"') + "..."
+        except ValueError:
+            end -= 1
+
+
+def _shorten_long_strings(text: str, max_chars: int, min_chars: int = 0) -> str | None:
     """``text`` with only its long strings cut, or ``None`` when that is not enough.
 
     For a flat JSON object of two or more keys. The result keeps every key and
-    every value of up to ``_LONG_VALUE_CHARS`` serialized characters. ``None``
-    also when writing the object again would change what is kept: a duplicate
-    key, a lone surrogate, or a number such as ``9007199254740993.0``, ``1e400``
-    or ``1.00``.
+    every value of up to ``_LONG_VALUE_CHARS`` serialized characters. The long
+    strings share the room evenly, and what a shorter one does not need goes to
+    the others, so each keeps its start. ``None`` also when writing the object
+    again would change what is kept: a duplicate key, a lone surrogate, or a
+    number such as ``9007199254740993.0``, ``1e400`` or ``1.00``.
+
+    ``min_chars`` is the caller's retention floor; see the end.
     """
     if not text.lstrip(" \t\r\n").startswith("{"):
         return None
     try:
         # Not ``_mm_json_loads``: it rewrites a lone surrogate, which can turn one
-        # key into another. ``encode`` refuses it here.
+        # key into another. ``encode`` below refuses it instead.
         data = json.loads(
             text,
             parse_int=_number_as_written(int),
@@ -348,31 +364,48 @@ def _shorten_long_strings(text: str, max_chars: int) -> str | None:
             parse_constant=_reject_constant,
             object_pairs_hook=_unique_members,
         )
-        rewritten = json.dumps(data, ensure_ascii=False)
-        rewritten.encode()
     except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or len(data) < 2:
         return None
-    spare = 0
-    for value in data.values():
+    # One encoder for all values: ``json.dumps`` builds a new one per call here.
+    encode = json.JSONEncoder(ensure_ascii=False).encode
+    long: dict[str, str] = {}
+    for key, value in data.items():
         if isinstance(value, (dict, list)):
             return None
-        size = len(json.dumps(value, ensure_ascii=False))
-        if size > _LONG_VALUE_CHARS:
+        encoded = encode(value)
+        if len(encoded) > _LONG_VALUE_CHARS:
             if not isinstance(value, str):
                 return None
-            spare += size - len('"..."')
-    if not spare or len(rewritten) - spare > max_chars:
+            long[key] = encoded
+    if not long:
         return None
-    shortened = FieldExtractCompressor()._compress_json(data, max_chars)
-    if len(rewritten) <= max_chars:
-        return shortened
-    # A cut that stops before an escape (``\n``, ``\u0001``) leaves up to five
-    # characters unused. Where the budget is the retention floor, the ratio guard
-    # would take that for over-compression and replace the result, so fill them
-    # with JSON whitespace.
-    return shortened.ljust(max_chars)
+    least = encode({**data, **dict.fromkeys(long, "...")})
+    room = max_chars - len(least)
+    if room < 0:
+        return None
+    try:
+        least.encode()
+        for encoded in long.values():
+            encoded.encode()
+    except UnicodeEncodeError:
+        return None
+    # Shortest first, so what one string leaves is there for the longer ones.
+    fitted = dict(data)
+    whole = True
+    for left, key in zip(range(len(long), 0, -1), sorted(long, key=lambda k: len(long[k]))):
+        share = room // left
+        if len(long[key]) - len('"..."') > share:
+            fitted[key] = _cut_json_string(long[key], share)
+            whole = False
+        room -= len(encode(fitted[key])) - len('"..."')
+    shortened = encode(fitted)
+    # The last cut can stop before an escape (``\n``, ``\u0001``) and leave up to
+    # five characters unused. Where that ends below the floor, the ratio guard
+    # would take it for over-compression and replace the result, so fill the gap
+    # with JSON whitespace. A caller that sets no floor gets no padding.
+    return shortened if whole else shortened.ljust(min(max_chars, min_chars))
 
 
 class Compressor(Protocol):
@@ -465,7 +498,8 @@ class TruncateCompressor(_PlainTextRetention):
         Input:  "First sentence. Second sentence explains more. Third sentence adds context."
         Output: "First sentence. Second sentence explains more.\\n... (truncated, original: 76 chars)"
 
-    ``min_chars`` limits boundary adjustment only for plain-text cuts.
+    ``min_chars`` limits boundary adjustment only for plain-text cuts, and pads
+    a flat JSON object cut up to five characters short of it.
     Structural and tail-anomaly paths may return less; minimum retention
     is enforced by ProxyManager's pipeline guard. BenchHarness raises the
     budget using its own floor but does not implement that fallback guard.
@@ -536,7 +570,7 @@ class TruncateCompressor(_PlainTextRetention):
 
         # A flat JSON object whose long strings are all that overflows: cut those
         # and keep the keys after them, such as the exit code after a log (#1846).
-        shortened = _shorten_long_strings(text, max_chars)
+        shortened = _shorten_long_strings(text, max_chars, self._min_chars)
         if shortened is not None:
             return shortened
 
@@ -2124,7 +2158,7 @@ class FieldExtractCompressor:
         size = len(json.dumps(value, ensure_ascii=False))
         if isinstance(value, str):
             return value if size <= len(json.dumps(marker)) else marker
-        return marker if size > _LONG_VALUE_CHARS else value  # int / float / bool / None
+        return marker if size > 80 else value  # int / float / bool / None
 
     @staticmethod
     def _scalar_pool(obj: object) -> list:
@@ -2203,7 +2237,7 @@ class FieldExtractCompressor:
             if isinstance(v, (dict, list)):
                 return (1, 0, i)  # collections: after short scalars, document order
             size = len(dump(v))
-            if size > _LONG_VALUE_CHARS:
+            if size > 80:
                 return (2, size, i)  # oversized scalars LAST (a huge blob is low value)
             return (0, size, i)  # short scalars FIRST, smallest first (ids/names/flags win)
 
