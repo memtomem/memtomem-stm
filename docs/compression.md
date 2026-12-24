@@ -37,7 +37,7 @@ flowchart TD
 | **hybrid** | Large structured docs | Preserves first ~5K chars + TOC for the remainder |
 | **selective** | Large structured data | 2-phase: returns TOC only, then retrieve selected sections on demand |
 | **truncate** | Simple limiting | Section-aware for markdown (minimum representation for ALL sections, then enriches by relevance); query-aware budget allocation when `_context_query` is provided |
-| **extract_fields** | JSON configs | Preserves all top-level keys with nested structure + first values |
+| **extract_fields** | JSON configs | Keeps top-level keys with nested structure + first values, shortening values to fit. A top-level string with no room is left out as `"..."`. At very small budgets trailing keys, or the whole object, are dropped |
 | **schema_pruning** | Large JSON arrays | Recursive pruning: first 2 + last 1 items sampled per array |
 | **skeleton** | API docs | All headings + first content line per section |
 | **progressive** | Large any-type content | Zero information loss: stores full content, delivers in chunks on demand via `stm_proxy_read_more` |
