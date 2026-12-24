@@ -53,6 +53,11 @@ changes inline only. See the deprecation policy in
   that stops early removes no tool. A lost connection still fails the read.
   **Behavior change**: an upstream that pages its listing can advertise more
   tools after the upgrade.
+- A `tools/list_changed` that an upstream sends while STM is still connecting to
+  it is no longer lost. STM started the refresh before the connection was in
+  place, so it kept the tool list it was reading until the next notification or
+  reconnect; it now lists the tools again once the connection is up. The same
+  holds for a reconnect (#1869).
 - A complete JSON result is no longer replaced by a partial one because it is
   short. Strategies that write JSON again drop `\uXXXX` escapes and
   indentation, so their output can be below the retention floor with nothing
