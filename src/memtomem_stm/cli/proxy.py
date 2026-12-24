@@ -3224,6 +3224,18 @@ def _origin_cell(cfg: Any) -> str:
     return source["kind"] + ("*" if _origin_fully_pruned(origin) else "")
 
 
+# `mms tune` analyses this many hours unless --since-hours says otherwise. The
+# readiness hints in `mms status` and `mms doctor` count the retained MCP calls
+# the tuner can use, whatever their age, so they name this window: a tool can
+# be ready there and have nothing to analyse here.
+_TUNE_DEFAULT_SINCE_HOURS = 24.0
+
+
+def _tune_window_clause() -> str:
+    """What the readiness hints say about the window ``mms tune`` reads by default."""
+    return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (a larger --since-hours widens it)"
+
+
 def _tuning_readiness(data: dict[str, Any]) -> dict[str, Any]:
     """Read-only signal that enough per-tool samples exist for ``mms tune``.
 
@@ -3346,8 +3358,8 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
         click.echo(f"Servers: {len(servers)}{pruned_suffix}{file_note}")
     if tuning["ready"]:
         click.echo(
-            f"Tuning : ready for {len(tuning['tools'])} tool(s); "
-            "run `mms tune` to preview recommendations"
+            f"Tuning : {len(tuning['tools'])} tool(s) have "
+            f"{tuning['sample_threshold']}+ retained samples; {_tune_window_clause()}"
         )
     click.echo("")
     display_count = effective_count if effective_count is not None else len(servers)
@@ -9372,7 +9384,7 @@ def _apply_tune_changes(data: dict[str, Any], selected: list[_TuneChange]) -> No
     "--since-hours",
     "since_hours",
     type=float,
-    default=24.0,
+    default=_TUNE_DEFAULT_SINCE_HOURS,
     show_default=True,
     help="Analysis window over the metrics/feedback stores.",
 )
@@ -9579,6 +9591,14 @@ def tune(
     if not changes:
         for entry in skipped:
             click.echo(f"{_warn('Skipped:')} {_disp(entry)}")
+        # Say what was looked at: the readiness hints count retained calls of
+        # any age, so "nothing" here can mean "nothing in this window". Not after
+        # a skipped recommendation, which a wider window does not fix, and not
+        # for a value that is no elapsed time.
+        if not skipped and math.isfinite(since_hours) and since_hours > 0:
+            click.echo(
+                f"Analysed the last {since_hours:g}h; a larger --since-hours widens the window."
+            )
         click.echo("No recommendations.")
         return
 
@@ -14629,7 +14649,7 @@ def doctor(
                     "compression tuning",
                     "PASS",
                     f"{len(ready_tools)} tool(s) have at least "
-                    f"{tuning['sample_threshold']} samples",
+                    f"{tuning['sample_threshold']} retained samples; {_tune_window_clause()}",
                     f"mms tune {cfg_arg}",
                 )
             elif tuning["available"]:
