@@ -32,7 +32,7 @@ from decimal import ROUND_CEILING, Context, Decimal
 from pathlib import Path
 from functools import wraps
 from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TextIO, TypeGuard, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
 
 import click
 from click.core import ParameterSource
@@ -4609,7 +4609,7 @@ mms import --apply writes ~/.mms/registry.toml instead.
     "Reuses init's discovery + TUI flow. Skips candidates already registered "
     "in this config. "
     "Incompatible with NAME / --prefix / --command / --args / --url / --env "
-    "/ --header.",
+    "/ --header / --transport / --compression / --max-chars.",
 )
 @click.option(
     "--all",
@@ -4715,6 +4715,19 @@ def add(
             conflicts.append("--env")
         if header_pairs:
             conflicts.append("--header")
+        # These three have defaults the import never reads either, so the
+        # question is whether the option was passed, not what value it holds:
+        # `--compression auto` next to `--import` is as unread as `truncate`.
+        # Click records a source only for a parsed command line: under
+        # `ctx.invoke(add, ...)` there is none, and all three count as passed.
+        ctx = click.get_current_context()
+        for param, flag in (
+            ("transport", "--transport"),
+            ("compression", "--compression"),
+            ("max_result_chars", "--max-chars"),
+        ):
+            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT:
+                conflicts.append(flag)
         if conflicts:
             raise click.UsageError(
                 f"--from-clients cannot be combined with: {', '.join(conflicts)}."
@@ -12223,12 +12236,13 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
 
     Everything ``sanitize_secrets`` must scrub out of a probe failure
     message: all ``env`` values (stdio child environment), all ``headers``
-    values (HTTP auth), and the URL userinfo. SDK/validation exceptions
-    interpolate these verbatim (a 401 body can echo the Authorization
-    header back), and the mapping redactors only cover structured output.
+    values (HTTP auth), and the URL's userinfo, query and fragment.
+    SDK/validation exceptions interpolate these verbatim (a 401 body can echo
+    the Authorization header back), and the mapping redactors only cover
+    structured output.
 
     Trivially short values are dropped (see ``_MIN_REDACTABLE_SECRET_LEN``)
-    so redaction can't mangle ordinary diagnostic text. A short URL userinfo is
+    so redaction replaces less of the ordinary text. A short URL userinfo is
     kept with its ``@``, which makes an accidental match less likely. A URL that
     ``diagnostic_url`` does not show, or whose userinfo is not written as it
     was parsed, is also kept whole.
@@ -12242,9 +12256,10 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
     url = cfg.get("url", "")
     if isinstance(url, str) and url:
         try:
-            userinfo = urlsplit(url).netloc.rpartition("@")[0]
+            split = urlsplit(url)
         except ValueError:
-            userinfo = ""
+            split = urlsplit("")
+        userinfo = split.netloc.rpartition("@")[0]
         # ``urlsplit`` drops tabs and newlines, so an echo of the URL may not
         # contain the userinfo as it was read.
         as_written = url.partition("//")[2].startswith(f"{userinfo}@")
@@ -12263,6 +12278,17 @@ def _probe_secret_values(cfg: dict[str, Any]) -> list[str]:
                     decoded = unquote(part)
                     if decoded != part:
                         values.append(decoded)
+        # Tokens are passed in the query and fragment too: each as a whole, each
+        # parameter (which may be a bare token ending in ``=``), and each
+        # parameter's value, raw and decoded. Both components are taken as
+        # written and as parsed, for the same reason as above.
+        before_fragment, _, fragment = url.partition("#")
+        query = before_fragment.partition("?")[2]
+        for component in {query, fragment, split.query, split.fragment}:
+            values.append(component)
+            for param in component.split("&"):
+                for raw in (param, param.partition("=")[2]):
+                    values.extend((raw, unquote(raw), unquote_plus(raw)))
     return [*url_values, *(v for v in values if len(v) >= _MIN_REDACTABLE_SECRET_LEN)]
 
 

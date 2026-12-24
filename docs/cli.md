@@ -264,7 +264,8 @@ Options:
                                   Skips candidates already registered.
                                   Incompatible with NAME / --prefix /
                                   --command / --args / --url / --env /
-                                  --header.
+                                  --header / --transport / --compression /
+                                  --max-chars.
   --all                           With --from-clients/--import: import every
                                   newly discovered server without prompting,
                                   assigning each a suggested prefix. Non-
