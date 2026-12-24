@@ -15096,6 +15096,43 @@ class TestConfigWriteLock:
         assert [r["name"] for r in log["entries"]] == ["alpha", "beta"]
 
 
+# ── init pruning beside a server named after the alias (#1861) ───────────
+
+
+@pytest.mark.parametrize("registered", [{"mms"}, set()], ids=["alias-kept", "registered"])
+def test_init_prunes_no_original_beside_a_kept_alias(runner, config, monkeypatch, registered):
+    """The kept server may not be STM, and here it is one of the imported originals.
+
+    Pruning would remove the entry just reported as kept and leave no STM
+    registered. The second case is the control: a real registration prunes.
+    Discovery and the ``claude`` CLI are scripted; no host config is written.
+    """
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        calls.append(list(cmd))
+        missing = cmd[2] == "get" and cmd[3] not in registered
+        return _FakeClaudeResult(returncode=1 if missing else 0)
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", fake_run)
+    candidate = _cand("mms", entry={"transport": "stdio", "command": "some-other-server"})
+    monkeypatch.setattr(proxy_mod, "_discover_candidates", lambda _cwd: [candidate])
+
+    result = runner.invoke(
+        cli,
+        ["init", "--no-validate", "--prune-originals", "--client", "claude", *_cfg_args(config)],
+        input="all\n\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert config.exists()
+    removed = ["claude", "mcp", "remove", "mms", "-s", "user"] in calls
+    noted = "original client entries were left in place" in result.output
+    assert (removed, noted) == ((False, True) if registered else (True, False)), result.output
+
+
 # ── init --prune-originals integration ───────────────────────────────────
 
 

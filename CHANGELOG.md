@@ -163,8 +163,10 @@ changes inline only. See the deprecation policy in
   missed; and it read a lookup that ran out of time as "not registered",
   which `claude mcp get` does when the registered gateway takes 5 seconds or
   more to start. **Behavior change**: an existing `mms` entry in Claude Code,
-  Codex or the project `.mcp.json` is kept and reported, and
-  `--replace-registration` exits 1 without touching it; each lookup may take
+  Codex or the project `.mcp.json` is kept and reported when there is no
+  `memtomem-stm` one, `--replace-registration` then exits 1 without touching
+  it, and `mms init` leaves the imported servers' original entries in place,
+  `--prune-originals` included; each lookup may take
   15 seconds; and a lookup that times out or fails ends the command with exit
   1 and no registration added, where it went on to add one. A client CLI that
   is not installed is handled as before (#1861).

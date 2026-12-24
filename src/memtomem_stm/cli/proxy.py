@@ -1342,7 +1342,7 @@ def _registered_name(
 
 
 def _keep_alias_registration(
-    where: str, *, remove: str, config_path: Path, replacing: bool, before: str = ""
+    where: str, *, client: str, remove: str, config_path: Path, replacing: bool, before: str = ""
 ) -> None:
     """Report an entry named after the alias, which stands in for a registration.
 
@@ -1353,8 +1353,8 @@ def _keep_alias_registration(
     if replacing:
         raise click.ClickException(
             f"{before}{where} has a server named '{_REGISTRATION_ALIAS}', which "
-            "--replace-registration does not touch, so it was left as it is and 'memtomem-stm' "
-            f"was not added. If it is STM, {remove} and re-run"
+            "a replacement does not touch, so it was left as it is and 'memtomem-stm' was not "
+            f"added. If it is STM, {remove} and run {_register_command_hint(client, config_path)}"
         )
     # ``--json`` drops stdout and replays stderr; without the notice its
     # ``ok`` would hide that a server of that name stood in the way.
@@ -2134,8 +2134,11 @@ def _register_in_mcp_json(
     *,
     replacing: bool,
     before: str = "",
-) -> None:
-    """Register in the current directory's ``.mcp.json`` and print the paste hints."""
+) -> bool:
+    """Register in the current directory's ``.mcp.json`` and print the paste hints.
+
+    ``True`` when an entry named after the alias was kept instead.
+    """
     mcp_path, outcome = _write_mcp_json_for_stm(
         Path.cwd(),
         server_cmd,
@@ -2147,17 +2150,19 @@ def _register_in_mcp_json(
     if outcome == "alias":
         _keep_alias_registration(
             ".mcp.json",
+            client="json",
             remove="remove that entry from the file",
             config_path=config_path,
             replacing=replacing,
             before=before,
         )
-        return
+        return True
     if outcome == "written":
         click.echo(f"  {_ok('Wrote')} {mcp_path}")
     else:
         _echo_kept_registration(mcp_path)
     _emit_mcp_paste_hints()
+    return False
 
 
 def _run_mcp_integration(
@@ -2167,8 +2172,13 @@ def _run_mcp_integration(
     config_path: Path = _DEFAULT_CONFIG,
     replace_registration: bool = False,
     answered_choice: int | None = None,
-) -> None:
+) -> bool:
     """Run the 3-way MCP registration flow.
+
+    Returns ``True`` when a server named after the alias was kept in place of
+    a registration (#1861). That is a name match, so a caller must not go on as
+    if STM were known to be registered. Every other outcome that does not
+    raise is ``False``, ``skip`` included.
 
     Called by both ``mms init`` (after config save) and ``mms register``
     (post-init re-entry path).
@@ -2193,7 +2203,7 @@ def _run_mcp_integration(
     if client_mode == "skip":
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return
+        return False
 
     server_cmd, server_args, server_env = _registration_command(config_path)
     if client_mode == "codex":
@@ -2205,15 +2215,16 @@ def _run_mcp_integration(
         if registered == _REGISTRATION_ALIAS:
             _keep_alias_registration(
                 "Codex",
+                client="codex",
                 remove=f"remove it with `codex mcp remove {_REGISTRATION_ALIAS}`",
                 config_path=config_path,
                 replacing=replace_registration,
             )
-            return
+            return True
         if registered is not None:
             if not replace_registration:
                 click.echo(f"  {_ok('Kept existing Codex registration.')}")
-                return
+                return False
             # Replacing is remove-then-add, and ``add`` can fail. Capture a
             # rollback FIRST and refuse to remove anything we could not put
             # back exactly — a failed add would otherwise leave the user with
@@ -2266,14 +2277,13 @@ def _run_mcp_integration(
                         "failure above is resolved"
                     )
             raise click.ClickException(message)
-        return
+        return False
 
     if client_mode == "json":
         _SETUP_RESOLVED_CLIENT.set("json")
-        _register_in_mcp_json(
+        return _register_in_mcp_json(
             config_path, server_cmd, server_args, server_env, replacing=replace_registration
         )
-        return
 
     if client_mode == "claude":
         preselected = 1
@@ -2290,7 +2300,7 @@ def _run_mcp_integration(
     if choice == 3:
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return
+        return False
 
     fallback_after = ""  # what a failed Claude Code replacement already changed
     if choice == 1:
@@ -2313,11 +2323,12 @@ def _run_mcp_integration(
         if registered == _REGISTRATION_ALIAS:
             _keep_alias_registration(
                 "Claude Code",
+                client="claude",
                 remove=f"remove it with `claude mcp remove {_REGISTRATION_ALIAS}`",
                 config_path=config_path,
                 replacing=replace_registration,
             )
-            return
+            return True
         if registered is not None:
             click.echo(f"{_warn('Note:')} memtomem-stm is already registered with Claude Code.")
             if replace_registration:
@@ -2334,7 +2345,7 @@ def _run_mcp_integration(
                 action = 1
             if action == 1:
                 click.echo(f"  {_ok('Kept existing registration.')}")
-                return
+                return False
             # The remove runs first, and a failed add falls back to
             # ./.mcp.json below. If that fallback is the proxy config it is
             # refused, after the old registration is already gone (#1648).
@@ -2369,7 +2380,7 @@ def _run_mcp_integration(
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
         if success:
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
-            return
+            return False
 
         reason_msg = {
             "not_installed": "claude CLI not found",
@@ -2384,12 +2395,13 @@ def _run_mcp_integration(
 
     # choice == 2, or choice == 1 fallback
     _SETUP_RESOLVED_CLIENT.set("json")
-    _register_in_mcp_json(
+    return _register_in_mcp_json(
         config_path,
         server_cmd,
         server_args,
         server_env,
-        replacing=replace_registration,
+        # Replace can also have been chosen at the prompt.
+        replacing=replace_registration or bool(fallback_after),
         before=fallback_after,
     )
 
@@ -8820,7 +8832,7 @@ def init(
         )
 
     click.echo("")
-    _run_mcp_integration(
+    alias_kept = _run_mcp_integration(
         _MCP_MODE_TO_CHOICE.get(mcp_mode) if mcp_mode else None,
         client_mode=client_mode,
         config_path=resolved,
@@ -8841,7 +8853,17 @@ def init(
     # * TTY + no flag → single y/N confirm, default No.
     # * non-TTY + no flag → skip; fall through to the #203 hint-only warning.
     # Matches ``mms add --import --prune`` semantics via ``_handle_source_prune``.
-    if imported_candidates:
+    # * a server named ``mms`` was kept → nothing is pruned: it may not be STM,
+    #   and it can be one of the imported originals itself (#1861).
+    if imported_candidates and alias_kept:
+        prune_later = _shell_join(["mms", "prune", "--config", str(resolved)])
+        click.echo(
+            f"{_warn('Note:')} the imported servers' original client entries were left in "
+            f"place, because the server named '{_REGISTRATION_ALIAS}' may not be STM. Once STM "
+            f"is registered, remove them with: {prune_later}",
+            err=True,
+        )
+    elif imported_candidates:
         _handle_source_prune(
             imported_candidates, prune=prune_originals, config_path=resolved, data=data
         )

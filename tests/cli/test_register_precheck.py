@@ -118,7 +118,8 @@ def test_replace_does_not_touch_an_alias_registration(config, host, client, labe
     assert result.exit_code == 1, result.output
     assert host.did() == [("get", "memtomem-stm"), ("get", "mms")]
     assert "it was left as it is and 'memtomem-stm' was not added" in result.output
-    assert f"`{client} mcp remove mms`" in result.output
+    again = proxy_mod._shell_join(["mms", "register", "--client", client, "--config", str(config)])
+    assert f"remove it with `{client} mcp remove mms` and run `{again}`" in result.output
 
 
 @HOSTS
@@ -246,11 +247,15 @@ def test_a_failed_claude_add_does_not_fall_back_beside_an_alias_entry(config, ho
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
-def test_a_failed_replacement_says_the_old_registration_is_gone(config, host):
+@pytest.mark.parametrize("chosen", ["flag", "prompt"])
+def test_a_failed_replacement_says_the_old_registration_is_gone(config, host, chosen):
     before = _mcp_json({"mms": {"command": "mms"}})
     host.registered = {"memtomem-stm"}
     host.add_rc = 1
-    result = _register(config, "claude", "--replace-registration")
+    if chosen == "flag":
+        result = _register(config, "claude", "--replace-registration")
+    else:  # 1 = Claude Code, then 2 = Replace
+        result = CliRunner().invoke(cli, ["register", "--config", str(config)], input="1\n2\n")
     assert result.exit_code == 1, result.output
     assert [verb for verb, _ in host.did()] == ["get", "remove", "add"]
     assert (
