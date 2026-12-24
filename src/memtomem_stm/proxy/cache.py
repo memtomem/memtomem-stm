@@ -562,7 +562,9 @@ class CachedResponse(str):
 # argument (it travels in the request ``_meta``), and a ``_trace_id`` the client
 # sends is no longer overwritten; a v11 row of an upstream that echoes or reads
 # that argument holds a reply to arguments this version does not send (#1813).
-_KEY_SCHEMA_VERSION = 12
+# v13: ``extract_fields`` writes ``"..."`` for a top-level string it leaves out;
+# a v12 row holds ``""`` there, which now means an empty source value (#1855).
+_KEY_SCHEMA_VERSION = 13
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
 # sidecar key wrote the rows (see ``ProxyCache.initialize``).
