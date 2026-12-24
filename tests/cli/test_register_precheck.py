@@ -95,7 +95,7 @@ def test_an_alias_registration_is_kept_and_nothing_is_added(config, host, client
     assert host.did() == [("get", "memtomem-stm"), ("get", "mms")]
     assert (
         f"Kept existing registration: {label} already has a server named 'mms', so "
-        "'memtomem-stm' was not added."
+        "'memtomem-stm' was not added there."
     ) in result.output
     # A name match can be someone else's server, so there is a way past it.
     skip = proxy_mod._shell_join(["mms", "register", "--client", "skip", "--config", str(config)])
@@ -149,20 +149,15 @@ def test_a_lookup_without_an_answer_adds_nothing(config, host, client, label, na
     assert not Path(".mcp.json").exists()
 
 
-@pytest.mark.parametrize(
-    ("name", "advice"),
-    [
-        ("memtomem-stm", "remove the entry with `claude mcp remove memtomem-stm` first"),
-        # Nothing has shown that this one is STM's.
-        ("mms", "remove the entry, if it is STM, with `claude mcp remove mms` first"),
-    ],
-)
-def test_a_replacement_without_an_answer_says_what_to_remove(config, host, name, advice):
+@pytest.mark.parametrize("name", ["memtomem-stm", "mms"])
+def test_a_replacement_without_an_answer_does_not_advise_a_removal(config, host, name):
+    """Removing a working entry by hand, beside an unrelated ``mms``, would leave no STM."""
     host.failing = {name: subprocess.TimeoutExpired("x", 15)}
     result = _register(config, "claude", "--replace-registration")
     assert result.exit_code == 1, result.output
     assert host.did()[-1] == ("get", name)
-    assert f"to replace it, {advice}" in result.output
+    assert "if it finds one, run the replacement again" in result.output
+    assert "mcp remove" not in result.output
 
 
 def test_no_answer_is_the_message_of_the_json_document(config, host):
@@ -237,14 +232,16 @@ def test_replace_does_not_touch_an_alias_entry_in_mcp_json(config, host, servers
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 
-def test_a_failed_claude_add_does_not_fall_back_beside_an_alias_entry(config, host):
+@pytest.mark.parametrize("flags", [[], ["--replace-registration"]], ids=["plain", "replace"])
+def test_a_failed_first_add_does_not_fall_back_beside_an_alias_entry(config, host, flags):
+    """Nothing was registered with Claude Code, so the flag had nothing to replace there."""
     before = _mcp_json({"mms": {"command": "mms"}})
     host.add_rc = 1
-    result = _register(config, "claude")
-    assert result.exit_code == 0, result.output
+    result = _register(config, "claude", *flags)
+    assert result.exit_code == (1 if flags else 0), result.output
     assert host.did() == [("get", "memtomem-stm"), ("get", "mms"), ("add", "memtomem-stm")]
     assert "falling back to .mcp.json" in result.output
-    assert ".mcp.json already has a server named 'mms'" in result.output
+    assert "'memtomem-stm' was not added there" in result.output
     assert Path(".mcp.json").read_text(encoding="utf-8") == before
 
 

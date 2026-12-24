@@ -36,10 +36,12 @@ changes inline only. See the deprecation policy in
   Codex or the project `.mcp.json` is kept and reported when there is no
   `memtomem-stm` one, `--replace-registration` then exits 1 without touching
   it, and `mms init` leaves the imported servers' original entries in place,
-  `--prune-originals` included; each lookup may take
-  15 seconds; and a lookup that times out or fails ends the command with exit
-  1 and no registration added, where it went on to add one. A client CLI that
-  is not installed is handled as before (#1861, #1866).
+  `--prune-originals` included (when replacing a `memtomem-stm` entry in Claude
+  Code fails at the add, the fallback still writes one to `.mcp.json`, beside
+  `mms` too); each lookup may take 15 seconds; and a lookup that times out or
+  fails ends the command with exit 1 and no registration added, where it went
+  on to add one. A client CLI that is not installed is handled as before
+  (#1861, #1866).
 - **Tools past the first page of an upstream's `tools/list` are proxied
   (#1834).** STM read one page and ignored `nextCursor`, so later tools were
   neither advertised nor callable, and nothing was logged. Discovery, the

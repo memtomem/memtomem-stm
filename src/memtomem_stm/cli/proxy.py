@@ -1330,10 +1330,9 @@ def _registered_name(
         again = _register_command_hint(host, config_path)
         remedy = f"if it finds no server, run {again}"
         if replacing:
-            # The canonical name is the entry being replaced. The alias may be
-            # another server's, so removing it waits on what the lookup shows.
-            subject = "the entry" if name == "memtomem-stm" else "the entry, if it is STM,"
-            remedy += f"; to replace it, remove {subject} with `{host} mcp remove {name}` first"
+            # No removal by hand: beside another server's alias entry, the
+            # run after it would keep that one and register nothing.
+            remedy += "; if it finds one, run the replacement again"
         raise click.ClickException(
             f"could not tell whether STM is already registered: `{' '.join(argv)}` {what}, "
             f"so no registration was added. Run it by hand; {remedy}"
@@ -1353,14 +1352,14 @@ def _keep_alias_registration(
         raise click.ClickException(
             f"{where} has a server named '{_REGISTRATION_ALIAS}', which "
             "a replacement does not touch, so it was left as it is and 'memtomem-stm' was not "
-            f"added. If it is STM, {remove} and run {_register_command_hint(client, config_path)}"
+            f"added there. If it is STM, {remove} and run {_register_command_hint(client, config_path)}"
         )
     # ``--json`` drops stdout and replays stderr; without the notice its
     # ``ok`` would hide that a server of that name stood in the way.
     err = _SETUP_JSON_MODE.get()
     click.echo(
         f"  {_ok('Kept existing registration')}: {where} already has a server named "
-        f"'{_REGISTRATION_ALIAS}', so 'memtomem-stm' was not added.",
+        f"'{_REGISTRATION_ALIAS}', so 'memtomem-stm' was not added there.",
         err=err,
     )
     click.echo(
