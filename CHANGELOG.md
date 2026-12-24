@@ -127,7 +127,7 @@ changes inline only. See the deprecation policy in
   the same data directory. Every other cause (surfacing disabled, a missing
   LTM command, an unusable discovery key, a daemon that answers without a
   warm LTM, the direct route) keeps its text, as do the status and the next
-  step.
+  step (#1853).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
