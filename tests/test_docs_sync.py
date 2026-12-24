@@ -1288,6 +1288,27 @@ def test_cli_md_stats_documents_source_filter() -> None:
         )
 
 
+def test_cli_md_stats_documents_the_mcp_strategies() -> None:
+    """The ``strategy:`` line and its JSON key (#1849), with the two limits a
+    reader cannot see in the output: what ``none`` covers, and that trimmed
+    rows have no strategy."""
+    cli_md = _read("docs/cli.md")
+    section_match = re.search(r"### `stats`\n(.*?)(?=\n### |\n## |\Z)", cli_md, re.DOTALL)
+    if not section_match:
+        pytest.fail("docs/cli.md must have a ### `stats` section")
+    section = section_match.group(1)
+    assert "gets a `strategy:` line under it" in section
+    assert (
+        '`{"scope": "retained", "by_tool": [{"server", "tool", '
+        '"strategies": [{"strategy", "is_error", "calls"}]}]}`'
+    ) in section
+    assert (
+        "a tool set to `none`, a response within its token budget and one for which "
+        "`auto` chose `none`"
+    ) in section
+    assert "under `--all-time` the line counts the retained rows only" in section
+
+
 def test_cli_md_stats_documents_the_hook_status_scope() -> None:
     """The hook status breakdown covers trimmed rows under ``--all-time`` once
     the status rollup exists (#1442), and retained rows otherwise. Pin the JSON
