@@ -169,7 +169,7 @@ changes inline only. See the deprecation policy in
   `--prune-originals` included; each lookup may take
   15 seconds; and a lookup that times out or fails ends the command with exit
   1 and no registration added, where it went on to add one. A client CLI that
-  is not installed is handled as before (#1861).
+  is not installed is handled as before (#1861, #1866).
 - `mms doctor` no longer concludes that memory surfacing is disabled from one
   unanswered daemon probe. With the shared-daemon route and no daemon for the
   settings doctor resolved, the `ltm server` row said LTM-dependent features
