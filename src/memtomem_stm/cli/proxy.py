@@ -11355,6 +11355,7 @@ async def _probe_upstream(
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     from memtomem_stm.utils.mcp_transport import streamable_http_transport
+    from memtomem_stm.utils.tool_listing import list_all_tools
 
     deadline = asyncio.get_running_loop().time() + timeout
 
@@ -11417,12 +11418,17 @@ async def _probe_upstream(
             async with ClientSession(streams[0], streams[1]) as session:
                 await asyncio.wait_for(session.initialize(), timeout=remaining())
                 stage = ProbeStage.MCP_INITIALIZED
-                result = await asyncio.wait_for(session.list_tools(), timeout=remaining())
+                listing = await asyncio.wait_for(
+                    list_all_tools(
+                        session, server=_disp(str(cfg.get("prefix", ""))), deadline=deadline
+                    ),
+                    timeout=remaining(),
+                )
                 prefix = cfg.get("prefix", "")
                 # The proxy's ingest rule (#1090): a tool named outside the MCP
                 # grammar is counted and dropped before any per-tool field
                 # below can carry its name into a report.
-                listed, nonconforming_tools = tool_name_budget.conforming_tools(result.tools)
+                listed, nonconforming_tools = tool_name_budget.conforming_tools(listing.tools)
                 tools = len(listed)
                 overflowing = tuple(
                     t.name for t in listed if tool_name_budget.overflows(prefix, t.name)
@@ -11607,6 +11613,7 @@ async def _probe_ltm_mcp_server(
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     from memtomem_stm.utils.mcp_transport import streamable_http_transport
+    from memtomem_stm.utils.tool_listing import list_all_tools
 
     deadline = asyncio.get_running_loop().time() + timeout
 
@@ -11643,8 +11650,19 @@ async def _probe_ltm_mcp_server(
             streams = await stack.enter_async_context(ctx)
         async with ClientSession(streams[0], streams[1]) as session:
             await asyncio.wait_for(session.initialize(), timeout=remaining())
-            tools_result = await asyncio.wait_for(session.list_tools(), timeout=remaining())
-            tool_names = {t.name for t in tools_result.tools}
+            ltm_listing = await asyncio.wait_for(
+                list_all_tools(session, server="LTM", deadline=deadline), timeout=remaining()
+            )
+            tool_names = {t.name for t in ltm_listing.tools}
+            if "mem_search" not in tool_names and not ltm_listing.complete:
+                return {
+                    "connected": False,
+                    "version": None,
+                    "error": (
+                        "server initialized but its tool listing could not be read to "
+                        "the end, and 'mem_search' was not in the part that was read"
+                    ),
+                }
             if "mem_search" not in tool_names:
                 return {
                     "connected": False,

@@ -11,6 +11,20 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tools past the first page of an upstream's `tools/list` are proxied
+  (#1834).** STM read one page and ignored `nextCursor`, so later tools were
+  neither advertised nor callable, and nothing was logged. Discovery, the
+  refresh after `tools/list_changed`, the `mms` upstream and LTM probes, and
+  the rerank probe now read every page. If a later page is answered with an
+  error or is malformed, a cursor repeats, or the pages after the first run out
+  of time (10 seconds, or half of what is left of a shorter deadline) or number
+  more than 99, STM keeps the tools read so far and logs a warning; a refresh
+  that stops early removes no tool. A lost connection still fails the read. **Behavior
+  change**: an upstream that pages its listing can advertise more tools after
+  the upgrade.
+
 ## [0.8.4] — 2026-12-24
 
 ### Upgrade notes

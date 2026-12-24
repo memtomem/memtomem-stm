@@ -34,6 +34,7 @@ from memtomem_stm.utils.json_out import (
 from memtomem_stm.utils.mcp_transport import streamable_http_transport
 from memtomem_stm.utils.numeric import safe_float
 from memtomem_stm.utils.redact import ResponseShapeError, diagnostic_url, exception_summary
+from memtomem_stm.utils.tool_listing import list_all_tools
 from memtomem_stm.utils.trace_meta import trace_request_meta
 
 logger = logging.getLogger(__name__)
@@ -1047,8 +1048,7 @@ class McpClientSearchAdapter:
         if session is None:
             return
         try:
-            listing = await session.list_tools()
-            for tool in getattr(listing, "tools", None) or []:
+            for tool in (await list_all_tools(session, server="LTM")).tools:
                 if tool.name != "mem_search":
                     continue
                 schema = tool.input_schema
