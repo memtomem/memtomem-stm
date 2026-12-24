@@ -6519,3 +6519,182 @@ class TestCompactBlockFollowsTheRepositoryScope:
 
         assert "[claude:-r] `" in out
         assert "[claude:-elsewhere] `" in out
+
+
+# ── A failed event write: the second render holds what the first delivered ──
+
+_FIRST_MEMORY = "first memory " + "a" * 87
+_SECOND_MEMORY = "second memory " + "b" * 86
+_SHORT_MEMORIES = ("alpha memory aaaaaaa", "beta memory bbbbbbbb", "gamma memory ccccccc")
+_CUT = "\n... (memory block truncated)\n</surfaced-memories>"
+
+
+def _working_tracker() -> MagicMock:
+    tracker = MagicMock()
+    tracker.store = MagicMock()
+    tracker.store.mark_surfaced = MagicMock()
+    tracker.store.get_seen_ids = MagicMock(return_value=[])
+    return tracker
+
+
+def _plain_memories(*contents: str) -> list[FakeSearchResult]:
+    """Memories ``m1``, ``m2``, … scored 0.7, 0.6, 0.5."""
+    return [
+        FakeSearchResult(chunk=FakeChunk(id=f"m{n}", content=content), score=score)
+        for n, (content, score) in enumerate(zip(contents, (0.7, 0.6, 0.5), strict=False), start=1)
+    ]
+
+
+# Each cap holds every bullet of its fixture without the rating lines and only
+# some of them with the lines: ``cap`` one of the two long memories,
+# ``pinned_cap`` the pinned bullet and the first of two retrieved ones,
+# ``short_cap`` one of the three short memories.
+# ``test_the_caps_separate_the_two_renders`` checks all three.
+@pytest.mark.parametrize(
+    ("style", "cap", "pinned_cap", "short_cap"),
+    [("full", 700, 900, 590), ("compact", 450, 580, 350)],
+)
+class TestFailedEventWriteKeepsTheFirstRender:
+    """After a failed event write the block is rendered again without the
+    rating handle. The room that frees must not bring back a memory the first
+    render dropped: the session claims, the cross-session rows and the webhook
+    payload were all taken from the first render (#1825)."""
+
+    @staticmethod
+    def _engine(style: str, cap: int, adapter: Any = None, **kwargs: Any):
+        if adapter is None:
+            adapter = _make_mcp_adapter(_plain_memories(_FIRST_MEMORY, _SECOND_MEMORY))
+        config = _make_config(
+            block_style=style, max_injection_chars=cap, **kwargs.pop("config", {})
+        )
+        return SurfacingEngine(config=config, mcp_adapter=adapter, **kwargs), adapter
+
+    @staticmethod
+    def _pinned_and_two():
+        from memtomem_stm.surfacing.mcp_client import RemoteSearchResult
+
+        pinned = RemoteSearchResult(
+            "operator pin " + "p" * 87, 1.0, source="pin.md", namespace="codex", pinned=True
+        )
+        first = _remote_result(_FIRST_MEMORY, 0.9)
+        second = _remote_result(_SECOND_MEMORY, 0.8)
+        return _make_compose_adapter([first, second], pinned=[pinned]), first
+
+    async def test_the_caps_separate_the_two_renders(self, style, cap, pinned_cap, short_cap):
+        """What the other tests rest on: without the rating lines every bullet
+        fits, with them only the first ones do."""
+        pinned_adapter, first = self._pinned_and_two()
+        short_adapter = _make_mcp_adapter(_plain_memories(*_SHORT_MEMORIES))
+        for adapter, limit, shown, cut, claimed in (
+            (None, cap, [_FIRST_MEMORY], [_SECOND_MEMORY], ["m1"]),
+            (
+                pinned_adapter,
+                pinned_cap,
+                ["operator pin", _FIRST_MEMORY],
+                [_SECOND_MEMORY],
+                [first.chunk.id],
+            ),
+            (short_adapter, short_cap, _SHORT_MEMORIES[:1], _SHORT_MEMORIES[1:], ["m1"]),
+        ):
+            engine, adapter = self._engine(style, limit, adapter)
+            out = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+            assert "surfacing_id" not in out
+            assert all(text in out for text in (*shown, *cut))
+            assert not out.endswith(_CUT)
+
+            tracker = _working_tracker()
+            engine, _ = self._engine(style, limit, adapter, feedback_tracker=tracker)
+            out = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+            assert "surfacing_id" in out
+            assert all(text in out for text in shown)
+            assert not any(text in out for text in cut)
+            assert out.endswith(_CUT)
+            assert list(engine._surfaced_ids) == claimed
+            tracker.store.mark_surfaced.assert_called_once_with(claimed)
+
+    async def test_miss_and_hit(self, style, cap, pinned_cap, short_cap):
+        tracker = _failing_tracker()
+        engine, adapter = self._engine(style, cap, feedback_tracker=tracker)
+
+        miss = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        hit = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+
+        assert adapter.search.await_count == 1  # the second call was a surfacing-cache hit
+        for out in (miss, hit):
+            assert "surfacing_id" not in out  # this is the second render
+            assert _FIRST_MEMORY in out
+            assert _SECOND_MEMORY not in out
+            assert out.endswith(_CUT)  # and it still says a memory was left out
+        assert list(engine._surfaced_ids) == ["m1"]
+        # Cross-session rows are written on the miss only.
+        tracker.store.mark_surfaced.assert_called_once_with(["m1"])
+
+    async def test_every_memory_the_first_render_dropped_stays_out(
+        self, style, cap, pinned_cap, short_cap
+    ):
+        """Two memories were dropped and both would fit again: leaving out
+        only the last one is not enough."""
+        adapter = _make_mcp_adapter(_plain_memories(*_SHORT_MEMORIES))
+        tracker = _failing_tracker()
+        engine, _ = self._engine(style, short_cap, adapter, feedback_tracker=tracker)
+
+        miss = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        hit = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+
+        assert adapter.search.await_count == 1
+        for out in (miss, hit):
+            assert "surfacing_id" not in out
+            assert _SHORT_MEMORIES[0] in out
+            assert _SHORT_MEMORIES[1] not in out and _SHORT_MEMORIES[2] not in out
+            assert out.endswith(_CUT)
+        assert list(engine._surfaced_ids) == ["m1"]
+        tracker.store.mark_surfaced.assert_called_once_with(["m1"])
+
+    async def test_a_pinned_bullet_is_counted_with_the_delivered_ones(
+        self, style, cap, pinned_cap, short_cap
+    ):
+        """The first render delivers the pinned bullet and the first retrieved
+        one. A pinned bullet has no id, so the count to keep is the bullets
+        rendered, not the ids delivered."""
+        adapter, first = self._pinned_and_two()
+        tracker = _failing_tracker()
+        engine, _ = self._engine(style, pinned_cap, adapter, feedback_tracker=tracker)
+
+        miss = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        hit = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+
+        assert adapter.context_compose.await_count == 1
+        for out in (miss, hit):
+            assert "surfacing_id" not in out
+            assert "operator pin" in out
+            assert _FIRST_MEMORY in out
+            assert _SECOND_MEMORY not in out
+            assert out.endswith(_CUT)
+        assert list(engine._surfaced_ids) == [first.chunk.id]
+        tracker.store.mark_surfaced.assert_called_once_with([first.chunk.id])
+
+    async def test_webhook_names_the_memories_the_agent_was_shown(
+        self, style, cap, pinned_cap, short_cap
+    ):
+        captured: dict = {}
+
+        async def capture_fire(event, payload):
+            captured.update(payload)
+
+        webhook_manager = MagicMock()
+        webhook_manager.fire = capture_fire
+        engine, _ = self._engine(
+            style,
+            cap,
+            config={"fire_webhook": True},
+            feedback_tracker=_failing_tracker(),
+            webhook_manager=webhook_manager,
+        )
+
+        out = await engine.surface("gh", "read_file", VALID_ARGS, LONG_RESPONSE)
+        await asyncio.gather(*engine._background_tasks, return_exceptions=True)
+
+        assert _FIRST_MEMORY in out and _SECOND_MEMORY not in out
+        assert captured["memory_ids"] == ["m1"]
+        assert captured["scores"] == [0.7]
+        assert captured["surfacing_id"] is None

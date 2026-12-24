@@ -713,6 +713,106 @@ class TestRenderManifestDelivery:
         assert manifest.rendered_bullets == 0
 
 
+class TestMaxBullets:
+    """``max_bullets`` is for rendering results a second time: the block keeps
+    no more bullets than an earlier render delivered."""
+
+    _SCRATCH = [{"key": "current_task", "value": "testing"}]
+
+    @staticmethod
+    def _results() -> list[FakeResult]:
+        return [
+            FakeResult(FakeChunk(content=f"memory {name}", id=f"id-{name}"), 0.5)
+            for name in ("one", "two", "three")
+        ]
+
+    @staticmethod
+    def _block(manifest) -> list[str]:
+        block = manifest.text.split("<surfaced-memories>\n", 1)[1]
+        return block.rsplit("\n</surfaced-memories>", 1)[0].split("\n")
+
+    def test_keeps_that_many_bullets_and_marks_the_cut(self):
+        fmt = SurfacingFormatter(SurfacingConfig())
+        manifest = fmt.render(
+            "response", self._results(), "query", scratch_items=self._SCRATCH, max_bullets=1
+        )
+
+        assert manifest.truncated is True
+        assert manifest.rendered_bullets == 1
+        assert manifest.delivered_ids == ("id-one",)
+        assert manifest.omitted_ids == ("id-two", "id-three")
+        lines = self._block(manifest)
+        assert lines[-1] == "... (memory block truncated)"
+        assert [line for line in lines if line.startswith("- ")] == [lines[-2]]
+        assert lines[-2].endswith(": memory one")
+        # No line after the cut is kept, the working-memory ones included.
+        assert "Working Memory" not in manifest.text
+
+    def test_zero_keeps_no_bullet(self):
+        fmt = SurfacingFormatter(SurfacingConfig())
+        manifest = fmt.render("response", self._results(), "query", max_bullets=0)
+
+        assert manifest.truncated is True
+        assert manifest.rendered_bullets == 0
+        assert manifest.delivered_ids == ()
+        assert manifest.omitted_ids == ("id-one", "id-two", "id-three")
+        lines = self._block(manifest)
+        assert lines[-1] == "... (memory block truncated)"
+        assert not any(line.startswith("- ") for line in lines)
+
+    def test_the_limit_holds_where_the_size_limit_cuts_too(self):
+        """Without the rating lines the block has room for two of three long
+        memories and the size limit still cuts it: the bullet limit keeps it
+        at the one the first render delivered."""
+        results = [
+            FakeResult(FakeChunk(content=f"memory {name} " + "x" * 80, id=f"id-{name}"), 0.5)
+            for name in ("one", "two", "three")
+        ]
+        fmt = SurfacingFormatter(SurfacingConfig(block_style="compact", max_injection_chars=450))
+        first = fmt.render("response", results, "query", surfacing_id="sid-1")
+        unbounded = fmt.render("response", results, "query")
+        assert (first.truncated, first.rendered_bullets) == (True, 1)
+        assert (unbounded.truncated, unbounded.rendered_bullets) == (True, 2)
+
+        second = fmt.render("response", results, "query", max_bullets=first.rendered_bullets)
+
+        assert (second.truncated, second.rendered_bullets) == (True, 1)
+        assert second.delivered_ids == ("id-one",)
+        assert second.omitted_ids == ("id-two", "id-three")
+        assert self._block(second)[-1] == "... (memory block truncated)"
+
+    @pytest.mark.parametrize("limit", [None, 3, 4])
+    def test_a_limit_the_bullets_do_not_exceed_changes_nothing(self, limit):
+        fmt = SurfacingFormatter(SurfacingConfig())
+        plain = fmt.render("response", self._results(), "query", scratch_items=self._SCRATCH)
+        limited = fmt.render(
+            "response", self._results(), "query", scratch_items=self._SCRATCH, max_bullets=limit
+        )
+
+        assert plain.truncated is False and "Working Memory" in plain.text
+        assert limited == plain
+
+    # At each cap the block holds one bullet with the rating lines and all
+    # three without them.
+    @pytest.mark.parametrize(("style", "cap"), [("full", 550), ("compact", 315)])
+    def test_a_second_render_is_the_first_one_less_its_rating_lines(self, style, cap):
+        """What the limit is for: a first render the size limit cut, then the
+        same results without the rating handle."""
+        fmt = SurfacingFormatter(SurfacingConfig(block_style=style, max_injection_chars=cap))
+        results = self._results()
+        first = fmt.render("response", results, "query", surfacing_id="sid-1")
+        assert first.truncated is True and first.rendered_bullets == 1
+        assert fmt.render("response", results, "query").rendered_bullets == 3
+
+        second = fmt.render("response", results, "query", max_bullets=first.rendered_bullets)
+
+        handle = [line for line in self._block(first) if "sid-1" in line]
+        assert len(handle) == (2 if style == "compact" else 3)
+        assert self._block(second) == [line for line in self._block(first) if line not in handle]
+        assert second.delivered_ids == first.delivered_ids == ("id-one",)
+        assert second.omitted_ids == first.omitted_ids == ("id-two", "id-three")
+
+
 class TestPreviewMaxCharsKnob:
     """F3 — ``preview_max_chars`` controls the per-result preview slice.
 
