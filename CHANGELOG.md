@@ -157,6 +157,19 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor` no longer concludes that memory surfacing is disabled from one
+  unanswered daemon probe. With the shared-daemon route and no daemon for the
+  settings doctor resolved, the `ltm server` row said LTM-dependent features
+  "are disabled" — also while a hook started with other `MEMTOMEM_STM_*`
+  settings was being served by a daemon of its own. **Behavior change**: in
+  that one case the WARN detail says, where the "are disabled" sentence was
+  and before the route note that follows it, that doctor reached no daemon
+  for the settings it resolved, that this alone does not show surfacing is
+  off, and that `mms daemon status` can show a daemon under other settings in
+  the same data directory. Every other cause (surfacing disabled, a missing
+  LTM command, an unusable discovery key, a daemon that answers without a
+  warm LTM, the direct route) keeps its text, as do the status and the next
+  step (#1853).
 - `mms status`, `mms doctor` and `mms tune` say which window a tuning preview
   reads. The readiness hint counts the retained MCP calls eligible for tuning,
   whatever their age, and sent the reader to `mms tune`, which analyses the last 24 hours by default, so the hint

@@ -191,9 +191,10 @@ mms doctor
 ```
 
 `mms doctor`가 종료 코드 0이면 사용할 수 있는 상태입니다. WARN은 허용됩니다.
-특히 `ltm server` WARN은 STM의 proactive LTM surfacing만 사용할 수 없다는
-뜻입니다. 프록시, 압축, 캐시는 계속 동작하고 Claude Code/Codex 자체
-memory는 영향을 받지 않습니다.
+특히 `ltm server` WARN은 STM의 proactive LTM surfacing에만 해당합니다. 보통은
+surfacing을 사용할 수 없다는 뜻이고, 행에 doctor가 데몬에 닿지 못했다고
+적혀 있으면 doctor의 설정으로는 확인하지 못했다는 뜻입니다. 프록시, 압축,
+캐시는 계속 동작하고 Claude Code/Codex 자체 memory는 영향을 받지 않습니다.
 
 내장 데모를 선택했다면 Claude Code 또는 Codex CLI에 먼저 다음처럼
 요청합니다.
