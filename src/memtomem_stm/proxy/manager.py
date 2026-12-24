@@ -58,6 +58,7 @@ from memtomem_stm.proxy.compression import (
     count_markdown_headings,
     get_compressor,
     payload_has_credentials,
+    same_json,
     text_block_has_credentials,
 )
 from memtomem_stm.proxy.config import (
@@ -7697,6 +7698,8 @@ class ProxyManager:
             # fall back to boundary-aware TruncateCompressor at the effective
             # budget — lossy but immediate and guaranteed.
             # PROGRESSIVE is excluded above — it is zero-loss by construction.
+            # JSON written again without escapes or indentation can be this short
+            # with nothing left out; that is no violation and is delivered (#1868).
             cleaned_len = len(cleaned)
             metrics_strategy = effective_compression.value
             if selective_store_error:
@@ -7721,7 +7724,7 @@ class ProxyManager:
                 )
             ):
                 compressed_ratio = len(compressed) / cleaned_len
-                if compressed_ratio < dynamic:
+                if compressed_ratio < dynamic and not same_json(cleaned, compressed):
                     ratio_violation = True
                     # SELECTIVE returns a compact TOC by design — the agent
                     # retrieves full content via stm_proxy_select_chunks.
