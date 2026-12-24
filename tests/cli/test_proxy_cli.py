@@ -1172,7 +1172,7 @@ class TestStatus:
         # so the line names both instead of promising recommendations.
         assert (
             "Tuning : 1 tool(s) have 5+ retained samples; `mms tune` previews the last 24h "
-            "(--since-hours widens it)"
+            "(a larger --since-hours widens it)"
         ) in result.output.splitlines()
         assert "ready for" not in result.output
 
@@ -17888,7 +17888,7 @@ class TestDoctor:
         assert row["status"] == "PASS"
         assert row["detail"] == (
             "1 tool(s) have at least 5 retained samples; `mms tune` previews the last "
-            f"{option.default:g}h (--since-hours widens it)"
+            f"{option.default:g}h (a larger --since-hours widens it)"
         )
         assert option.default == 24.0
         assert row["next_action"].startswith("mms tune ")
@@ -20692,9 +20692,12 @@ class TestTune:
         finally:
             db.close()
 
-    @pytest.mark.parametrize(("flag", "shown"), [((), "24h"), (("--since-hours", "0.5"), "0.5h")])
+    @pytest.mark.parametrize(
+        ("age_hours", "flag", "shown"),
+        [(48, (), "24h"), (1, ("--since-hours", "0.5"), "0.5h")],
+    )
     def test_no_recommendations_names_the_window_it_read(
-        self, runner, config, tmp_path, flag, shown
+        self, runner, config, tmp_path, age_hours, flag, shown
     ):
         """Rows older than the window leave nothing to analyse; say which window.
 
@@ -20704,13 +20707,13 @@ class TestTune:
         metrics_db = tmp_path / "metrics.db"
         self._seed_config(config, metrics_db)
         self._seed_metrics(metrics_db)
-        self._age_metrics(metrics_db, 48)
+        self._age_metrics(metrics_db, age_hours)
 
         result = runner.invoke(cli, ["tune", *flag, *_cfg_args(config)])
 
         assert result.exit_code == 0, result.output
         assert result.output.splitlines()[-2:] == [
-            f"Analysed the last {shown}; --since-hours widens the window.",
+            f"Analysed the last {shown}; a larger --since-hours widens the window.",
             "No recommendations.",
         ]
 
@@ -20729,6 +20732,21 @@ class TestTune:
         assert "Tuning recommendations (last 72h): 1 tool(s)" in result.output
         assert "Analysed the last" not in result.output
         assert "No recommendations." not in result.output
+
+    def test_the_default_window_finds_rows_a_half_hour_window_misses(
+        self, runner, config, tmp_path
+    ):
+        """Control for the 0.5h case above: the window shown is the window read."""
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        self._age_metrics(metrics_db, 1)
+
+        result = runner.invoke(cli, ["tune", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert "Tuning recommendations (last 24h): 1 tool(s)" in result.output
+        assert "Analysed the last" not in result.output
 
     @pytest.mark.parametrize(
         "flags",

@@ -3201,15 +3201,15 @@ def _origin_cell(cfg: Any) -> str:
 
 
 # `mms tune` analyses this many hours unless --since-hours says otherwise. The
-# readiness hints in `mms status` and `mms doctor` count every retained row,
-# so they name this window: a tool can be ready there and have nothing to
-# analyse here.
+# readiness hints in `mms status` and `mms doctor` count the retained MCP calls
+# the tuner can use, whatever their age, so they name this window: a tool can
+# be ready there and have nothing to analyse here.
 _TUNE_DEFAULT_SINCE_HOURS = 24.0
 
 
 def _tune_window_clause() -> str:
     """What the readiness hints say about the window ``mms tune`` reads by default."""
-    return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (--since-hours widens it)"
+    return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (a larger --since-hours widens it)"
 
 
 def _tuning_readiness(data: dict[str, Any]) -> dict[str, Any]:
@@ -9539,12 +9539,14 @@ def tune(
     if not changes:
         for entry in skipped:
             click.echo(f"{_warn('Skipped:')} {_disp(entry)}")
-        # Say what was looked at: the readiness hints count every retained
-        # row, so "nothing" here can mean "nothing in this window". Not after
+        # Say what was looked at: the readiness hints count retained calls of
+        # any age, so "nothing" here can mean "nothing in this window". Not after
         # a skipped recommendation, which a wider window does not fix, and not
         # for a value that is no elapsed time.
         if not skipped and math.isfinite(since_hours) and since_hours > 0:
-            click.echo(f"Analysed the last {since_hours:g}h; --since-hours widens the window.")
+            click.echo(
+                f"Analysed the last {since_hours:g}h; a larger --since-hours widens the window."
+            )
         click.echo("No recommendations.")
         return
 
