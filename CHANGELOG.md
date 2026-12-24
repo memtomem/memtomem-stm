@@ -28,7 +28,8 @@ changes inline only. See the deprecation policy in
   compression with a configured budget of 16,000 characters, unless the config
   sets another). The bundled thread fits that budget, so under those defaults
   STM does not compress it; the README and `docs/getting-started.md` now say so.
-  **Behavior change**: the output has two more lines, the second and the last.
+  **Behavior change**: the output has two more lines, the second and the last
+  (#1842).
 - `scripts/stm_trial.py --preflight`, `--analyze` and `--replay` (a
   source-tree utility, not in the wheel) analyse the holdout trial.
   `--preflight` checks, without reading an arm or an outcome, that the key and
