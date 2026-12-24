@@ -7,7 +7,7 @@ default in ``proxy/config.py`` because the proxy layer must not import CLI code.
 """
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from memtomem_stm.proxy.config import EnvOverlayResult
@@ -16,6 +16,15 @@ if TYPE_CHECKING:
 DEFAULT_PROXY_CONFIG = Path("~/.memtomem/stm_proxy.json")
 
 _CONFIG_PATH_ENV = "MEMTOMEM_STM_PROXY__CONFIG_PATH"
+
+# What ``mms try`` asks of the bundled issue thread, and the per-tool settings it
+# reads that thread under. A per-tool ``max_result_chars`` with no per-tool
+# token budget beside it is absolute (``effective_max_result_chars``), so these
+# settings hold whatever budget the server entry around them states.
+DEMO_QUESTION = "What was the final decision, and what evidence supported it?"
+DEMO_TOOL_OVERRIDES: dict[str, dict[str, Any]] = {
+    "demo_issue_thread": {"compression": "selective", "max_result_chars": 2000},
+}
 
 
 class ResolvedConfigPath(NamedTuple):

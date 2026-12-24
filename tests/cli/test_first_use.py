@@ -87,16 +87,33 @@ def _try_with_ltm(tmp_path, monkeypatch, *fixture_args: str):
     return result, log.read_text(encoding="utf-8").splitlines()
 
 
-def test_try_prints_the_memory_the_stand_in_returned(tmp_path, monkeypatch):
+# Written out with their numbers. The command builds both lines from the shared
+# trial settings and the config models' defaults, so a change to either one has
+# to be made here as well.
+_SETTINGS_LINE = (
+    "Trial settings: selective compression with a configured budget of 2,000 characters"
+)
+_DEFAULTS_LINE = (
+    "Defaults for a server you add: auto compression with a configured budget of "
+    "16,000 characters, unless your config sets another."
+)
+
+
+def test_try_prints_its_settings_the_memory_and_the_defaults(tmp_path, monkeypatch):
     set_home(monkeypatch, tmp_path)
     result = CliRunner().invoke(cli, ["try"])
 
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
-    assert lines[-3:] == [
+    assert lines[:2] == [
+        "What was the final decision, and what evidence supported it?",
+        _SETTINGS_LINE,
+    ]
+    assert lines[-4:] == [
         "In a separate run, STM added this bundled example memory to the issue response:",
         DEMO_MEMORY,
         "Try your own MCP: mms add --import",
+        _DEFAULTS_LINE,
     ]
 
 
@@ -201,6 +218,11 @@ async def test_documented_search_and_selective_followup_on_wire(tmp_path, monkey
     assert (original, delivered, calls) == (10036, 1494, 1) and len(evidence) == 2
     cfg = tmp_path / "stm_proxy.json"
     options = json.loads(cfg.read_text(encoding="utf-8"))
+    issue = options["upstream_servers"]["issue"]
+    assert issue["tool_overrides"] == {
+        "demo_issue_thread": {"compression": "selective", "max_result_chars": 2000}
+    }
+    assert issue["compression"] == "auto" and "max_result_chars" not in issue
     options["upstream_servers"] = {
         "demo": {**options["upstream_servers"]["issue"], "prefix": "demo"}
     }
@@ -226,6 +248,101 @@ async def test_documented_search_and_selective_followup_on_wire(tmp_path, monkey
     tools = {r["tool"]: r for r in json.loads(res.output)["mcp"]}
     assert tools["demo_issue_thread"]["select_chunks"] == 1
     assert tools["demo_search"]["observed_calls"] == 1
+
+
+async def test_the_comparison_runs_under_the_shared_trial_settings(tmp_path, monkeypatch):
+    """The settings line prints the shared settings, so the comparison has to
+    run under them: with compression switched off there, STM returns the whole
+    thread and there is nothing left to follow up on."""
+    set_home(monkeypatch, tmp_path)
+    shared = {"demo_issue_thread": {"compression": "none", "max_result_chars": 1234}}
+    monkeypatch.setattr(try_cmd, "DEMO_TOOL_OVERRIDES", shared)
+
+    original, delivered, _, followups = await _compare(tmp_path)
+
+    assert (delivered, followups) == (original, 0)
+    written = json.loads((tmp_path / "stm_proxy.json").read_text(encoding="utf-8"))
+    assert written["upstream_servers"]["issue"]["tool_overrides"] == shared
+
+
+def _added_by_hand(tmp_path: Path) -> tuple[Path, str]:
+    from memtomem_stm.utils.exec_env import safe_module_argv
+
+    command, *args = safe_module_argv("memtomem_stm.demo_server")
+    cfg = tmp_path / "added.json"
+    result = CliRunner().invoke(
+        cli,
+        ["add", "threads", "--command", command, f"--args={' '.join(args)}"]
+        + ["--prefix", "threads", "--config", str(cfg)],
+    )
+    assert result.exit_code == 0, result.output
+    return cfg, "threads"
+
+
+def _imported(tmp_path: Path) -> tuple[Path, str]:
+    (tmp_path / ".mcp.json").write_text(
+        '{"mcpServers":{"notes":{"command":"my-docs"}}}', encoding="utf-8"
+    )
+    cfg = tmp_path / "imported.json"
+    result = CliRunner().invoke(
+        cli,
+        ["add", "--import", "--select", "notes", "--allow-project-configs"]
+        + ["--config", str(cfg)],
+    )
+    assert result.exit_code == 0, result.output
+    return cfg, "notes"
+
+
+@pytest.mark.parametrize("write", [_added_by_hand, _imported], ids=["add", "add-import"])
+def test_a_server_you_add_resolves_to_the_defaults_try_names(tmp_path, monkeypatch, write):
+    """Characterizes what the two writers already save, which the last line of
+    ``mms try`` states: auto compression and a 16,000-character budget."""
+    from memtomem_stm.proxy.config import (
+        CompressionStrategy,
+        ProxyConfig,
+        effective_compression_pair,
+        effective_max_result_chars,
+    )
+
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+
+    cfg, name = write(tmp_path)
+
+    loaded = ProxyConfig.load_from_file(cfg)
+    assert loaded is not None
+    server = loaded.upstream_servers[name]
+    assert effective_compression_pair(server, None, loaded)[0] is CompressionStrategy.AUTO
+    assert effective_max_result_chars(server, None, loaded) == (16000, None)
+
+
+async def test_the_bundled_thread_is_not_compressed_under_those_defaults(tmp_path, monkeypatch):
+    """The sentence the README and the getting-started guide carry about the
+    defaults is there and true: with memory surfacing off, so that nothing is
+    added either, a server added with ``mms add`` returns the bundled thread as
+    the upstream sent it."""
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MMS_NO_HOST_PROBE", "1")
+    cfg, _ = _added_by_hand(tmp_path)
+    env = {
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "MEMTOMEM_STM_PROXY__CONFIG_PATH": str(cfg),
+        "MEMTOMEM_STM_SURFACING__ENABLED": "false",
+    }
+
+    async with _session("memtomem_stm.demo_server", tmp_path, env) as client:
+        direct = (await client.call_tool("demo_issue_thread", {})).content[0].text
+    async with _session("memtomem_stm", tmp_path, env) as client:
+        proxied = await client.call_tool("threads__demo_issue_thread", {})
+
+    assert not proxied.is_error and len(proxied.content) == 1
+    assert proxied.content[0].text == direct
+    for relative in ("README.md", "docs/getting-started.md"):
+        flat = " ".join((ROOT / relative).read_text(encoding="utf-8").split())
+        assert "under those defaults STM does not compress it" in flat, relative
 
 
 def test_import_preview_then_verify_and_undo(tmp_path, monkeypatch):

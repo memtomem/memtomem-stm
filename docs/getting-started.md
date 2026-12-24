@@ -47,6 +47,13 @@ shows where a memory goes, not how one is found: to surface your own, see
 [Surfacing](surfacing.md#ltm-connection).
 The temporary proxy and its local stores are discarded at exit.
 
+The trial reads the thread under selective compression with a configured budget
+of 2,000 characters, and prints those settings before the counts. A server you
+add gets `auto` compression with a configured budget of 16,000 characters
+unless your config sets another. The bundled thread fits that budget, so
+under those defaults STM does not compress it;
+[Compression](compression.md) describes the other strategies.
+
 To use your own server, run `mms add --import` from the project you use in
 Claude Code or Codex. Choose one server, check its proposed tool prefix and
 save the import. Keep the direct registration while trying the proxy. Register
