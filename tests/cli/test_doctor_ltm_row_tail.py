@@ -1,9 +1,9 @@
 """How ``mms doctor``'s ``ltm server`` WARN ends.
 
 One failed ping of the daemon for the settings doctor resolved does not show
-that memory surfacing is off: a hook asks for a daemon when it finds none, and
-a hook or client started with other ``MEMTOMEM_STM_*`` settings has a daemon
-of its own. That one case says so. Every other cause keeps the plain
+that memory surfacing is off: by default a hook asks for a daemon when it
+finds none, and a hook or client started with other ``MEMTOMEM_STM_*``
+settings may use a daemon of its own. That one case says so. Every other cause keeps the plain
 statement that LTM-dependent features are disabled.
 
 Each status below is what the real probe returns for a scripted daemon reply,
@@ -30,10 +30,10 @@ _DISABLED = (
 )
 _NOT_REACHED = (
     "doctor reached no daemon for the settings it resolved during this probe, which alone does "
-    "not show that memory surfacing is off: a hook asks for a daemon to be started when it finds "
-    "none, and a hook or client started with other MEMTOMEM_STM_* settings may use a different "
-    "daemon, which the next-step command can show when it shares this data directory; the proxy "
-    "core is unaffected"
+    "not show that memory surfacing is off: by default a hook asks for a daemon to be started "
+    "when it finds none, and a hook or client started with other MEMTOMEM_STM_* settings may "
+    "use a different daemon, which the next-step command can show when it shares this data "
+    "directory; the proxy core is unaffected"
 )
 
 
@@ -117,7 +117,8 @@ def test_a_missing_ltm_command_keeps_the_plain_statement(monkeypatch, tmp_path):
     assert row["detail"] == f"{ltm['error']} — {_DISABLED}"
 
 
-@pytest.mark.parametrize("state", ["cold", "degraded", "not-a-state"])
+# The three states a daemon reports besides "warm", and one it does not define.
+@pytest.mark.parametrize("state", ["cold", "warming", "down", "not-a-state"])
 def test_a_daemon_that_answers_without_a_warm_ltm_keeps_the_plain_statement(
     monkeypatch, tmp_path, state
 ):
@@ -151,8 +152,12 @@ def test_surfacing_disabled_keeps_the_plain_statement(monkeypatch, tmp_path):
 
 
 def test_the_direct_route_keeps_the_plain_statement(monkeypatch, tmp_path):
-    ltm = {"route": "stdio", "connected": False, "error": "memtomem-server not on PATH"}
+    """The status ``mms health``'s direct probe builds for a command that is not on PATH."""
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy_mod.shutil, "which", lambda *_a, **_k: None)
+        ltm = proxy_mod._ltm_mcp_status(STMConfig().surfacing, 1.0)
+    assert ltm["route"] == "direct" and ltm["error"]
 
     row = _row(monkeypatch, tmp_path, ltm)
 
-    assert row["detail"] == f"memtomem-server not on PATH — {_DISABLED}"
+    assert row["detail"] == f"{ltm['error']} — {_DISABLED}"

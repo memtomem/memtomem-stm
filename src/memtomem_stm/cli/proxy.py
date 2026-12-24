@@ -12021,10 +12021,10 @@ _LTM_FEATURES_DISABLED = (
 )
 _LTM_DAEMON_NOT_REACHED = (
     "doctor reached no daemon for the settings it resolved during this probe, which alone does "
-    "not show that memory surfacing is off: a hook asks for a daemon to be started when it finds "
-    "none, and a hook or client started with other MEMTOMEM_STM_* settings may use a different "
-    "daemon, which the next-step command can show when it shares this data directory; the proxy "
-    "core is unaffected"
+    "not show that memory surfacing is off: by default a hook asks for a daemon to be started "
+    "when it finds none, and a hook or client started with other MEMTOMEM_STM_* settings may "
+    "use a different daemon, which the next-step command can show when it shares this data "
+    "directory; the proxy core is unaffected"
 )
 
 
@@ -14643,9 +14643,10 @@ def doctor(
                     )
                 # One failed ping of the daemon for the settings doctor
                 # resolved is not "surfacing is off": a hook asks for a daemon
-                # when it finds none (``daemon.client.surface``), and a hook or
-                # client started with other ``MEMTOMEM_STM_*`` settings has a
-                # different fingerprint and so a daemon of its own. Every
+                # when it finds none unless ``hook.auto_spawn`` is off, and a
+                # hook or client started with other ``MEMTOMEM_STM_*`` settings
+                # may have a different fingerprint and so a daemon of its own
+                # (not every setting is part of the fingerprint). Every
                 # other cause here — surfacing disabled, no LTM command, an
                 # unusable key, a daemon that answers without a warm LTM, the
                 # direct route — keeps the plain statement.
