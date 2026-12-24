@@ -129,7 +129,7 @@ changes inline only. See the deprecation policy in
   `Analysed the last <N>h; a larger --since-hours widens the window.` before
   its last line, which is still `No recommendations.` `mms status --json` and
   `mms tune --json` are unchanged; in `mms doctor --json` the same check's
-  `detail` carries the new text, with the document's shape as before.
+  `detail` carries the new text, with the document's shape as before (#1851).
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
