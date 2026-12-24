@@ -18,9 +18,9 @@ changes inline only. See the deprecation policy in
 - **Restart your MCP hosts. A daemon that 0.8.3 or earlier started is no
   longer reached.** With the default hook settings the next eligible hook
   call has a new one started and gets no memories itself; with
-  `hook.auto_spawn=false`, start one with `mms daemon start` under the
-  settings the hook runs with (on macOS and Linux, `--hook-command claude`
-  takes them from the installed Claude Code hook). An old daemon
+  `hook.auto_spawn=false`, start one with `mms daemon start` in the
+  environment the hook runs in (on macOS and Linux, `--hook-command claude`
+  applies the installed Claude Code hook's options on top). An old daemon
   whose `daemon.idle_timeout_seconds` is `0` or `inf` never exits by itself:
   stop it as the [Upgrading runbook](docs/guides/operations.md#upgrading)
   describes (#1820).
@@ -30,6 +30,12 @@ changes inline only. See the deprecation policy in
 - **The `langchain` extra needs `langgraph-sdk>=0.4.16` and
   `langsmith>=0.16.11`.** An environment that pins either lower no longer
   resolves with the extra (#1837).
+- **`extract_fields` writes `"..."`, not `""`, for a top-level string value it
+  leaves out of an object,** including the objects `auto` sends to it. The
+  markers take part of the budget, so a neighbouring value or a trailing key
+  can be shortened or dropped where it fit before. An object that fits the
+  budget as one-line JSON is now returned whole. The response cache is
+  emptied once, on its first successful open after the upgrade (#1855, #1860).
 - **Probe errors, and what setup commands report under `--json`, show
   `<REDACTED>` in more places:** for a configured URL's credentials or the
   whole URL (#1841), and for its query, fragment and parameter values of four
@@ -42,6 +48,18 @@ changes inline only. See the deprecation policy in
 - **`mms doctor` and `mms health` name a missing stdio LTM command on the
   shared-daemon route** when no daemon answers; `--json` gains
   `ltm_command_missing` there (#1828).
+- **`mms doctor` no longer says LTM-dependent features are disabled when all it
+  found is that no daemon answers** for the settings it resolved; it points to
+  `mms daemon status` (#1853).
+- **`mms doctor` finds STM registered as `mms`,** and when a host lookup gives
+  no answer and no registration is found, it says the registration could not be
+  determined instead of advising `mms register`. Each lookup may now run for
+  `--timeout` seconds, at least 5 (#1850).
+- **A passing `description budget` row in `mms doctor` is one short verdict,**
+  in the `--json` `detail` too (#1852).
+- **The tuning hints of `mms status` and `mms doctor` name the window a
+  preview reads,** and so does a text-mode `mms tune` that finds nothing to
+  recommend and skipped nothing (#1851).
 - **`mms stats` prints what surfacing added to MCP calls and cache hits, and
   counts trimmed hook and MCP calls under `--all-time`.** The metrics DB gains
   columns, tables and triggers the next time the MCP server, `mms tune` or
@@ -184,6 +202,19 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- `mms doctor` prints a short `description budget` row when there is nothing
+  to change. Each passing row repeated the cap arithmetic, a sentence on which
+  level binds and a three-sentence scope note — about 700 characters per
+  upstream — which buried the rows that did warn. **Behavior change**: a PASS
+  detail is now `all N assessed descriptions fit whole (longest L chars); cap
+  C = min(server …, global …[, host …]); as of the next start; exposure
+  filtering and any host-side cut are not measured`. It says "assessed", and
+  names tools hidden by config as not counted; when every discovered tool is
+  hidden it says so instead of `all 0 … (longest 0 chars)`, and with nothing
+  probed it keeps the reason truncation was not assessed. WARN rows keep
+  the full text, whose scope note now says the effective configuration, not
+  the config file. `--json` `detail` changes with the text; ids, labels and
+  statuses do not (#1852).
 - deps: the `langchain` extra requires `langgraph-sdk>=0.4.16` and
   `langsmith>=0.16.11`, the releases in which each stopped depending on
   orjson. orjson's advisories PYSEC-2026-4403 to -4406 have no fixed release,
@@ -198,6 +229,75 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor` no longer concludes that memory surfacing is disabled from one
+  unanswered daemon probe. With the shared-daemon route and no daemon for the
+  settings doctor resolved, the `ltm server` row said LTM-dependent features
+  "are disabled" — also while a hook started with other `MEMTOMEM_STM_*`
+  settings was being served by a daemon of its own. **Behavior change**: in
+  that one case the WARN detail says, where the "are disabled" sentence was
+  and before the route note that follows it, that doctor reached no daemon
+  for the settings it resolved, that this alone does not show surfacing is
+  off, and that `mms daemon status` can show a daemon under other settings in
+  the same data directory. Every other cause (surfacing disabled, a missing
+  LTM command, an unusable discovery key, a daemon that answers without a
+  warm LTM, the direct route) keeps its text, as do the status and the next
+  step (#1853).
+- `mms status`, `mms doctor` and `mms tune` say which window a tuning preview
+  reads. The readiness hint counts the retained MCP calls eligible for tuning,
+  whatever their age, and sent the reader to `mms tune`, which analyses the
+  last 24 hours by default, so the hint could say tools were ready while the
+  command answered only `No recommendations.` **Behavior change**: the `Tuning :` line of
+  `mms status` reads `N tool(s) have 5+ retained samples; mms tune previews
+  the last 24h (a larger --since-hours widens it)` (with backticks around
+  `mms tune`) in place of `ready for N tool(s); run mms tune to preview
+  recommendations`; doctor's `compression tuning` detail carries the same
+  clause; and a text-mode `mms tune` that finds nothing to recommend, skipped
+  nothing and was given a positive, finite window prints
+  `Analysed the last <N>h; a larger --since-hours widens the window.` before
+  its last line, which is still `No recommendations.` `mms status --json` and
+  `mms tune --json` are unchanged; in `mms doctor --json` the same check's
+  `detail` carries the new text, with the document's shape as before (#1851).
+- `mms doctor` finds STM registered under the name `mms`, and no longer reads
+  a slow host lookup as a missing registration. The `host registration` row
+  asked Codex and Claude Code for `memtomem-stm` only, so a registration under
+  the shorter name that `mms add` and the CLI reference suggest was reported
+  as not detected, with `mms register` as the next step — which adds a second
+  entry. `claude mcp get` also starts a registered server before it answers,
+  and a gateway that took 5 seconds or more to start ran out the lookup's
+  wait and read as unregistered. **Behavior change**: when no registration
+  is found under `memtomem-stm`, the row looks for `mms`, in `.mcp.json` and
+  on the hosts that answered the first lookup, and passes with
+  `(a server named 'mms')` after the host; each lookup may run for
+  `--timeout` seconds (at least 5); when no registration is found and a
+  lookup timed out or could not be run, the WARN says the registration could
+  not be determined and names that lookup as the next step, not
+  `mms register`; the not-detected detail names both names; and a
+  `.mcp.json` key whose entry is not an object no longer counts (#1850).
+- `extract_fields` marks a string value it leaves out of an object. Such a
+  value was written as `""`, the same as a value that is empty in the source;
+  it is now `"..."`, the notation a shortened value already ends with. A string
+  whose JSON form is no longer than the marker's is kept as it is, so a
+  top-level `""` is always a value the source had. A top-level number over 80
+  characters long that is left out is marked the same way. This reaches every
+  object `auto` sends to `extract_fields` and every tool configured with it.
+  **Behavior change**: each marker takes 3 characters of the budget, and the
+  content given up for them is not bounded by that. At a budget where a sibling
+  value fit exactly, that sibling can become the shortened one; an object whose
+  keys-only form fit by fewer characters than its markers need drops trailing
+  keys into the `_truncated` marker, or comes back as `{}` when that marker
+  does not fit either. A short string kept as it is takes its own length too,
+  with the same effect. When a result ends up below the retention floor this
+  way and the response is longer than one chunk, STM first tries to deliver a
+  first chunk with a `stm_proxy_read_more` key instead of the compressed JSON;
+  if that fails, the response can be cut without a key. The marker covers
+  top-level values only: a nested object that is shortened can still lose
+  trailing keys with no mark, and a source value that is literally `"..."`
+  reads the same as a marked one. An object that fits the budget as one-line
+  JSON is now returned whole; before, one whose container placeholders (`"[1
+  items]"` for `[0]`) are longer than the containers could lose keys, or come
+  back as `{}`, at a budget it fit. The response-cache key schema moves to v13,
+  so the cache is emptied once on its first successful open after the upgrade;
+  without that a hit could still return the old `""` (#1855, #1860).
 - The next open by the MCP server, `mms tune` or `mms hook` after the schema
   stamp is cleared repairs a metrics rollup trigger whose stored SQL is not
   valid UTF-8, which only an edit from outside STM can cause. Before,

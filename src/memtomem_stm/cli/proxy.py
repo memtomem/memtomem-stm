@@ -1255,6 +1255,28 @@ def _check_registration_policy_before_write(
         ) from exc
 
 
+# The shorter name `mms add` and docs/cli.md suggest registering STM under.
+# Registration commands still write "memtomem-stm"; doctor looks for both.
+_REGISTRATION_ALIAS = "mms"
+
+
+def _host_knows_server(
+    run: Callable[..., subprocess.CompletedProcess[str]], argv: list[str], timeout: int
+) -> bool | None:
+    """Whether a host CLI's ``mcp get`` knows a server name; ``None`` if it gave no answer.
+
+    Doctor's lookup. Unlike :func:`_check_already_registered`, whose callers
+    read ``False`` as "safe to add", it keeps "no answer" apart from "not
+    registered": a lookup that timed out or could not be run says nothing
+    about the registration, and ``claude mcp get`` starts a registered server
+    before it answers, so a slow start is one way to time out.
+    """
+    try:
+        return run(argv, timeout=timeout).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
 def _check_already_registered(name: str = "memtomem-stm") -> bool:
     """Return True if Claude Code has *name* registered as an MCP server.
 
@@ -3202,6 +3224,18 @@ def _origin_cell(cfg: Any) -> str:
     return source["kind"] + ("*" if _origin_fully_pruned(origin) else "")
 
 
+# `mms tune` analyses this many hours unless --since-hours says otherwise. The
+# readiness hints in `mms status` and `mms doctor` count the retained MCP calls
+# the tuner can use, whatever their age, so they name this window: a tool can
+# be ready there and have nothing to analyse here.
+_TUNE_DEFAULT_SINCE_HOURS = 24.0
+
+
+def _tune_window_clause() -> str:
+    """What the readiness hints say about the window ``mms tune`` reads by default."""
+    return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (a larger --since-hours widens it)"
+
+
 def _tuning_readiness(data: dict[str, Any]) -> dict[str, Any]:
     """Read-only signal that enough per-tool samples exist for ``mms tune``.
 
@@ -3324,8 +3358,8 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
         click.echo(f"Servers: {len(servers)}{pruned_suffix}{file_note}")
     if tuning["ready"]:
         click.echo(
-            f"Tuning : ready for {len(tuning['tools'])} tool(s); "
-            "run `mms tune` to preview recommendations"
+            f"Tuning : {len(tuning['tools'])} tool(s) have "
+            f"{tuning['sample_threshold']}+ retained samples; {_tune_window_clause()}"
         )
     click.echo("")
     display_count = effective_count if effective_count is not None else len(servers)
@@ -9350,7 +9384,7 @@ def _apply_tune_changes(data: dict[str, Any], selected: list[_TuneChange]) -> No
     "--since-hours",
     "since_hours",
     type=float,
-    default=24.0,
+    default=_TUNE_DEFAULT_SINCE_HOURS,
     show_default=True,
     help="Analysis window over the metrics/feedback stores.",
 )
@@ -9557,6 +9591,14 @@ def tune(
     if not changes:
         for entry in skipped:
             click.echo(f"{_warn('Skipped:')} {_disp(entry)}")
+        # Say what was looked at: the readiness hints count retained calls of
+        # any age, so "nothing" here can mean "nothing in this window". Not after
+        # a skipped recommendation, which a wider window does not fix, and not
+        # for a value that is no elapsed time.
+        if not skipped and math.isfinite(since_hours) and since_hours > 0:
+            click.echo(
+                f"Analysed the last {since_hours:g}h; a larger --since-hours widens the window."
+            )
         click.echo("No recommendations.")
         return
 
@@ -12044,6 +12086,19 @@ def _names_hook_command(surfacing_status: Mapping[str, Any]) -> bool:
 
 _DISCOVERY_KEY_ERROR = _discovery_key_error()
 
+# How doctor's ``ltm server`` WARN ends. The first is for every cause but one;
+# the second for a daemon route whose daemon did not answer this probe.
+_LTM_FEATURES_DISABLED = (
+    "only LTM-dependent features (memory surfacing) are disabled; the proxy core is unaffected"
+)
+_LTM_DAEMON_NOT_REACHED = (
+    "doctor reached no daemon for the settings it resolved during this probe, which alone does "
+    "not show that memory surfacing is off: by default a hook asks for a daemon to be started "
+    "when it finds none, and a hook or client started with other MEMTOMEM_STM_* settings may "
+    "use a different daemon, which the next-step command can show when it shares this data "
+    "directory; the proxy core is unaffected"
+)
+
 
 def _ltm_daemon_status(
     config: Any,
@@ -14486,15 +14541,60 @@ def doctor(
 
             # Downstream host registration: config + healthy upstreams are
             # insufficient if no MCP client launches this gateway.
+            #
+            # A host is asked for the canonical name first and, when nothing
+            # answers to it anywhere, for the alias that `mms add` and
+            # docs/cli.md suggest for shorter composed tool names: advising
+            # `mms register` to someone registered that way would add a second
+            # entry. An alias hit is a name match, not proof of what the entry
+            # launches, and the detail says so.
+            #
+            # `claude mcp get` starts a registered server before it answers,
+            # and that server is this gateway connecting to the upstreams
+            # probed above — so each lookup gets the same per-connection
+            # timeout. One that still gives no answer (timed out, or could not
+            # be run) leaves the registration undetermined, and the row says
+            # that instead of advising `mms register`.
+            lookup_timeout = max(5, int(timeout))
+            host_clis = [
+                (label, cli, run)
+                for label, cli, run in (
+                    ("Codex", "codex", _run_codex_mcp),
+                    ("Claude Code", "claude", _run_claude_mcp),
+                )
+                if shutil.which(cli)
+            ]
             registered_with: list[str] = []
-            if shutil.which("codex") and _codex_registered():
-                registered_with.append("Codex")
-            if shutil.which("claude") and _check_already_registered():
-                registered_with.append("Claude Code")
+            unanswered: list[str] = []
+            silent_hosts: set[str] = set()
+
+            def _ask_hosts(name: str, note: str) -> None:
+                for label, cli, run in host_clis:
+                    if label in silent_hosts:
+                        continue
+                    argv = [cli, "mcp", "get", name]
+                    known = _host_knows_server(run, argv, lookup_timeout)
+                    if known:
+                        registered_with.append(label + note)
+                    elif known is None:
+                        # Not asked again: the next name would wait as long.
+                        silent_hosts.add(label)
+                        unanswered.append(" ".join(argv))
+
             project_mcp = _read_json_safely(Path.cwd() / ".mcp.json") or {}
             project_servers = project_mcp.get("mcpServers") or {}
-            if isinstance(project_servers, dict) and "memtomem-stm" in project_servers:
+            if not isinstance(project_servers, dict):
+                project_servers = {}
+            _ask_hosts("memtomem-stm", "")
+            # A key with no entry behind it is not a registration, under
+            # either name.
+            if isinstance(project_servers.get("memtomem-stm"), dict):
                 registered_with.append("project .mcp.json")
+            if not registered_with:
+                alias_note = f" (a server named '{_REGISTRATION_ALIAS}')"
+                _ask_hosts(_REGISTRATION_ALIAS, alias_note)
+                if isinstance(project_servers.get(_REGISTRATION_ALIAS), dict):
+                    registered_with.append("project .mcp.json" + alias_note)
             if registered_with:
                 check(
                     "host_registration",
@@ -14502,12 +14602,29 @@ def doctor(
                     "PASS",
                     ", ".join(registered_with),
                 )
+            elif unanswered:
+                check(
+                    "host_registration",
+                    "host registration",
+                    "WARN",
+                    "could not be determined: no answer from "
+                    + ", ".join(f"`{command}`" for command in unanswered)
+                    + f" (it timed out after {lookup_timeout}s or could not be run)"
+                    + (
+                        "; `claude mcp get` starts a registered server before it answers, "
+                        "so a slow start can run out the wait"
+                        if any(command.startswith("claude ") for command in unanswered)
+                        else ""
+                    ),
+                    unanswered[0],
+                )
             else:
                 check(
                     "host_registration",
                     "host registration",
                     "WARN",
-                    "not detected in Codex, Claude Code, or .mcp.json",
+                    "not detected in Codex, Claude Code, or .mcp.json under the name "
+                    f"'memtomem-stm' or '{_REGISTRATION_ALIAS}'",
                     f"mms register --client auto {cfg_arg}",
                 )
 
@@ -14545,7 +14662,7 @@ def doctor(
                     "compression tuning",
                     "PASS",
                     f"{len(ready_tools)} tool(s) have at least "
-                    f"{tuning['sample_threshold']} samples",
+                    f"{tuning['sample_threshold']} retained samples; {_tune_window_clause()}",
                     f"mms tune {cfg_arg}",
                 )
             elif tuning["available"]:
@@ -14671,12 +14788,31 @@ def doctor(
                         "export MEMTOMEM_STM_SURFACING__LTM_MCP_COMMAND=<memtomem-server>"
                         "  # see docs/surfacing.md"
                     )
+                # One failed ping of the daemon for the settings doctor
+                # resolved is not "surfacing is off": a hook asks for a daemon
+                # when it finds none unless ``hook.auto_spawn`` is off, and a
+                # hook or client started with other ``MEMTOMEM_STM_*`` settings
+                # may have a different fingerprint and so a daemon of its own
+                # (not every setting is part of the fingerprint). Every
+                # other cause here — surfacing disabled, no LTM command, an
+                # unusable key, a daemon that answers without a warm LTM, the
+                # direct route — keeps the plain statement.
+                daemon_not_reached = (
+                    isinstance(ltm, dict)
+                    and ltm.get("route") == "daemon"
+                    and ltm.get("daemon_reachable") is False
+                    and ltm.get("skipped") != "surfacing_disabled"
+                    and not ltm.get("ltm_command_missing")
+                    and not ltm.get("discovery_key_unusable")
+                )
+                consequence = (
+                    _LTM_DAEMON_NOT_REACHED if daemon_not_reached else _LTM_FEATURES_DISABLED
+                )
                 check(
                     "ltm",
                     "ltm server",
                     "WARN",
-                    f"{cause} — only LTM-dependent features (memory surfacing) are "
-                    f"disabled; the proxy core is unaffected{view_suffix}",
+                    f"{cause} — {consequence}{view_suffix}",
                     ltm_advice,
                 )
 

@@ -1965,20 +1965,34 @@ class FieldExtractCompressor:
         literal = json.dumps(value, ensure_ascii=False)
         return value if len(literal) <= budget else ""
 
+    # What a top-level value reads as when the budget has no room for it. A
+    # shortened string already ends with it, so a left-out one reads the same way
+    # and not as ``""``, which is also what an empty source value looks like.
+    _LEFT_OUT = "..."
+
     @staticmethod
     def _stub_value(value: object) -> object:
-        """Smallest placeholder that keeps a key visible: a shape stub for a
-        container, an empty string for a string, the value itself for a small
-        scalar."""
+        """Placeholder that keeps a key visible when its value is left out: a
+        shape stub for a container, ``"..."`` for a string or an oversized
+        scalar, the value itself for a small scalar.
+
+        A string whose JSON form is no longer than the marker's is its own stub:
+        showing it costs no more than marking it. That includes the empty
+        string, so a top-level ``""`` is always a value the source had. The
+        comparison is on the serialized form because that is what the budget
+        counts (two newlines serialize to six characters).
+
+        The marker says only that a value was left out. A source value that is
+        literally ``"..."`` looks the same."""
         if isinstance(value, dict):
             return f"{{{len(value)} keys}}" if value else {}
         if isinstance(value, list):
             return f"[{len(value)} items]" if value else []
+        marker = FieldExtractCompressor._LEFT_OUT
+        size = len(json.dumps(value, ensure_ascii=False))
         if isinstance(value, str):
-            return ""
-        if len(json.dumps(value, ensure_ascii=False)) > 80:
-            return ""
-        return value  # int / float / bool / None
+            return value if size <= len(json.dumps(marker)) else marker
+        return marker if size > 80 else value  # int / float / bool / None
 
     @staticmethod
     def _scalar_pool(obj: object) -> list:
@@ -2033,10 +2047,14 @@ class FieldExtractCompressor:
 
         Mirrors ``_fit_monotone``'s discipline — a growing FULL prefix plus ONE
         partial boundary — but the tail is STUBS, not a marker, so no top-level
-        key vanishes (FieldExtract's "preserve key structure" contract). Each key's
+        key vanishes (FieldExtract's "preserve key structure" contract). A string
+        left as its stub reads ``"..."`` unless it is short enough to be its own
+        stub (see ``_stub_value``). Each key's
         value is filled by ``_fit_monotone`` (sibling-preserving + monotone). Keys
-        are prioritized oversized-scalar-LAST so a huge value cannot crowd out
-        short, high-value siblings; otherwise document order. Only ONE key is ever
+        are prioritized short scalars first, then containers, then oversized
+        scalars, so a huge value cannot crowd out short, high-value siblings;
+        scalars go smallest first within their group and containers in document
+        order. Only ONE key is ever
         partial, so a growing budget never displaces another key — the source of
         the old per-key greedy's non-monotonicity. Output keeps the ORIGINAL key
         order; only the fill *priority* is reordered.
@@ -2125,8 +2143,9 @@ class FieldExtractCompressor:
         length monotonic in the soft budget, so the search fills ``max_chars``
         instead of landing on a collapse cliff.
 
-        Top-level dict: first lay down a *skeleton* — every key with a minimal
-        stub value — so no top-level key vanishes while the budget allows it
+        Top-level dict: when the whole object fits it is returned as it is.
+        Otherwise lay down a *skeleton* — every key with a placeholder value
+        (``_stub_value``) — so no top-level key vanishes while the skeleton fits
         (FieldExtract's "preserve key structure" contract). When the skeleton
         fits, ``_enrich_dict_monotone`` fills the budget MONOTONICALLY: a growing
         FULL-value prefix (oversized scalars ranked last so short, high-value
@@ -2142,6 +2161,12 @@ class FieldExtractCompressor:
             return json.dumps(obj, ensure_ascii=False)
 
         if isinstance(data, dict) and data:
+            # A shape stub can be LONGER than the container it stands for
+            # (``"[1 items]"`` for ``[0]``), so the skeleton can overflow a budget
+            # the whole object fits. Nothing needs leaving out then.
+            whole = dump(data)
+            if len(whole) <= max_chars:
+                return whole
             items = list(data.items())
             skeleton = {k: self._stub_value(v) for k, v in items}
             if len(dump(skeleton)) <= max_chars:

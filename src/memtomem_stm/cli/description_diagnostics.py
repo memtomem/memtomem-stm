@@ -26,13 +26,18 @@ from memtomem_stm.proxy.tool_metadata import (
 
 DoctorCheck = tuple[str, str, str, str, str | None]
 
+# Ends a WARN detail, where the reader has advice to weigh. A PASS detail
+# carries ``_PASS_SCOPE`` instead: one clause, so the rows that need attention
+# are not buried under a paragraph repeated once per upstream.
 _SCOPE = (
-    "Computed from the config file as the proxy would advertise it at its next start; a "
-    "running proxy keeps the per-server budget it connected with until then. The host cap "
+    "Computed from the effective configuration as the proxy would advertise it at its next "
+    "start; a running proxy keeps the per-server budget it connected with until then. The host cap "
     "is operator-supplied, not measured; when unset, host-only cuts may lose the recovery "
     "hint (#1014). Counts cover the tools this upstream reported, minus any hidden by config; "
     "exposure filtering — profiles, the tool-name budget, collisions — can withhold more."
 )
+
+_PASS_SCOPE = "as of the next start; exposure filtering and any host-side cut are not measured"
 
 
 def _level(cap: int, stated: bool) -> str:
@@ -140,7 +145,9 @@ def description_budget_doctor_checks(
     convention suffix, is a WARN. Which level binds is reported either way: it
     is not itself a fault -- a deliberately lower per-server cap is a valid
     choice -- but it decides where an edit has to land, and getting that wrong
-    is the silent failure this check exists for.
+    is the silent failure this check exists for. A WARN spells it out and ends
+    with the scope note; a PASS is its verdict (or why truncation was not
+    assessed), the ``min(...)`` levels and one clause of scope.
     """
     checks: list[DoctorCheck] = []
     global_cap = config.max_description_chars
@@ -164,6 +171,7 @@ def description_budget_doctor_checks(
         recovery_dropped = 0
         dropped: list[str] = []  # suffixes dropped, one entry per tool
         assessed = 0
+        hidden = 0
         longest = 0
 
         for tool, chars in rows:
@@ -173,6 +181,7 @@ def description_budget_doctor_checks(
                 # no budget. Other exposure rules are NOT applied here -- see
                 # the scope note, which is why the counts below are worded as
                 # discovered rather than advertised.
+                hidden += 1
                 continue
             assessed += 1
             longest = max(longest, chars)
@@ -214,7 +223,7 @@ def description_budget_doctor_checks(
             dropped.append(server_budget.suffix)
             needs.append(server_budget.cap_to_fit(0))
 
-        parts = [
+        cap_levels = (
             f"cap {server_budget.cap} = min("
             f"server {_level(server_cap, server_stated)}, "
             f"global {_level(global_cap, global_stated)}"
@@ -223,7 +232,10 @@ def description_budget_doctor_checks(
                 if config.host_description_cap is not None
                 else ""
             )
-            + f") — {_binding_clause(server_budget)}",
+            + ")"
+        )
+        parts = [
+            f"{cap_levels} — {_binding_clause(server_budget)}",
             f"{server_budget.total} chars for text after the '{PROXIED_PREFIX}' prefix",
         ]
         if server_budget.suffix_fits:
@@ -270,11 +282,28 @@ def description_budget_doctor_checks(
                 f"a cap of {max(needs)} would carry every discovered description and its hint whole"
             )
 
-        detail = "; ".join(parts) + ". " + _SCOPE
         if needs:
+            detail = "; ".join(parts) + ". " + _SCOPE
             action: str | None = _next_action(server_budget, name, max(needs), path_hint)
             status = "WARN"
         else:
+            # Nothing to act on, so the verdict, the levels and one clause of
+            # scope. "Assessed", not "discovered": hidden tools are not in the
+            # count, and the note that said so is on WARN rows only.
+            if not rows:
+                verdict = (
+                    f"{cap_levels}; per-tool truncation was not assessed "
+                    f"({_unmeasured_reason(probe, name)})"
+                )
+            elif not assessed:
+                verdict = f"all {hidden} discovered tools are hidden by configuration; {cap_levels}"
+            else:
+                skipped = f", {hidden} hidden by config not counted" if hidden else ""
+                verdict = (
+                    f"all {assessed} assessed descriptions fit whole "
+                    f"(longest {longest} chars{skipped}); {cap_levels}"
+                )
+            detail = f"{verdict}; {_PASS_SCOPE}"
             action = None
             status = "PASS"
         checks.append(
