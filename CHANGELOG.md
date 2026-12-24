@@ -115,6 +115,19 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms doctor` finds STM registered under the name `mms`, and no longer reads
+  a slow host lookup as a missing registration. The `host registration` row
+  asked Codex and Claude Code for `memtomem-stm` only, so a registration under
+  the shorter name that `mms add` and the CLI reference suggest was reported
+  as not detected, with `mms register` as the next step — which adds a second
+  entry. `claude mcp get` also starts a registered server before it answers,
+  and a gateway that took 5 seconds or more to start ran out the lookup's
+  wait and read as unregistered. **Behavior change**: when nothing answers to
+  `memtomem-stm`, the row asks for `mms` and passes with
+  `(a server named 'mms')` after the host; the lookups wait as long as
+  `--timeout` (at least 5 seconds); a lookup that still gets no answer is a
+  WARN naming the command to run by hand, not `mms register`; and the
+  not-detected detail now names both names.
 - Clearing the schema stamp repairs a metrics rollup trigger whose stored SQL is
   not valid UTF-8, which only an edit from outside STM can cause. Before,
   `mms stats --all-time` could not read the totals of such a DB, and once the
