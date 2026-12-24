@@ -151,7 +151,7 @@ changes inline only. See the deprecation policy in
 - The same errors also replace the query and fragment of a configured URL, and
   the values of their parameters, when these have four or more characters.
   **Behavior change**: they show as `<REDACTED>`, including where an ordinary
-  parameter value appears elsewhere in the error.
+  parameter value appears elsewhere in the error (#1843).
 - A memory block rendered again after a failed surfacing-event write lists
   only the memories the first render delivered. The second render leaves the
   rating lines out, and under a tight `max_injection_chars` the room that
