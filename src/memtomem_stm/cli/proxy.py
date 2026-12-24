@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 from memtomem_stm.cli._defaults import (
     _CONFIG_PATH_ENV,
     DEFAULT_PROXY_CONFIG,
+    DEMO_CLIENT_PROMPT,
+    DEMO_TOOL_OVERRIDES,
     resolve_cli_config_path,
 )
 
@@ -8391,6 +8393,10 @@ def init(
             # Started by the proxy in the user's project, like the server itself.
             "args": safe_module_argv("memtomem_stm.demo_server")[1:],
             "compression": "auto",
+            # The settings ``mms try`` reads the bundled thread under, so the
+            # client sees the read the trial showed. A copy, so that nothing
+            # editing this draft reaches the constant the trial reads.
+            "tool_overrides": copy.deepcopy(DEMO_TOOL_OVERRIDES),
             "cache": True,
         }
         click.echo(f"{_ok('Using bundled read-only demo server.')} No network access required.")
@@ -8526,10 +8532,13 @@ def init(
                 # ``setdefault`` preserves any operator-explicit value the
                 # import flow already produced (an upstream MCP config could
                 # in principle carry these keys). No generated entry states a
-                # ``max_result_chars`` of its own any more (#1040), so the
-                # preset's per-server token budget is the only budget in the
-                # saved entry — and it would outrank a char one anyway via
-                # ``ProxyManager._resolve_tool_config`` precedence (PR #274).
+                # server-level ``max_result_chars`` any more (#1040), so the
+                # preset's per-server token budget is the only server budget
+                # in the saved entry — and it would outrank a char one anyway
+                # via ``ProxyManager._resolve_tool_config`` precedence
+                # (PR #274). The demo entry's tool override does state one, for
+                # the bundled thread alone, and a per-tool char budget holds
+                # against this token budget (``effective_max_result_chars``).
                 entry.setdefault(key, value)
 
     # Before validation too: its failure lines say the config is being saved.
@@ -8641,6 +8650,14 @@ def init(
         replace_registration=replace_registration,
         answered_choice=early_choice,
     )
+    if demo:
+        # A condition, not a report: a registration that was kept can name
+        # another config, and ``skip`` registers nothing.
+        click.echo("")
+        click.echo(
+            "Once your client runs memtomem-stm with this config and has been restarted, ask it:"
+        )
+        click.echo(f"  {DEMO_CLIENT_PROMPT}")
 
     # Post-registration prune of source-client originals, opt-in only.
     # * ``--prune-originals`` → unconditional prune (scripted path).

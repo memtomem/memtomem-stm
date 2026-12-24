@@ -218,6 +218,7 @@ def try_command() -> None:
     click.echo(" ".join(evidence))
     click.echo("In a separate run, STM added this bundled example memory to the issue response:")
     click.echo(memory)
+    click.echo("New setup? See this in your client: mms init --demo --client auto")
     click.echo("Try your own MCP: mms add --import")
     click.echo(
         f"Defaults for a server you add: {default_strategy} compression with a configured "
