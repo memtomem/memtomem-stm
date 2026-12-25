@@ -8082,6 +8082,114 @@ class TestAddFromClients:
         ) in result.output
         assert config.read_bytes() == before
 
+    @pytest.mark.parametrize(
+        ("label", "argv"),
+        [
+            ("NAME", ["mysrv"]),
+            ("--prefix", ["--prefix", "fs"]),
+            ("--command", ["--command", "uvx"]),
+            ("--args", ["--args", "mcp-server-fetch"]),
+            ("--url", ["--url", "https://host/mcp"]),
+            ("--env", ["--env", "A=b"]),
+            ("--header", ["--header", "A=b"]),
+            # An empty value is still an input the import does not read.
+            ("NAME", [""]),
+            ("--prefix", ["--prefix", ""]),
+            ("--prefix", ["--prefix="]),
+            ("--command", ["--command", ""]),
+            ("--args", ["--args", ""]),
+            ("--url", ["--url", ""]),
+            ("--env", ["--env", ""]),
+            ("--header", ["--header", ""]),
+        ],
+    )
+    def test_rejects_a_single_server_input_whatever_its_value(
+        self, runner, config, monkeypatch, label, argv
+    ):
+        """The import reads none of the single-server inputs, so the guard asks
+        whether one was passed, not what it holds (#1865)."""
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(cli, ["add", *argv, "--import", "--all", *_cfg_args(config)])
+
+        assert result.exit_code == 2, result.output
+        assert f"--from-clients cannot be combined with: {label}." in result.output
+        assert config.read_bytes() == before
+
+    def test_rejection_lists_all_ten_inputs_in_one_order(self, runner, config, monkeypatch):
+        """The names come out in one fixed order, whatever order they were typed in."""
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(
+            cli,
+            [
+                "add",
+                "--max-chars",
+                "500",
+                "--header",
+                "A=b",
+                "--compression",
+                "none",
+                "--url",
+                "https://host/mcp",
+                "--env",
+                "A=b",
+                "--transport",
+                "sse",
+                "--args",
+                "mcp-server-fetch",
+                "--command",
+                "uvx",
+                "--prefix",
+                "fs",
+                "mysrv",
+                "--import",
+                "--all",
+                *_cfg_args(config),
+            ],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert (
+            "--from-clients cannot be combined with: NAME, --prefix, --command, --args, "
+            "--url, --env, --header, --transport, --compression, --max-chars."
+        ) in " ".join(result.output.split())
+        assert config.read_bytes() == before
+
+    def test_rejects_two_empty_values_together(self, runner, config, monkeypatch):
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(
+            cli,
+            ["add", "--import", "--all", "--prefix", "", "--command", "", *_cfg_args(config)],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "--from-clients cannot be combined with: --prefix, --command." in result.output
+        assert config.read_bytes() == before
+
+    def test_rejection_names_an_empty_value_next_to_a_non_empty_one(
+        self, runner, config, monkeypatch
+    ):
+        self._seed_config(config, {})
+        self._stub_candidates(monkeypatch, self._one_importable_candidate())
+        before = config.read_bytes()
+
+        result = runner.invoke(
+            cli,
+            ["add", "--import", "--all", "--prefix", "", "--command", "x", *_cfg_args(config)],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "--from-clients cannot be combined with: --prefix, --command." in result.output
+        assert config.read_bytes() == before
+
     def test_help_lists_every_input_the_import_rejects(self, runner):
         result = runner.invoke(cli, ["add", "--help"])
 
