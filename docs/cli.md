@@ -236,7 +236,7 @@ mms register --client skip   # scripted: print manual paste hints, exit
 
 #### Numbers STM cannot write
 
-STM does not write such a number into its own proxy config either, and does not import or prune a client's entry that holds one. The message names the file or entry and the field, not the value; below a key of `env` or `headers`, or an item of `args`, it names nothing.
+STM does not write such a number into its own proxy config either, and does not import or prune a client's entry that holds one. The message names the file or entry and the field, not the value; below `env`, `headers` or `args` it names nothing.
 
 - **Proxy config.** A command that would rewrite `stm_proxy.json` with such a number in it exits 1 and leaves the file as it was: `add`, `remove`, `surfacing`, `tune --apply`, `gateway mode --apply`, `project route --apply`, and `prune` and `eject` when they would record their result there. It stops before it probes a server, changes a client or writes a backup of the config. Correct the field by hand, or `mms remove` the entry that holds it. An `Infinity` or `NaN` that an earlier version wrote counts too. `exposure.health_window_hours` is the one setting that accepts `Infinity`; it still works when read, but use a large number instead if `mms` is to rewrite the file.
 - **Import.** `init` and `add --import` exit 1 and write nothing when a picked entry holds such a number. A copy of the server in another client that holds one does not stop the import.

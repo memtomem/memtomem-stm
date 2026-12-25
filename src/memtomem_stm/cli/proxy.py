@@ -1962,9 +1962,9 @@ _UNWRITABLE_NUMBER = (
 def _unwritable_number(value: object, *within: str) -> str | None:
     """``_UNWRITABLE_NUMBER`` and its field in ``value``, or ``None`` without one (#1887).
 
-    ``within`` names where ``value`` itself sits. Below a key of ``env`` or
-    ``headers``, or an item of ``args``, nothing is named: that is part of what
-    may be a secret. The text is raw; the caller escapes it for the terminal.
+    ``within`` names where ``value`` itself sits. Nothing below ``env``,
+    ``headers`` or ``args`` is named, since a malformed one can hold a secret in
+    a key. The text is raw; the caller escapes it for the terminal.
     """
     found = first_nonfinite_path(value)
     if found is None:
@@ -1972,7 +1972,7 @@ def _unwritable_number(value: object, *within: str) -> str | None:
     parts = (*within, *found)
     for i, part in enumerate(parts):
         if part in ("env", "headers", "args"):
-            parts = parts[: i + 2]
+            parts = parts[: i + 1]
             break
     field = "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts).removeprefix(".")
     return f"{_UNWRITABLE_NUMBER} at {field} (value withheld)"

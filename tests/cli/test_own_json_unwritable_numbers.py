@@ -175,19 +175,20 @@ def test_removing_the_entry_that_holds_the_number_works(sandbox):
 
 @AS_JSON
 @pytest.mark.parametrize(
-    ("block", "value", "field"),
+    ("block", "value"),
     [
-        ("env", {"TOKEN": {"private-canary": NUMBER}}, "env.TOKEN"),
-        ("headers", {"TOKEN": {"private-canary": NUMBER}}, "headers.TOKEN"),
-        ("args", ["--api-key", {"private-canary": NUMBER}], "args[1]"),
+        ("env", {"TOKEN": {"private-canary": NUMBER}}),
+        ("headers", {"private-canary": NUMBER}),
+        ("args", ["--api-key", {"private-canary": NUMBER}]),
+        ("args", {"--api-key=private-canary": NUMBER}),
     ],
 )
-def test_the_field_stops_where_a_secret_can_start(sandbox, block, value, field, as_json):
+def test_the_field_stops_where_a_secret_can_start(sandbox, block, value, as_json):
     servers = {"srv": _upstream(**{block: value})}
     path, before = _config(sandbox, {"upstream_servers": servers})
     args = ["add", "new", "--command", "echo", "--prefix", "nw", "--config", path]
     result = _mms(*args, *(["--json"] if as_json else []))
-    _refused(result, path, before, f"upstream_servers.srv.{field}")
+    _refused(result, path, before, f"upstream_servers.srv.{block}")
     assert "private-canary" not in result.output
 
 
@@ -432,11 +433,11 @@ def test_eject_to_claude_code_does_call_its_cli(sandbox, claude_calls):
 @pytest.mark.parametrize(
     ("entry", "field"),
     [
-        (_upstream(env={"X": NUMBER}), "env.X"),
-        (_upstream(args=["serve", NUMBER]), "args[1]"),
+        (_upstream(env={"X": NUMBER}), "env"),
+        (_upstream(args=["serve", NUMBER]), "args"),
         (
             {"prefix": "s", "transport": "sse", "url": "http://x/", "headers": {"X": NUMBER}},
-            "headers.X",
+            "headers",
         ),
         ({"prefix": "s", "transport": NUMBER, "url": "http://x/"}, "transport"),
     ],
