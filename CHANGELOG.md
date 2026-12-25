@@ -31,6 +31,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Replacing a `memtomem-stm` entry for a remote server in `.mcp.json` now
+  registers STM. `register` and `init` with `--replace-registration` added STM's
+  `command` and `args` beside the entry's `type` and `url`, so the run reported
+  success and the client still reached the old server. **Behavior change**:
+  replacing an entry removes its `url`, `headers`, `headersHelper` and `oauth`,
+  and its `type` unless that is `"stdio"`. `env` is kept only from a stdio entry
+  (no `type`, or `"stdio"`, and a non-empty `command`): no other entry started a
+  process with it. No copy of what is removed is kept, unless `init` imported
+  that entry. An entry already mixed this way is repaired by `mms register
+  --client json --replace-registration`, with `--config` when the proxy config
+  is not the default one (issue #1883).
 - `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
   `--url` when passed empty, as it does when they carry a value. The check read
   the value of these five, so `--prefix ""` or `--prefix=` was not counted.
@@ -61,6 +72,20 @@ changes inline only. See the deprecation policy in
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
   covered. A run that changes nothing in the file is not affected (#1876).
+- `mms init` no longer removes the imported servers' original client entries
+  when registration is skipped. `--client skip --prune-originals` removed
+  them, which could leave the servers out of every client's reach until STM was
+  registered by hand.
+  **Behavior change**: when registration is skipped (`--client skip`,
+  `--mcp skip`, choice 3 at the prompt, or `--json` without a client), `init`
+  leaves every original in place, with or without `--prune-originals`, does not
+  offer to remove them, and prints a note in place of the removal hints. A
+  script that skips here and registers in a later step now removes them itself:
+  once STM is registered with this config, run
+  `mms prune --all --config <path> --dry-run` from the same directory, and if
+  STM itself is not on the list, run it with `--yes` in place of `--dry-run`.
+  The `mms register` command that a skip prints now carries the `--config` of
+  this setup (#1885).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.
@@ -69,7 +94,7 @@ changes inline only. See the deprecation policy in
   reports now say so in place of `infh`; `mms tune --json` gives `since_hours`
   as `null` for it, where it printed `Infinity`, which is not JSON. The
   `stm_admin` report also names a fractional window as given: `0.5` was shown
-  as `0h window` (issue #1862).
+  as `0h window` (#1894, issue #1862).
 
 ## [0.8.5] — 2026-12-25
 
