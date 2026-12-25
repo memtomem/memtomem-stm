@@ -9,6 +9,7 @@ manually).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from memtomem_stm.proxy.compression_feedback_store import CompressionFeedbackStore
@@ -502,9 +503,9 @@ def format_recommendations(
 ) -> str:
     """Format recommendations as a human-readable text report."""
     total_calls = sum(p.call_count for p in profiles)
+    window = f"{since_hours:.0f}h window" if math.isfinite(since_hours) else "all retained rows"
     lines = [
-        f"Tuning Recommendations ({since_hours:.0f}h window, "
-        f"{total_calls} calls, {len(profiles)} tools analyzed)",
+        f"Tuning Recommendations ({window}, {total_calls} calls, {len(profiles)} tools analyzed)",
         "=" * 60,
     ]
 

@@ -61,6 +61,13 @@ changes inline only. See the deprecation policy in
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
   covered. A run that changes nothing in the file is not affected (#1876).
+- `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
+  refuse a window that is not greater than 0. Zero, a negative number and `nan`
+  describe no window, yet both answered that there was nothing to recommend.
+  **Behavior change**: such a value is a usage error (exit 2) in `mms tune` and
+  a tool error in `stm_admin`. `inf` still reads all retained rows, and both
+  reports now say so in place of `infh`; `mms tune --json` gives `since_hours`
+  as `null` for it, where it printed `Infinity`, which is not JSON (issue #1862).
 
 ## [0.8.5] — 2026-12-25
 
