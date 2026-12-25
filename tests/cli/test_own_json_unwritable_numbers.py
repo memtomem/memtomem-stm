@@ -273,11 +273,12 @@ def test_project_route_leaves_no_backup(sandbox, as_json):
 def test_init_does_not_import_an_entry_that_holds_the_number(sandbox, number, as_json):
     desktop, before = _desktop(sandbox, {"srv": {**SRV, "timeout": NUMBER}}, number)
     path = sandbox / "stm.json"
-    args = ["init", "--no-validate", "--client", "skip", "--prune-originals", "--config", path]
+    args = ["init", "--no-validate", "--client", "json", "--prune-originals", "--config", path]
     result = _mms(*args, *(["--json"] if as_json else []), stdin="all\n\n")
     _refused(result, desktop, before, "timeout")
     assert "'srv' in Claude Desktop" in result.output
     assert not path.exists() and not _log().exists()
+    assert not Path(".mcp.json").exists()
     if as_json:
         document = _document(result)
         assert (document["ok"], document["error"]) == (False, "setup_failed")

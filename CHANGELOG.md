@@ -82,6 +82,20 @@ changes inline only. See the deprecation policy in
   and `add --import` exit 1 and write nothing when a picked entry holds one,
   `prune` reports that entry as not removed, and `eject` refuses to restore one.
   A number already recorded as `null` cannot be recovered (#1887).
+- `mms init` no longer removes the imported servers' original client entries
+  when registration is skipped. `--client skip --prune-originals` removed
+  them, which could leave the servers out of every client's reach until STM was
+  registered by hand.
+  **Behavior change**: when registration is skipped (`--client skip`,
+  `--mcp skip`, choice 3 at the prompt, or `--json` without a client), `init`
+  leaves every original in place, with or without `--prune-originals`, does not
+  offer to remove them, and prints a note in place of the removal hints. A
+  script that skips here and registers in a later step now removes them itself:
+  once STM is registered with this config, run
+  `mms prune --all --config <path> --dry-run` from the same directory, and if
+  STM itself is not on the list, run it with `--yes` in place of `--dry-run`.
+  The `mms register` command that a skip prints now carries the `--config` of
+  this setup (#1885).
 
 ## [0.8.5] — 2026-12-25
 

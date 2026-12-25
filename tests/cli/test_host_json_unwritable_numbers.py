@@ -249,7 +249,7 @@ def _import_from_desktop(sandbox: Path, number: str | None, *flags: str) -> tupl
     else:
         _with_number(desktop, number, servers)
     before = desktop.read_bytes()
-    args = ["init", "--no-validate", "--client", "skip", "--config", str(sandbox / "stm.json")]
+    args = ["init", "--no-validate", "--client", "json", "--config", str(sandbox / "stm.json")]
     return _mms(*args, *flags, stdin="all\n\n"), before
 
 
