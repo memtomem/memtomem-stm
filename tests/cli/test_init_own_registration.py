@@ -3,6 +3,9 @@
 It must not remove, or advise removing, the registration it made or kept
 (#1877), and when registration is skipped it removes nothing (#1885).
 
+Nor may it remove the originals when the kept registration reads another proxy
+config, where nothing would serve them (#1886).
+
 An imported server can itself be named ``memtomem-stm``. The scripted ``claude``
 edits real files in a sandbox home and answers as 2.1.354 was measured to, so
 these tests assert which entries exist at the end, not which calls were made.
@@ -24,12 +27,17 @@ from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.proxy import cli
 from memtomem_stm.mms.claude_config import claude_project_key
 
-from helpers import set_home
+from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on, set_home
 
 NAME = "memtomem-stm"
 FOREIGN: dict[str, Any] = {"type": "stdio", "command": "foreign-server", "args": ["serve"]}
 OTHER: dict[str, Any] = {"type": "stdio", "command": "other-server", "args": []}
 STM: dict[str, Any] = {"type": "stdio", "command": "memtomem-stm", "args": []}
+PATH_VAR = "MEMTOMEM_STM_PROXY__CONFIG_PATH"
+
+
+def _stm(path: Path | str) -> dict[str, Any]:
+    return {**STM, "env": {PATH_VAR: str(path)}}
 
 
 class _Hosts:
@@ -41,7 +49,10 @@ class _Hosts:
         self.mcp_json = root / "project" / ".mcp.json"
         self.desktop = root / "desktop.json"
         self.config = root / "stm_proxy.json"
+        self.old = root / "old.json"
+        self.old.write_text('{"upstream_servers": {}}', encoding="utf-8")
         self.fails: dict[str, Exception | int] = {}
+        self.codex_snapshot: Any = None
         self.added: list[list[str]] = []
 
     def _doc(self, scope: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
@@ -68,7 +79,7 @@ class _Hosts:
     @staticmethod
     def _starts_stm(entry: dict[str, Any]) -> bool:
         """Spelled out, so that the code's own idea of STM is not the judge."""
-        return entry == STM or (
+        return (entry["command"], entry["args"]) == (STM["command"], STM["args"]) or (
             entry["command"] == os.path.abspath(sys.executable)
             and entry["args"][-2:] == ["-m", "memtomem_stm"]
         )
@@ -99,10 +110,37 @@ class _Hosts:
             else:
                 ok = name not in self._doc(scope)[2]
                 self.added.append(argv)
-                command, *args = argv[argv.index("--") + 1 :]
                 if ok:
-                    self.put(scope, name, {"type": "stdio", "command": command, "args": args})
+                    self.put(scope, name, self._added(argv, "-e"))
         return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+
+    @staticmethod
+    def _added(argv: list[str], env_flag: str) -> dict[str, Any]:
+        """The entry an ``mcp add`` with these arguments writes."""
+        split = argv.index("--")
+        command, *args = argv[split + 1 :]
+        pairs = [argv[i + 1] for i in range(split) if argv[i] == env_flag]
+        env = dict(pair.split("=", 1) for pair in pairs)
+        return {"type": "stdio", "command": command, "args": args, "env": env}
+
+    def codex(
+        self, argv: list[str], timeout: int = 5, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        """``codex mcp`` over one snapshot; a ``str`` snapshot is printed as it is."""
+        verb, name = argv[2], argv[3]
+        ok = name == NAME and self.codex_snapshot is not None
+        out = ""
+        if verb == "get":
+            shot = self.codex_snapshot
+            out = shot if isinstance(shot, str) else json.dumps(shot)
+        elif verb == "remove":
+            self.codex_snapshot = None
+        else:
+            ok, self.codex_snapshot = (
+                True,
+                {"enabled": True, "transport": self._added(argv, "--env")},
+            )
+        return subprocess.CompletedProcess(argv, 0 if ok else 1, out, "")
 
     def origin(self) -> dict[str, Any]:
         servers = json.loads(self.config.read_text(encoding="utf-8"))["upstream_servers"]
@@ -124,7 +162,10 @@ def hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Hosts:
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.chdir(tmp_path / "project")
     sandbox = _Hosts(tmp_path)
+    for name in [name for name in os.environ if name.upper().startswith("MEMTOMEM_STM_PROXY")]:
+        monkeypatch.delenv(name)
     monkeypatch.setattr(proxy_mod, "_run_claude_mcp", sandbox)
+    monkeypatch.setattr(proxy_mod, "_run_codex_mcp", sandbox.codex)
     monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: sandbox.desktop)
     return sandbox
 
@@ -340,17 +381,18 @@ def test_a_kept_project_entry_that_was_not_offered_prunes_nothing(hosts):
 
 
 def test_stm_in_one_scope_and_another_server_in_a_nearer_one_prunes_nothing(hosts):
-    hosts.put("user", NAME, STM)
+    hosts.put("user", NAME, _stm(hosts.config))
     hosts.put("local", NAME, FOREIGN)
     hosts.put("user", "other", OTHER)
     result = _init(hosts, "--client", "claude")
     assert result.exit_code == 0, result.output
     assert hosts.names("user") == {NAME: "stm", "other": "other-server"}
     assert hosts.names("local") == {NAME: "foreign-server"}
+    assert "may not be STM" in result.output
 
 
 def test_an_unreadable_claude_config_does_not_vouch_for_a_kept_entry(hosts, monkeypatch):
-    hosts.put("project", NAME, STM)
+    hosts.put("project", NAME, _stm(hosts.config))
     hosts.put("desktop", "other", OTHER)
     hosts.claude_json.write_text("{broken", encoding="utf-8")
     monkeypatch.setattr(
@@ -359,6 +401,363 @@ def test_an_unreadable_claude_config_does_not_vouch_for_a_kept_entry(hosts, monk
     result = _init(hosts, "--client", "claude")
     assert result.exit_code == 0, result.output
     assert hosts.names("desktop") == {"other": "other-server"}
+    assert "may not be STM" in result.output
+
+
+# ------------------------------------- the kept STM reads another proxy config
+
+UNPROVEN = "is not known to read"
+
+
+def _init_beside_other(hosts: _Hosts, *flags: str) -> Result:
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, *flags)
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def _replace_hint(hosts: _Hosts, client: str) -> str:
+    argv = ["mms", "register", "--client", client, "--replace-registration"]
+    return proxy_mod._shell_join([*argv, "--config", str(hosts.config.resolve())])
+
+
+@pytest.mark.parametrize(
+    ("scope", "client", "where", "replace_with"),
+    [
+        ("user", "claude", "Claude Code (user)", "claude"),
+        ("local", "claude", "Claude Code (local scope)", None),
+        ("project", "claude", ".mcp.json (project)", "json"),
+        ("project", "json", ".mcp.json (project)", "json"),
+    ],
+)
+def test_a_kept_stm_with_another_config_prunes_nothing(hosts, scope, client, where, replace_with):
+    hosts.put(scope, NAME, _stm(hosts.old))
+    result = _init_beside_other(hosts, "--client", client)
+    assert "Kept existing registration" in result.output
+    assert hosts.names("user")["other"] == "other-server"
+    assert hosts.backups() == []
+    note = result.stderr.split(UNPROVEN, 1)[1]
+    assert where in note
+    assert PATH_VAR in note
+    if replace_with is None:
+        assert "--replace-registration" not in note
+    else:
+        assert _replace_hint(hosts, replace_with) in note
+    look = ["mms", "prune", "--all", "--config", str(hosts.config.resolve()), "--dry-run"]
+    assert proxy_mod._shell_join(look) in note
+
+
+def test_one_scope_with_another_config_is_enough_to_prune_nothing(hosts):
+    hosts.put("user", NAME, _stm(hosts.config))
+    hosts.put("project", NAME, _stm(hosts.old))
+    result = _init_beside_other(hosts, "--client", "claude")
+    assert "other" in hosts.names("user")
+    note = result.output.split(UNPROVEN, 1)[1]
+    assert ".mcp.json (project)" in note
+    assert "Claude Code (user)" not in note
+
+
+@pytest.mark.parametrize("client", ["claude", "json", "codex"])
+def test_the_offered_replacement_reads_the_new_config(hosts, client):
+    if client == "codex":
+        hosts.codex_snapshot = {"enabled": True, "transport": _stm(hosts.old)}
+    else:
+        hosts.put("user" if client == "claude" else "project", NAME, _stm(hosts.old))
+    result = _init_beside_other(hosts, "--client", client)
+    assert _replace_hint(hosts, client) in result.output
+    argv = ["register", "--client", client, "--replace-registration", "--config", str(hosts.config)]
+    assert CliRunner().invoke(cli, argv).exit_code == 0
+    if client == "codex":
+        entry = hosts.codex_snapshot["transport"]
+    else:
+        entry = hosts._doc("user" if client == "claude" else "project")[2][NAME]
+    assert entry["env"][PATH_VAR] == str(hosts.config.resolve())
+    assert proxy_mod._reads_proxy_config(entry, hosts.config)
+
+
+@pytest.mark.parametrize("client", ["json", "codex"])
+def test_a_replacement_that_would_keep_a_competing_name_is_not_offered(hosts, client):
+    entry = {**STM, "env": {PATH_VAR.lower(): str(hosts.old)}}
+    if client == "codex":
+        hosts.codex_snapshot = {"enabled": True, "transport": entry}
+    else:
+        hosts.put("project", NAME, entry)
+    result = _init_beside_other(hosts, "--client", client)
+    assert "other" in hosts.names("user")
+    assert "--replace-registration" not in result.output.split(UNPROVEN, 1)[1]
+
+
+def test_malformed_arguments_are_not_rendered(hosts):
+    """Rendering arguments the decoder nested deeply enough raises ``RecursionError``."""
+
+    class Deep(list[Any]):
+        def __repr__(self) -> str:
+            raise RecursionError
+
+    hosts.config.write_text("{}", encoding="utf-8")
+    entry = {**_stm(hosts.config), "args": [Deep()]}
+    assert not proxy_mod._reads_proxy_config(entry, hosts.config)
+
+
+@pytest.mark.parametrize("args", [[1], ["memtomem_stm_proxy"]], ids=["number", "names-it"])
+def test_the_note_says_to_correct_the_arguments(hosts, args):
+    """The env is right, and a replacement does not change local scope."""
+    hosts.put("local", NAME, {**_stm(hosts.config), "args": args})
+    result = _init_beside_other(hosts, "--client", "claude")
+    assert "other" in hosts.names("user")
+    assert "make its args a list of strings" in result.stderr
+
+
+@pytest.mark.parametrize("env", [[], {"OTHER": 1}], ids=["list", "number"])
+def test_a_malformed_env_is_not_an_absent_one(hosts, env):
+    """Beside the default config, where an entry without ``env`` passes."""
+    hosts.config = hosts.root / "home" / ".memtomem" / "stm_proxy.json"
+    hosts.put("project", NAME, {**STM, "env": env})
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "other" in hosts.names("user")
+    note = result.stderr.split(UNPROVEN, 1)[1]
+    assert "make its env a map of strings" in note
+    assert "--replace-registration" not in note
+
+
+def test_no_prompt_when_the_kept_stm_reads_another_config(hosts, monkeypatch):
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
+    monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+    asked: list[object] = []
+    monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", lambda *a: bool(asked.append(a)))
+    hosts.put("project", NAME, _stm(hosts.old))
+    hosts.put("user", "other", OTHER)
+    args = ["init", "--no-validate", "--client", "json", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n\n\n")
+    assert result.exit_code == 0, result.output
+    assert asked == []
+    assert UNPROVEN in result.output
+
+
+@pytest.mark.parametrize("change", [None, "old", "foreign"])
+def test_the_kept_entry_is_read_again_after_the_prune_prompt(hosts, monkeypatch, change):
+    """It can be edited while the prompt is open; unchanged, a yes still prunes."""
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
+    monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+
+    def answer_yes(*_args: Any) -> bool:
+        if change is not None:
+            hosts.put("project", NAME, _stm(hosts.old) if change == "old" else FOREIGN)
+        return True
+
+    monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", answer_yes)
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put("user", "other", OTHER)
+    args = ["init", "--no-validate", "--client", "json", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n\n\n")
+    assert result.exit_code == 0, result.output
+    assert ("other" in hosts.names("user")) is (change is not None)
+    assert bool(hosts.backups()) is (change is None)
+    assert (UNPROVEN in result.stderr) is (change == "old")
+    assert ("may not be STM" in result.stderr) is (change == "foreign")
+
+
+@pytest.mark.parametrize(
+    ("written", "inherited", "pruned"),
+    [
+        ("default", None, True),
+        ("default", "", True),
+        ("default", "default", True),
+        ("default", "old", False),
+        ("other", None, False),
+        ("other", "other", False),
+    ],
+)
+def test_a_kept_stm_that_names_no_config(hosts, monkeypatch, written, inherited, pruned):
+    """It reads what the client passes on, else the default file."""
+    paths = {"default": hosts.root / "home" / ".memtomem" / "stm_proxy.json"}
+    paths |= {"other": hosts.config, "old": hosts.old}
+    hosts.config = paths[written]
+    if inherited is not None:
+        monkeypatch.setenv(PATH_VAR, str(paths.get(inherited, "")))
+    hosts.put("project", NAME, STM)
+    result = _init_beside_other(hosts, "--client", "json")
+    assert ("other" not in hosts.names("user")) is pruned
+    assert (UNPROVEN in result.output) is not pruned
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, True),
+        ({"env": None}, False),
+        ({"env": []}, False),
+        ({"env": {PATH_VAR: 1}}, False),
+        ({"env": {PATH_VAR: "<config>", "OTHER": 1}}, False),
+        ({"env": {PATH_VAR: ""}}, False),
+        ({"env": {PATH_VAR: "stm_proxy.json"}}, False),
+        # Windows drops the ``missing/..`` before it opens the path.
+        ({"env": {PATH_VAR: "<root>/missing/../stm_proxy.json"}}, sys.platform == "win32"),
+        ({"env": {PATH_VAR: "<root>/gone.json"}}, False),
+        ({"env": {PATH_VAR: "<config>\0"}}, False),
+        ({"env": {PATH_VAR: "<config>", PATH_VAR.lower(): "<root>/old.json"}}, False),
+        ({"env": {PATH_VAR: "<config>", "memtomem_stm_proxy": "null"}}, False),
+        # Names that Windows upper-cases into the ones settings reads.
+        ({"env": {PATH_VAR: "<config>", PATH_VAR.replace("I", "\u0131"): "x"}}, False),
+        ({"env": {PATH_VAR: "<config>", "MEMTOMEM_\u017fTM_PROXY": "{}"}}, False),
+        ({"args": ["memtomem_\u017ftm_proxy={}", "mms"]}, False),
+        ({"env": {PATH_VAR: "~/link.json"}}, True),
+        ({"env": {PATH_VAR: "~/link.json", "HOME": "/elsewhere"}}, False),
+        ({"env": {PATH_VAR: "./~/link.json", "HOME": "/elsewhere"}}, False),
+        ({"env": {PATH_VAR: "~/link.json", "USERNAME": "bob"}}, False),
+        ({"env": {PATH_VAR: "~/link.json", "HomePath": "/elsewhere"}}, False),
+        ({"env": {PATH_VAR: "<config>", "HOME": "/elsewhere"}}, True),
+        ({"args": [f"{PATH_VAR}=/old.json", "mms"]}, False),
+        ({"args": None}, True),
+        ({"args": "serve"}, False),
+        ({"args": [1]}, False),
+    ],
+)
+def test_which_entries_are_shown_to_read_the_config(hosts, monkeypatch, change, expected):
+    monkeypatch.chdir(hosts.root)  # where the relative path would name the file
+    hosts.config.write_text("{}", encoding="utf-8")
+    link = hosts.root / "home" / "link.json"
+    os.link(hosts.config, link)
+
+    def fill(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        return value.replace("<config>", str(hosts.config)).replace("<root>", str(hosts.root))
+
+    entry = {**_stm(hosts.config), **change}
+    if isinstance(entry["env"], dict):
+        entry["env"] = {name: fill(value) for name, value in entry["env"].items()}
+    assert proxy_mod._reads_proxy_config(entry, hosts.config) is expected
+
+
+@pytest.mark.parametrize("name", [PATH_VAR.lower(), "MEMTOMEM_STM_PROXY"])
+def test_a_competing_name_in_this_environment_is_not_proof(hosts, monkeypatch, name):
+    if sys.platform == "win32" and name != name.upper():
+        pytest.skip("the environment folds names on Windows")
+    hosts.config.write_text("{}", encoding="utf-8")
+    assert proxy_mod._reads_proxy_config(_stm(hosts.config), hosts.config)
+    monkeypatch.setenv(name, "null")
+    assert not proxy_mod._reads_proxy_config(_stm(hosts.config), hosts.config)
+
+
+def test_the_note_names_a_competing_variable_of_this_environment(hosts, monkeypatch):
+    """No edit of the entry helps while the client inherits it."""
+    monkeypatch.setenv("MEMTOMEM_STM_PROXY", "{}")
+    hosts.put("project", NAME, _stm(hosts.config))
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "other" in hosts.names("user")
+    assert "This environment sets MEMTOMEM_STM_PROXY," in result.stderr
+    # The entry itself is right, so no step names it.
+    assert ".mcp.json (project):" not in result.stderr
+
+
+def test_an_entry_that_is_wrong_too_is_named_beside_the_environment(hosts, monkeypatch):
+    monkeypatch.setenv("MEMTOMEM_STM_PROXY", "{}")
+    hosts.put("project", NAME, _stm(hosts.old))
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "This environment sets MEMTOMEM_STM_PROXY," in result.stderr
+    assert ".mcp.json (project):" in result.stderr
+
+
+def test_nothing_is_said_to_be_left_when_the_only_original_was_replaced(hosts, monkeypatch):
+    """Replace removed it, the add failed, and ``.mcp.json`` kept another entry."""
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_mcp_choice", lambda: 1)
+    hosts.put("user", NAME, FOREIGN)
+    hosts.put("project", NAME, _stm(hosts.old))
+    hosts.fails["add"] = 1
+    args = ["init", "--no-validate", "--prune-originals", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n2\n")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {}
+    assert hosts.backups() == [(NAME, "claude-user", FOREIGN)]
+    assert "were left in place" not in result.output
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "matching",
+        "null-env",
+        "old",
+        "old-not-restorable",
+        "junk",
+        "deep",
+        "huge-number",
+        "empty",
+        "http",
+        "http-with-command",
+        "no-command",
+        "empty-command",
+        "no-args",
+        "null-args",
+        "bad-args",
+    ],
+)
+def test_a_kept_codex_entry(hosts, monkeypatch, case):
+    exhaust_decoder_on(monkeypatch, DECODER_EXHAUSTED_MARKER)
+    hosts.config = hosts.root / "home" / ".memtomem" / "stm_proxy.json"
+    transports: dict[str, Any] = {
+        "matching": _stm(hosts.config),
+        "null-env": {**STM, "env": None, "env_vars": [], "cwd": None},
+        "old": _stm(hosts.old),
+        "empty": {},
+        "old-not-restorable": {**_stm(hosts.old), "cwd": "/somewhere"},
+        "http": {"type": "streamable_http", "url": "https://example.invalid/mcp"},
+        "http-with-command": {**STM, "type": "streamable_http"},
+        "no-command": {"type": "stdio", "args": []},
+        "empty-command": {**STM, "command": ""},
+        "no-args": {"type": "stdio", "command": "mms"},
+        "null-args": {**STM, "args": None},
+        "bad-args": {**STM, "args": [1]},
+    }
+    hosts.codex_snapshot = {
+        "junk": "not json",
+        "deep": DECODER_EXHAUSTED_MARKER,
+        "huge-number": '{"transport": ' + "1" * 5000 + "}",
+    }.get(case) or {"enabled": True, "transport": transports[case]}
+    digits = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)  # the environment can raise it
+    try:
+        result = _init_beside_other(hosts, "--client", "codex")
+    finally:
+        sys.set_int_max_str_digits(digits)
+    pruned = case in ("matching", "null-env")
+    assert ("other" not in hosts.names("user")) is pruned
+    assert (UNPROVEN in result.output) is not pruned
+    assert (_replace_hint(hosts, "codex") in result.stderr) is (case == "old")
+    by_hand = "codex mcp get memtomem-stm" in result.stderr
+    assert by_hand is (not pruned and not case.startswith("old"))
+
+
+def test_a_kept_codex_entry_that_names_the_config(hosts):
+    """``matching`` above is the default file; this one is read from the entry."""
+    hosts.codex_snapshot = {"enabled": True, "transport": _stm(hosts.config)}
+    result = _init_beside_other(hosts, "--client", "codex")
+    assert "other" not in hosts.names("user")
+    assert UNPROVEN not in result.output
+
+
+def test_an_empty_variable_reads_the_default_file(hosts):
+    hosts.config = hosts.root / "home" / ".memtomem" / "stm_proxy.json"
+    hosts.put("project", NAME, _stm(""))
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "other" not in hosts.names("user")
+    assert UNPROVEN not in result.output
+
+
+def test_a_link_to_the_same_config_still_prunes(hosts):
+    link = hosts.root / "link.json"
+    try:
+        link.symlink_to(hosts.config)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    hosts.put("project", NAME, _stm(link))
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "other" not in hosts.names("user")
+    assert UNPROVEN not in result.output
 
 
 # --------------------------------------------------- registration was skipped
@@ -491,7 +890,7 @@ def test_a_registration_under_json_still_prunes(hosts):
 
 @pytest.mark.parametrize("scope", ["user", "local", "project"])
 def test_a_kept_stm_still_prunes(hosts, scope):
-    hosts.put(scope, NAME, STM)
+    hosts.put(scope, NAME, _stm(hosts.config))
     hosts.put("user", "other", OTHER)
     result = _init(hosts, "--client", "claude")
     assert result.exit_code == 0, result.output
