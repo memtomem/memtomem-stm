@@ -29,6 +29,16 @@ changes inline only. See the deprecation policy in
   emptied once, on its first successful open after the upgrade (#1880, issue
   #1879).
 
+### Fixed
+
+- `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
+  `--url` when passed empty, as it does when they carry a value. The check read
+  the value of these five, so `--prefix ""` or `--prefix=` was not counted.
+  **Behavior change**: the check now counts such an input, so an `--import` /
+  `--from-clients` command that reaches it with one stops with the usage error
+  (exit 2) naming every single-server input passed, before the config is
+  written. Remove the inputs it names to run the import (#1881, issue #1865).
+
 ## [0.8.5] — 2026-12-25
 
 ### Upgrade notes

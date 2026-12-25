@@ -5134,34 +5134,29 @@ def add(
         # flags — silently ignoring them would be surprising. `--validate` /
         # `--timeout` / `--config` are shared with both paths and don't
         # conflict.
-        conflicts: list[str] = []
-        if name:
-            conflicts.append("NAME")
-        if prefix:
-            conflicts.append("--prefix")
-        if command:
-            conflicts.append("--command")
-        if args_str:
-            conflicts.append("--args")
-        if url:
-            conflicts.append("--url")
-        if env_pairs:
-            conflicts.append("--env")
-        if header_pairs:
-            conflicts.append("--header")
-        # These three have defaults the import never reads either, so the
-        # question is whether the option was passed, not what value it holds:
-        # `--compression auto` next to `--import` is as unread as `truncate`.
+        # The import reads none of these, so the question is whether the input
+        # was passed, not what value it holds: `--prefix ""` and
+        # `--compression auto` next to `--import` are as unread as `--prefix fs`
+        # and `--compression truncate`.
         # Click records a source only for a parsed command line: under
-        # `ctx.invoke(add, ...)` there is none, and all three count as passed.
+        # `ctx.invoke(add, ...)` there is none, and all ten count as passed.
         ctx = click.get_current_context()
-        for param, flag in (
-            ("transport", "--transport"),
-            ("compression", "--compression"),
-            ("max_result_chars", "--max-chars"),
-        ):
-            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT:
-                conflicts.append(flag)
+        conflicts = [
+            label
+            for param, label in (
+                ("name", "NAME"),
+                ("prefix", "--prefix"),
+                ("command", "--command"),
+                ("args_str", "--args"),
+                ("url", "--url"),
+                ("env_pairs", "--env"),
+                ("header_pairs", "--header"),
+                ("transport", "--transport"),
+                ("compression", "--compression"),
+                ("max_result_chars", "--max-chars"),
+            )
+            if ctx.get_parameter_source(param) is not ParameterSource.DEFAULT
+        ]
         if conflicts:
             raise click.UsageError(
                 f"--from-clients cannot be combined with: {', '.join(conflicts)}."
