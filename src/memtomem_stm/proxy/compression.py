@@ -323,7 +323,7 @@ def _number_as_written(parse: Callable[[str], int | float]) -> Callable[[str], i
     return number
 
 
-# A string of a flat JSON object may be cut once it takes more than this as JSON.
+# A top-level string of a JSON object may be cut once it takes more than this as JSON.
 _LONG_VALUE_CHARS = 80
 
 
@@ -343,12 +343,14 @@ def _cut_json_string(encoded: str, chars: int) -> str:
 def _shorten_long_strings(text: str, max_chars: int, min_chars: int = 0) -> str | None:
     """``text`` with only its long strings cut, or ``None`` when that is not enough.
 
-    For a flat JSON object of two or more keys. The result keeps every key and
-    every value of up to ``_LONG_VALUE_CHARS`` serialized characters. The long
-    strings share the room evenly, and what a shorter one does not need goes to
-    the others, so each keeps its start. ``None`` also when writing the object
+    For a JSON object of two or more keys. The result keeps every key, every
+    value of up to ``_LONG_VALUE_CHARS`` serialized characters, and every nested
+    object or array whole, whatever its size. The long top-level strings share
+    the room evenly, and what a shorter one does not need goes to the others, so
+    each keeps its start. ``None`` also when writing the object
     again would change what is kept: a duplicate key, a lone surrogate, or a
-    number such as ``9007199254740993.0``, ``1e400`` or ``1.00``.
+    number such as ``9007199254740993.0``, ``1e400`` or ``1.00``. And ``None``
+    for nesting past ``_MAX_JSON_DEPTH``, which every tier treats as plain text.
 
     ``min_chars`` is the caller's retention floor; see the end.
     """
@@ -373,13 +375,17 @@ def _shorten_long_strings(text: str, max_chars: int, min_chars: int = 0) -> str 
     long: dict[str, str] = {}
     for key, value in data.items():
         if isinstance(value, (dict, list)):
-            return None
+            continue
         encoded = encode(value)
         if len(encoded) > _LONG_VALUE_CHARS:
             if not isinstance(value, str):
                 return None
             long[key] = encoded
     if not long:
+        return None
+    try:
+        _sanitize_nonfinite(data)  # only for its limit on depth, _MAX_JSON_DEPTH
+    except ValueError:
         return None
     least = encode({**data, **dict.fromkeys(long, "...")})
     room = max_chars - len(least)
@@ -499,7 +505,7 @@ class TruncateCompressor(_PlainTextRetention):
         Output: "First sentence. Second sentence explains more.\\n... (truncated, original: 76 chars)"
 
     ``min_chars`` limits boundary adjustment only for plain-text cuts, and pads
-    a flat JSON object cut up to five characters short of it.
+    a JSON object whose strings were cut up to five characters short of it.
     Structural and tail-anomaly paths may return less; minimum retention
     is enforced by ProxyManager's pipeline guard. BenchHarness raises the
     budget using its own floor but does not implement that fallback guard.
@@ -568,8 +574,9 @@ class TruncateCompressor(_PlainTextRetention):
         if result:
             return result
 
-        # A flat JSON object whose long strings are all that overflows: cut those
-        # and keep the keys after them, such as the exit code after a log (#1846).
+        # A JSON object whose long top-level strings are all that overflows: cut
+        # those and keep the keys after them, such as the exit code after a log
+        # (#1846, #1879).
         shortened = _shorten_long_strings(text, max_chars, self._min_chars)
         if shortened is not None:
             return shortened
