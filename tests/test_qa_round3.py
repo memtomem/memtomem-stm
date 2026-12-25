@@ -299,8 +299,10 @@ class TestFastMCPCompatGuard:
 
         from memtomem_stm.proxy._fastmcp_compat import register_proxy_tool
 
+        async def handler(proxied_arguments: dict[str, object]) -> str:
+            return "ok"
+
         server = MCPServer("test")
-        handler = AsyncMock()
         info = MagicMock()
         info.prefixed_name = "test__tool"
         info.description = "Test tool"

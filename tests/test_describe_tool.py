@@ -89,7 +89,7 @@ async def test_host_cap_listed_hint_and_full_response_through_mcp():
     server = MCPServer("description-recovery-test")
     infos = manager.get_proxy_tools()
 
-    async def upstream_handler(**kwargs):
+    async def upstream_handler(proxied_arguments: dict):
         raise AssertionError("Reading metadata must not execute the upstream tool")
 
     registered = {

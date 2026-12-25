@@ -35,13 +35,12 @@ class TestProxyPassthroughArgs:
     def test_model_dump_one_level_includes_extras(self) -> None:
         args = _ProxyPassthroughArgs(query="test", top_k=5)
         dumped = args.model_dump_one_level()
-        assert dumped["query"] == "test"
-        assert dumped["top_k"] == 5
+        assert dumped == {"proxied_arguments": {"query": "test", "top_k": 5}}
 
     def test_model_dump_one_level_empty(self) -> None:
         args = _ProxyPassthroughArgs()
         dumped = args.model_dump_one_level()
-        assert isinstance(dumped, dict)
+        assert dumped == {"proxied_arguments": {}}
 
 
 class TestPassthroughMetadata:
