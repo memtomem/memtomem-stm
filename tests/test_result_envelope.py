@@ -2131,8 +2131,8 @@ class TestSdkTextWrapperMirror:
         mgr, _, _ = _wrapper_mgr(make_mgr)
         _set_upstream(mgr, _sdk_result())
 
-        async def handler(**kwargs: object) -> CallToolResult:
-            return to_call_tool_result(await mgr.call_tool("srv", "tool", dict(kwargs)))
+        async def handler(proxied_arguments: dict[str, object]) -> CallToolResult:
+            return to_call_tool_result(await mgr.call_tool("srv", "tool", proxied_arguments))
 
         server = MCPServer("wire-test")
         register_proxy_tool(
