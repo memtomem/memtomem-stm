@@ -254,6 +254,20 @@ def test_only_a_refresh_minds_the_env_of_the_project_entry(config, claude, how):
     assert Path(".mcp.json").read_bytes() == BAD_ENV
 
 
+def test_a_remote_project_entry_does_not_mind_its_env(config, claude):
+    """That ``env`` is not merged, so it cannot block the fallback (#1883)."""
+    entry = {"type": "http", "url": "https://example.invalid/mcp", "env": 1}
+    Path(".mcp.json").write_text(json.dumps({"mcpServers": {NAME: entry}}), encoding="utf-8")
+    claude.scopes["user"] = {NAME}
+    claude.fails["add"] = 1
+    result, _ = _run(config, "flag")
+    assert result.exit_code == 0, result.output
+    assert claude.verbs == ["get", "remove", "add"]
+    after = json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"][NAME]
+    assert set(after) == {"command", "args", "env"}
+    assert after["env"] == proxy_mod._registration_command(config)[2]
+
+
 def test_a_first_registration_does_not_mind_an_unusable_fallback(config, claude):
     """Control: it removes nothing, and an add that succeeds never needs the file."""
     Path(".mcp.json").write_bytes(b"{broken")
