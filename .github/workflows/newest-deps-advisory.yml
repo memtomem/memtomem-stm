@@ -1,0 +1,105 @@
+name: Newest dependencies advisory
+
+# The jobs in ci.yml that run tests install the committed uv.lock, so the
+# required checks test the locked versions. An install from PyPI
+# resolves the declared requirements instead and can get a newer release of a
+# dependency. This workflow re-resolves the lock to the newest versions those
+# requirements admit and runs the CI test filter in the environment `uv sync`
+# builds from it.
+#
+# That environment is close to a fresh install, not equal to one: the lock is
+# one resolution for the package, its extras and its dependency groups
+# together, so the test tools move to their newest versions too.
+#
+# Advisory: it runs on a schedule and on demand, never on a pull request or a
+# push, so an upstream release cannot fail an unrelated change. A red run
+# needs a look at the failed step and its output: a step before the suite
+# step means the suite never ran.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A failing suite has to fail its step although the step pipes into tee. Two
+# settings each see to that: `shell: bash` makes the runner start a script
+# with `-eo pipefail`, and the piping scripts set it themselves. The runner's
+# default shell has no pipefail.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test on newest allowed dependencies (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.5"
+          python-version: "3.12"
+          # The action's default restores and saves the uv cache on a
+          # scheduled run. This job installs releases nobody here has
+          # reviewed, so it neither reads nor writes that cache.
+          enable-cache: false
+      - name: Re-resolve every dependency to its newest allowed version
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/newest-deps-report"
+          mkdir -p "$report"
+          # The upgraded lock exists in this job's workspace only; no step
+          # commits or pushes it. The copy in the report is what reproduces
+          # this run later, when "newest" has moved on.
+          uv lock --upgrade 2>&1 | tee "$report/lock-upgrade.txt"
+          cp uv.lock "$report/uv.lock"
+          {
+            echo "### Dependencies re-resolved from the committed lock"
+            echo
+            if git diff --quiet -- uv.lock; then
+              echo "No change: the committed lock is already the newest allowed set."
+            else
+              echo '```'
+              cat "$report/lock-upgrade.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - run: uv sync --frozen
+      - name: Run the CI test filter on the upgraded set
+        # Ten minutes under the job's limit: headroom for the report steps
+        # below when the suite hangs.
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          uv run --frozen pytest -m "not bench_qa_meta and not bench_qa_llm_judge and not bench_qa_sweep and not bench_qa_drift and not bench_qa_perf" --tb=short -q 2>&1 | tee "$RUNNER_TEMP/newest-deps-report/pytest-output.txt"
+      - name: Add the last line of the suite step's output to the job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/newest-deps-report/pytest-output.txt"
+          {
+            echo "### Last line the suite step printed"
+            echo
+            echo '```'
+            if [ -s "$output" ]; then
+              tail -n 1 "$output"
+            else
+              echo "No output captured."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # pytest-output.txt carries the warnings summary: a deprecation an
+      # upstream release introduced shows there without failing a test.
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: newest-deps-report
+          path: ${{ runner.temp }}/newest-deps-report/
+          if-no-files-found: warn
+          retention-days: 14
