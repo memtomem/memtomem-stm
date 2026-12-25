@@ -569,7 +569,9 @@ class CachedResponse(str):
 # replaced it (#1868).
 # v15: ``truncate`` cuts the long strings of a flat JSON object and keeps its
 # keys; a v14 row holds the start of the text, without the keys after it (#1846).
-_KEY_SCHEMA_VERSION = 15
+# v16: v15's cut also applies to an object with nested values, which a v15 row
+# may hold cut by position (#1879).
+_KEY_SCHEMA_VERSION = 16
 
 # HMAC domain for row keys, and the ``proxy_cache_meta`` slot recording which
 # sidecar key wrote the rows (see ``ProxyCache.initialize``).

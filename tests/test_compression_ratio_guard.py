@@ -2098,8 +2098,8 @@ class TestSameJson:
         assert len(decoded) == 3 + 4
 
 
-class TestTruncateKeepsTheKeysOfAFlatObject:
-    """``truncate`` on a flat JSON object, through ``call_tool`` (#1846)."""
+class TestTruncateKeepsTheKeysOfAJsonObject:
+    """``truncate`` on a JSON object with long strings, through ``call_tool`` (#1846, #1879)."""
 
     async def _call(self, tmp_path, text, *, strategy=CompressionStrategy.AUTO, budget=3700):
         mgr, store = _make_manager_with_store(
@@ -2134,6 +2134,25 @@ class TestTruncateKeepsTheKeysOfAFlatObject:
         assert row["ratio_violation"] == 0
         assert json.loads(result)["exit_code"] == 1
         assert len(result) == max(budget, math.ceil(0.65 * len(text)))
+
+    @pytest.mark.parametrize("strategy", [CompressionStrategy.AUTO, CompressionStrategy.TRUNCATE])
+    async def test_nested_values_reach_the_client_whole(self, tmp_path, strategy):
+        """An issue-shaped object: the keys after the body used to be lost (#1879)."""
+        data = {
+            "number": 7,
+            "body": "Steps to reproduce\n\n" * 400,
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+            "user": {"login": "octocat", "type": "User"},
+            "state": "open",
+        }
+        result, row = await self._call(tmp_path, json.dumps(data), strategy=strategy)
+
+        assert row["compression_strategy"] == "truncate"
+        assert row["ratio_violation"] == 0
+        kept = json.loads(result)
+        assert {**kept, "body": data["body"]} == data
+        assert data["body"].startswith(kept["body"].removesuffix("..."))
+        assert len(kept["body"]) > 3000
 
     async def test_repeated_lines_still_hand_over_a_key_to_the_rest(self, tmp_path):
         data = {f"test_{i:03d}": "passed" for i in range(100)}
