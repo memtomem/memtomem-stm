@@ -332,6 +332,33 @@ def test_claude_md_pytest_command_matches_ci() -> None:
     )
 
 
+def test_newest_deps_advisory_runs_the_ci_test_filter() -> None:
+    """The advisory's pytest command carries the marker filter of CI's ``test`` job.
+
+    newest-deps-advisory.yml holds its own copy of the filter, and nothing
+    else makes that copy follow ci.yml. The three docs that quote the filter
+    are pinned above; this pins the workflow. A marker the ``test`` job leaves
+    out and the advisory kept (the wall-clock-bound ``bench_qa_perf``, say)
+    could turn the advisory red with no dependency involved.
+
+    The command is one line in the workflow, pipe into ``tee`` included, and
+    is compared whole with comments dropped. So a commented-out command, an
+    argument added to it and a second ``pytest -m`` line fail here too.
+
+    Not checked, and left to review of the workflow itself: whether the step
+    runs (a condition on it or its job, the ``uv lock --upgrade`` before it)
+    and whether its failure shows (``continue-on-error``, the shell's
+    ``pipefail``).
+    """
+    canonical = _canonical_ci_test_filter()
+    workflow = _read(".github/workflows/newest-deps-advisory.yml")
+    live = [line.strip() for line in workflow.splitlines() if not line.lstrip().startswith("#")]
+    assert [line for line in live if "pytest -m" in line] == [
+        f'uv run --frozen pytest -m "{canonical}" --tb=short -q 2>&1'
+        ' | tee "$RUNNER_TEMP/newest-deps-report/pytest-output.txt"'
+    ]
+
+
 def test_cli_docs_track_platform_aware_desktop_discovery() -> None:
     """Claude Desktop discovery and CLI docs must cover all native platforms."""
     helper_src = _read("src/memtomem_stm/mms/import_hosts.py")
