@@ -25,6 +25,25 @@ changes inline only. See the deprecation policy in
 
 ### Changed
 
+- `truncate` keeps the keys that follow a long string in a flat JSON object. It
+  kept the start of the text, so `{"stdout": …, "exit_code": 1, "error": …}`
+  over budget lost the exit code and the error, often with no key to fetch them.
+  `auto` picks `truncate` for such an object. **Behavior change**: for an object
+  of two or more keys with no nested object or array, `truncate`, chosen by
+  `auto` or configured, now cuts the strings that take more than 80 characters
+  as JSON and returns JSON with every key and every shorter value, where it
+  returned the start of the text and a `(truncated, …)` note. Several such
+  strings share the room evenly, so the first one can come out shorter than
+  before. The text is still cut by position when the object, written with a
+  space after each `,` and `:`, does not fit even with `"..."` for each such
+  string, when no string is that long, when a number is, or when writing the
+  JSON again would change it (a duplicate key, a lone surrogate,
+  `9007199254740993.0`, `1e400`, `1.00`). The same holds where another strategy
+  falls back to `truncate`, which may then no longer hand over a
+  `stm_proxy_read_more` key, and for Bash output in `mms hook`: a cut that ended
+  below `min_retention` left the output as it was, and one that now fills the
+  budget can replace it. The response cache is emptied once, on its first
+  successful open after the upgrade (#1874, #1846).
 - `mms stats`: each count on a hook `status:` line is followed by the original
   chars of the calls it counts, for example
   `status: below_threshold 6,210 (21,292,943 chars), ineligible_tool 969 (42,111,802 chars)`.
@@ -39,6 +58,21 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms register` and `mms init` no longer add a second registration beside one
+  they failed to see. The check for an existing one asked for `memtomem-stm`
+  only, so an entry under `mms`, the shorter name `mms add` suggests, was
+  missed; and it read a lookup that ran out of time as "not registered",
+  which `claude mcp get` does when the registered gateway takes 5 seconds or
+  more to start. **Behavior change**: an existing `mms` entry in Claude Code,
+  Codex or the project `.mcp.json` is kept and reported when there is no
+  `memtomem-stm` one, `--replace-registration` then exits 1 without touching
+  it, and `mms init` leaves the imported servers' original entries in place,
+  `--prune-originals` included (when replacing a `memtomem-stm` entry in Claude
+  Code fails at the add, the fallback still writes one to `.mcp.json`, beside
+  `mms` too); each lookup may take 15 seconds; and a lookup that times out or
+  fails ends the command with exit 1 and no registration added, where it went
+  on to add one. A client CLI that is not installed is handled as before
+  (#1861, #1866).
 - **Tools past the first page of an upstream's `tools/list` are proxied
   (#1834).** STM read one page and ignored `nextCursor`, so later tools were
   neither advertised nor callable, and nothing was logged. Discovery, the
@@ -50,6 +84,11 @@ changes inline only. See the deprecation policy in
   that stops early removes no tool. A lost connection still fails the read.
   **Behavior change**: an upstream that pages its listing can advertise more
   tools after the upgrade.
+- A `tools/list_changed` that an upstream sends while STM is still connecting to
+  it is no longer lost. STM started the refresh before the connection was in
+  place, so it kept the tool list it was reading until the next notification or
+  reconnect; it now lists the tools again once the connection is up. The same
+  holds for a reconnect (#1869).
 - A complete JSON result is no longer replaced by a partial one because it is
   short. Strategies that write JSON again drop `\uXXXX` escapes and
   indentation, so their output can be below the retention floor with nothing

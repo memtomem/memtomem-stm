@@ -5862,6 +5862,7 @@ class TestInitMcpRegistration:
         ``claude mcp add`` runs successfully."""
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # `claude mcp get` → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=0),  # `claude mcp add` → success
         ]
         result = runner.invoke(
@@ -5869,11 +5870,12 @@ class TestInitMcpRegistration:
         )
         assert result.exit_code == 0, result.output
         assert "Registered with Claude Code" in result.output
-        assert len(fake_claude["calls"]) == 2
+        assert len(fake_claude["calls"]) == 3
         # First call: pre-check
         assert fake_claude["calls"][0][:4] == ["claude", "mcp", "get", "memtomem-stm"]
-        # Second call: actual add, with -s user and the server command
-        add_cmd = fake_claude["calls"][1]
+        assert fake_claude["calls"][1] == ["claude", "mcp", "get", "mms"]
+        # Last call: actual add, with -s user and the server command
+        add_cmd = fake_claude["calls"][2]
         assert add_cmd[:6] == ["claude", "mcp", "add", "memtomem-stm", "-s", "user"]
         assert "-e" in add_cmd
         assert any(arg.startswith("MEMTOMEM_STM_PROXY__CONFIG_PATH=") for arg in add_cmd)
@@ -5982,6 +5984,7 @@ class TestInitMcpRegistration:
         monkeypatch.chdir(tmp_path)
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # mcp get → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             subprocess.TimeoutExpired(cmd="claude", timeout=5),  # mcp add → timeout
         ]
         result = runner.invoke(
@@ -5999,6 +6002,7 @@ class TestInitMcpRegistration:
         monkeypatch.chdir(tmp_path)
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # mcp get → not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=2, stderr="some unexpected error"),
         ]
         result = runner.invoke(
@@ -6053,6 +6057,7 @@ class TestInitMcpRegistration:
         the interactive prompt."""
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),  # pre-check: not registered
+            _FakeClaudeResult(returncode=1),  # nor under the alias
             _FakeClaudeResult(returncode=0),  # add: success
         ]
         result = runner.invoke(
@@ -6063,7 +6068,7 @@ class TestInitMcpRegistration:
         assert result.exit_code == 0, result.output
         assert "Register memtomem-stm with an MCP client?" not in result.output
         assert "Registered with Claude Code" in result.output
-        assert len(fake_claude["calls"]) == 2
+        assert len(fake_claude["calls"]) == 3
 
     def test_mcp_flag_claude_keeps_existing_on_duplicate_noninteractive(
         self, runner, config, no_discovery, fake_claude
@@ -6612,13 +6617,14 @@ class TestRegisterCommand:
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
         fake_claude["script"] = [
             _FakeClaudeResult(returncode=1),
+            _FakeClaudeResult(returncode=1),
             _FakeClaudeResult(returncode=0),
         ]
         result = runner.invoke(cli, ["register", "--client", "claude", *_cfg_args(config)])
         assert result.exit_code == 0, result.output
         assert "Registered with Claude Code" in result.output
         assert "Select" not in result.output
-        add_cmd = fake_claude["calls"][1]
+        add_cmd = fake_claude["calls"][2]
         assert os.path.isabs(add_cmd[add_cmd.index("--") + 1])
         assert "MEMTOMEM_STM_SURFACING__PERSIST_QUERY_TEXT=false" in add_cmd
         assert "MEMTOMEM_STM_SURFACING__USE_DAEMON=true" in add_cmd
@@ -6630,7 +6636,7 @@ class TestRegisterCommand:
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}), encoding="utf-8")
         calls: list[list[str]] = []
-        script = [_FakeClaudeResult(returncode=1), _FakeClaudeResult(returncode=0)]
+        script = [_FakeClaudeResult(returncode=rc) for rc in (1, 1, 0)]
 
         def fake_codex(cmd, timeout=5):
             calls.append(list(cmd))
@@ -6641,9 +6647,10 @@ class TestRegisterCommand:
         assert result.exit_code == 0, result.output
         assert "Registered with Codex" in result.output
         assert calls[0][:4] == ["codex", "mcp", "get", "memtomem-stm"]
-        assert calls[1][:4] == ["codex", "mcp", "add", "memtomem-stm"]
-        assert "--env" in calls[1]
-        _assert_registration_channel(_cli_env(calls[1][: calls[1].index("--")], "--env"))
+        assert calls[1] == ["codex", "mcp", "get", "mms"]
+        assert calls[2][:4] == ["codex", "mcp", "add", "memtomem-stm"]
+        assert "--env" in calls[2]
+        _assert_registration_channel(_cli_env(calls[2][: calls[2].index("--")], "--env"))
 
     def test_register_json_keeps_existing_until_explicit_replace(
         self, runner, config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6691,7 +6698,7 @@ class TestRegisterCommand:
         from memtomem_stm.cli import proxy as proxy_mod
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -6706,7 +6713,7 @@ class TestRegisterCommand:
         from memtomem_stm.cli import proxy as proxy_mod
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -6728,7 +6735,7 @@ class TestRegisterCommand:
 
         config.write_text(json.dumps({"enabled": True, "upstream_servers": {}}))
         register = Mock()
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: True)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: "memtomem-stm")
         monkeypatch.setattr(proxy_mod, "_capture_codex_registration", lambda: _CODEX_STDIO_SNAPSHOT)
         monkeypatch.setattr(proxy_mod, "_remove_from_codex", lambda: False)
         monkeypatch.setattr(proxy_mod, "_register_with_codex", register)
@@ -7129,7 +7136,7 @@ class TestRegisterCommand:
         monkeypatch.setattr(
             proxy_mod.shutil, "which", lambda command: "/bin/codex" if command == "codex" else None
         )
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod,
             "_register_with_codex",
@@ -7186,7 +7193,7 @@ class TestRegisterCommand:
         monkeypatch.setattr(
             proxy_mod.shutil, "which", lambda command: "/bin/codex" if command == "codex" else None
         )
-        monkeypatch.setattr(proxy_mod, "_codex_registered", lambda: False)
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *_a, **_k: None)
         monkeypatch.setattr(
             proxy_mod, "_register_with_codex", lambda *_args, **_kwargs: (True, "ok")
         )
@@ -15087,6 +15094,83 @@ class TestConfigWriteLock:
 
         log = _read_backup_log(_hermetic_home)
         assert [r["name"] for r in log["entries"]] == ["alpha", "beta"]
+
+
+# ── init pruning beside a server named after the alias (#1861) ───────────
+
+
+@pytest.mark.parametrize("registered", [{"mms"}, set()], ids=["alias-kept", "registered"])
+def test_init_prunes_no_original_beside_a_kept_alias(runner, config, monkeypatch, registered):
+    """The kept server may not be STM, and here it is one of the imported originals.
+
+    Pruning would remove the entry just reported as kept and leave no STM
+    registered. The second case is the control: a real registration prunes.
+    Discovery and the ``claude`` CLI are scripted; no host config is written.
+    """
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        calls.append(list(cmd))
+        missing = cmd[2] == "get" and cmd[3] not in registered
+        return _FakeClaudeResult(returncode=1 if missing else 0)
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", fake_run)
+    candidate = _cand("mms", entry={"transport": "stdio", "command": "some-other-server"})
+    monkeypatch.setattr(proxy_mod, "_discover_candidates", lambda _cwd: [candidate])
+
+    result = runner.invoke(
+        cli,
+        ["init", "--no-validate", "--prune-originals", "--client", "claude", *_cfg_args(config)],
+        input="all\n\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert config.exists()
+    removed = ["claude", "mcp", "remove", "mms", "-s", "user"] in calls
+    noted = "original client entries were left in place" in result.output
+    assert (removed, noted) == ((False, True) if registered else (True, False)), result.output
+
+
+@pytest.mark.parametrize("route", ["claude", "codex", "json", "claude-to-json"])
+def test_every_route_that_keeps_an_alias_skips_the_prune(runner, config, monkeypatch, route):
+    """Each route reports the kept server on its own; init must hear it from all of them.
+
+    The command the note gives is run too: it must be one ``mms prune`` accepts.
+    """
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        if cmd[2] == "get":
+            known = route in ("claude", "codex") and cmd[3] == "mms"
+            return _FakeClaudeResult(returncode=0 if known else 1)
+        return _FakeClaudeResult(returncode=1 if cmd[2] == "add" else 0)
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", fake_run)
+    monkeypatch.setattr(proxy_mod, "_run_codex_mcp", fake_run)
+    candidate = _cand("mms", entry={"transport": "stdio", "command": "some-other-server"})
+    monkeypatch.setattr(proxy_mod, "_discover_candidates", lambda _cwd: [candidate])
+    pruned: list[object] = []
+    monkeypatch.setattr(proxy_mod, "_handle_source_prune", lambda *a, **k: pruned.append(a))
+    monkeypatch.chdir(config.parent)
+    if "json" in route:
+        text = json.dumps({"mcpServers": {"mms": {"command": "some-other-server"}}})
+        Path(".mcp.json").write_text(text, encoding="utf-8")
+
+    client = "claude" if route == "claude-to-json" else route
+    result = runner.invoke(
+        cli,
+        ["init", "--no-validate", "--prune-originals", "--client", client, *_cfg_args(config)],
+        input="all\n\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "already has a server named 'mms'" in result.output
+    assert pruned == []
+    args = ["prune", "--all", "--config", str(config)]
+    assert f"remove them with: {proxy_mod._shell_join(['mms', *args])}" in result.output
+    assert runner.invoke(cli, [*args, "--dry-run"]).exit_code == 0
 
 
 # ── init --prune-originals integration ───────────────────────────────────
