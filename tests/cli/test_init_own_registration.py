@@ -530,6 +530,30 @@ def test_no_prompt_when_the_kept_stm_reads_another_config(hosts, monkeypatch):
     assert UNPROVEN in result.output
 
 
+@pytest.mark.parametrize("change", [None, "old", "foreign"])
+def test_the_kept_entry_is_read_again_after_the_prune_prompt(hosts, monkeypatch, change):
+    """It can be edited while the prompt is open; unchanged, a yes still prunes."""
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
+    monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+
+    def answer_yes(*_args: Any) -> bool:
+        if change is not None:
+            hosts.put("project", NAME, _stm(hosts.old) if change == "old" else FOREIGN)
+        return True
+
+    monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", answer_yes)
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put("user", "other", OTHER)
+    args = ["init", "--no-validate", "--client", "json", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n\n\n")
+    assert result.exit_code == 0, result.output
+    assert ("other" in hosts.names("user")) is (change is not None)
+    assert bool(hosts.backups()) is (change is None)
+    assert (UNPROVEN in result.stderr) is (change == "old")
+    assert ("may not be STM" in result.stderr) is (change == "foreign")
+
+
 @pytest.mark.parametrize(
     ("written", "inherited", "pruned"),
     [

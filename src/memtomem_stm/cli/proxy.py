@@ -7584,6 +7584,7 @@ def _handle_source_prune(
     data: dict[str, Any],
     interactive: bool = True,
     quiet: bool = False,
+    recheck: Callable[[], bool] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], list[dict[str, str]]]:
     """Post-import prune + reporting. Returns ``(pruned, failed, manual)``.
 
@@ -7614,6 +7615,9 @@ def _handle_source_prune(
     only, so the user always has a path forward even if the writer is
     degraded.
 
+    ``recheck`` is asked after a yes at the prompt. When it answers no,
+    nothing is pruned, and it has told the user why.
+
     ``config_path`` / ``data`` are the already-saved import — callers MUST
     have saved the origin-bearing entries before invoking this
     (save-import-first, #475): ① import saved with ``pruned: false`` →
@@ -7632,6 +7636,9 @@ def _handle_source_prune(
         should_prune = True
     elif interactive and _should_use_tui():
         should_prune = _confirm_prune_prompt(imported_candidates, writable, manual)
+        # What allowed the prune can have changed while the prompt was open.
+        if should_prune and recheck is not None and not recheck():
+            return [], [], manual
     else:
         should_prune = False
 
@@ -7867,6 +7874,36 @@ def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) 
         click.echo(f"  {entry.where}: {edit}", err=True)
     look = _shell_join(["mms", "prune", "--all", "--config", str(config_path), "--dry-run"])
     click.echo(f"  Then see what can be removed with: {look}", err=True)
+
+
+def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bool:
+    """Whether the registration ``init`` kept, if any, allows a prune; says why when not.
+
+    Reads the entries when called, so that it can be asked again after a prompt.
+    """
+    if kept is None:
+        return True
+    entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
+    if kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(entries):
+        prune_all = ["mms", "prune", "--all", "--config", str(config_path)]
+        if kept == _REGISTRATION_ALIAS:
+            then = f"remove them with: {_shell_join(prune_all)}"
+        else:
+            # A look first: an STM started through a wrapper that discovery
+            # does not recognize can be on that list itself.
+            then = f"see what can be removed with: {_shell_join([*prune_all, '--dry-run'])}"
+        click.echo(
+            f"{_warn('Note:')} the imported servers' original client entries were left in "
+            f"place, because the server named '{kept}' may not be STM. Once STM "
+            f"is registered, {then}",
+            err=True,
+        )
+        return False
+    unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, config_path)]
+    if unproven:
+        _echo_kept_with_other_config(unproven, config_path)
+        return False
+    return True
 
 
 def _leave_out_own_registration(
@@ -9440,28 +9477,18 @@ def init(
     )
     if not imported_candidates:
         return  # the only original was replaced: none is left to prune or to report
-    entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
-    if kept is not None and (kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(entries)):
-        prune_all = ["mms", "prune", "--all", "--config", str(resolved)]
-        if kept == _REGISTRATION_ALIAS:
-            then = f"remove them with: {_shell_join(prune_all)}"
-        else:
-            # A look first: an STM started through a wrapper that discovery
-            # does not recognize can be on that list itself.
-            then = f"see what can be removed with: {_shell_join([*prune_all, '--dry-run'])}"
-        click.echo(
-            f"{_warn('Note:')} the imported servers' original client entries were left in "
-            f"place, because the server named '{kept}' may not be STM. Once STM "
-            f"is registered, {then}",
-            err=True,
-        )
-        return
-    unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, resolved)]
-    if unproven:
-        _echo_kept_with_other_config(unproven, resolved)
+
+    def may_prune() -> bool:
+        return _may_prune_beside_kept(kept, cwd, resolved)
+
+    if not may_prune():
         return
     _handle_source_prune(
-        imported_candidates, prune=prune_originals, config_path=resolved, data=data
+        imported_candidates,
+        prune=prune_originals,
+        config_path=resolved,
+        data=data,
+        recheck=may_prune,
     )
 
 
