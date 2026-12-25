@@ -91,7 +91,11 @@ from memtomem_stm.mms.import_hosts import (
 from memtomem_stm.mms.secrets import REDACTED_DISPLAY
 from memtomem_stm.proxy import prefixes, tool_name_budget
 from memtomem_stm.proxy.staged_status import ProbeStage, StagedProbeResult
-from memtomem_stm.utils.fileio import atomic_write_text, read_regular_text
+from memtomem_stm.utils.fileio import (
+    atomic_write_text,
+    read_regular_text,
+    unreachable_parent_step,
+)
 from memtomem_stm.utils.json_equal import json_equal
 from memtomem_stm.utils.redact import (
     diagnostic_url as _diagnostic_url,
@@ -581,11 +585,11 @@ def _cli_config_reading(path: Path) -> tuple[Path, bool, Exception | None]:
     command cannot go on without it. On an ``error``, ``resolved`` is only a
     spelling to name in messages.
     """
-    from memtomem_stm.proxy.config import _examine_config_spelling, _unreachable_parent_step
+    from memtomem_stm.proxy.config import _examine_config_spelling
 
     expanded, shown, present, error = _examine_config_spelling(path)
     if error is None and not present:
-        error = _unreachable_parent_step(expanded)
+        error = unreachable_parent_step(expanded)
     if error is not None:
         return shown, False, error
     try:
@@ -1992,6 +1996,16 @@ def _plan_mcp_json_for_stm(
             )
         existing = loaded
     else:
+        # A link the OS cannot follow looks absent too, and the write refuses
+        # it. Said here, a replacement hears of it before the remove.
+        step = unreachable_parent_step(mcp_path)
+        if step is not None:
+            what = f"is a link that cannot be followed ({type(step).__name__})"
+            # One line: ``--json`` keeps the last one only.
+            raise _McpJsonRefusal(
+                f"{shown} {what}",
+                f"{shown} {what}. Registration aborted; the file was not modified.",
+            )
         existing = {}
     servers = existing.setdefault("mcpServers", {})
     if not isinstance(servers, dict):

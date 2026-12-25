@@ -11,6 +11,59 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.5] — 2026-12-25
+
+### Upgrade notes
+
+- **On macOS and Linux, a write whose path has a `..` that the OS cannot step
+  through is refused,** also inside a symlink's target. Point such a link at the
+  file itself (GHSA-7c85-9h5j-3r7v).
+- **`truncate` returns JSON for a flat JSON object of two or more keys with a
+  long string,** when the keys and shorter values fit the budget. It cuts the
+  long strings and keeps every key, where it returned the start of the text.
+  This covers objects `auto` sends to it and Bash output in `mms hook` (#1874).
+- **A compressed result below the retention floor that is the same JSON as the
+  response is sent as it is,** without a `stm_proxy_read_more` key, and is not
+  counted as a violation, so `mms tune` may stop recommending a larger budget
+  (#1870).
+- **The response cache is emptied once,** on its first successful open after the
+  upgrade (#1870, #1874).
+- **An upstream that pages its `tools/list` can advertise more tools** (#1867).
+  One whose later page defines a first-page tool differently under the same name
+  loses that tool, as two such definitions on one page already did. A change an
+  upstream announces while STM connects to it now shows without waiting for the
+  next one (#1871).
+- **`mms register` and `mms init` keep a server named `mms` as a registration of
+  STM** when there is no `memtomem-stm` one. `--replace-registration` then exits
+  1 instead of touching it, and `mms init` leaves the imported servers' original
+  entries in place, with `--prune-originals` too. A lookup
+  of an existing registration may take 15 seconds, and one without an answer
+  ends the command with exit 1 and nothing added. If that `mms` server is not
+  STM, `mms register --client skip` prints the manual steps (#1866).
+- **Replacing a Claude Code registration stops with exit 1** when the old entry
+  cannot be removed, one in local or project scope included, or when the current
+  directory's `.mcp.json` cannot take the entry. An add that times out, is
+  killed or cannot be run ends the command too, on a first registration as well,
+  and no longer falls back to `.mcp.json`; a missing `claude` CLI and an add that
+  exits with an error still do (#1875).
+- **`mms stats` prints a `strategy:` line under an MCP row that saved nothing,**
+  and `--json` gains the top-level key `mcp_strategies` (#1873).
+- **Each entry of a hook `status:` line in `mms stats` ends with `(N chars)`,**
+  and each `by_host` entry of `hook_status` in `--json` gains
+  `status_not_kept_chars` (#1859).
+
+### Security
+
+- On macOS and Linux, a write no longer replaces another file when its path, or
+  the target of a symlink in it, has a `..` after a directory that is missing or
+  cannot be entered. The OS cannot open such a path, so the file read as absent,
+  while the write dropped the `..` as text and reached a real file. `mms
+  register`, `mms init` and `mms project init` could do this through the
+  project's `.mcp.json` or `.mms/project.toml`. **Behavior change**: such a
+  write is refused, and `mms register` says that the link cannot be followed.
+  Other links work as before, one whose target does not exist yet included
+  (GHSA-7c85-9h5j-3r7v).
+
 ### Added
 
 - `mms stats`: an MCP row of the per-tool table whose `SAVED%` prints as `0.0%`
@@ -21,7 +74,7 @@ changes inline only. See the deprecation policy in
   table says so. Under `--all-time` the line counts the retained rows only.
   `--json` has the counts of every MCP tool with a retained call to count in a
   new top-level key, `mcp_strategies`. **Behavior change**: the text table has extra lines, and
-  `--json` one more key (issue #1849).
+  `--json` one more key (#1873, issue #1849).
 
 ### Changed
 
@@ -87,7 +140,7 @@ changes inline only. See the deprecation policy in
   is removed, the output says so if the add then fails: under `--json` in the
   `message` when the command fails, on stderr when the fallback works. `mms
   init` does the same at its registration step, after the config is saved
-  (#1864).
+  (#1875, issue #1864).
 - **Tools past the first page of an upstream's `tools/list` are proxied
   (#1834).** STM read one page and ignored `nextCursor`, so later tools were
   neither advertised nor callable, and nothing was logged. Discovery, the
@@ -98,12 +151,15 @@ changes inline only. See the deprecation policy in
   more than 99, STM keeps the tools read so far and logs a warning; a refresh
   that stops early removes no tool. A lost connection still fails the read.
   **Behavior change**: an upstream that pages its listing can advertise more
-  tools after the upgrade.
+  tools after the upgrade, and a tool that a later page defines differently
+  under the same name is withheld as a duplicate (#1867).
 - A `tools/list_changed` that an upstream sends while STM is still connecting to
   it is no longer lost. STM started the refresh before the connection was in
   place, so it kept the tool list it was reading until the next notification or
   reconnect; it now lists the tools again once the connection is up. The same
-  holds for a reconnect (#1869).
+  holds for a reconnect. **Behavior change**: the tools such an upstream
+  advertises can differ right after a connect from what they were before
+  (#1871, issue #1869).
 - A complete JSON result is no longer replaced by a partial one because it is
   short. Strategies that write JSON again drop `\uXXXX` escapes and
   indentation, so their output can be below the retention floor with nothing
@@ -117,7 +173,7 @@ changes inline only. See the deprecation policy in
   recommending a larger budget for such a tool. A number written differently
   (`1.00` and `1.0`), a duplicate key, `NaN` or `Infinity` keeps the old
   fallback. The response cache is emptied once, on its first successful open
-  after the upgrade.
+  after the upgrade (#1870).
 
 ## [0.8.4] — 2026-12-24
 
