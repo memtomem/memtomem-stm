@@ -5974,11 +5974,11 @@ class TestInitMcpRegistration:
         assert "falling back to .mcp.json" in result.output
         assert (tmp_path / ".mcp.json").exists()
 
-    def test_fallback_on_timeout_writes_mcp_json(
+    def test_a_timed_out_add_stops_without_a_fallback(
         self, runner, config, no_discovery, fake_claude, tmp_path, monkeypatch
     ):
-        """``TimeoutExpired`` from the add call (duplicate check already
-        passed) → fallback to ``.mcp.json``."""
+        """The add may have written its entry before it was killed, so a
+        fallback could leave two registrations (#1864)."""
         import subprocess
 
         monkeypatch.chdir(tmp_path)
@@ -5990,9 +5990,10 @@ class TestInitMcpRegistration:
         result = runner.invoke(
             cli, ["init", "--no-validate", *_cfg_args(config)], input=self._init_input("1")
         )
-        assert result.exit_code == 0, result.output
-        assert "timed out" in result.output
-        assert (tmp_path / ".mcp.json").exists()
+        assert result.exit_code == 1, result.output
+        assert "`claude mcp add` timed out" in result.output
+        assert config.exists()  # saved before the registration step
+        assert not (tmp_path / ".mcp.json").exists()
 
     def test_fallback_on_nonzero_exit_writes_mcp_json(
         self, runner, config, no_discovery, fake_claude, tmp_path, monkeypatch
@@ -15171,6 +15172,33 @@ def test_every_route_that_keeps_an_alias_skips_the_prune(runner, config, monkeyp
     args = ["prune", "--all", "--config", str(config)]
     assert f"remove them with: {proxy_mod._shell_join(['mms', *args])}" in result.output
     assert runner.invoke(cli, [*args, "--dry-run"]).exit_code == 0
+
+
+@pytest.mark.parametrize("stops", ["remove", "add", None])
+def test_init_that_stops_at_the_registration_prunes_nothing(runner, config, monkeypatch, stops):
+    """No STM is known to be registered then (#1864). ``None`` is the control."""
+    from memtomem_stm.cli import proxy as proxy_mod
+
+    def fake_run(cmd, timeout=5, cwd=None):
+        if cmd[2] == stops:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return _FakeClaudeResult(returncode=0)
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", fake_run)
+    candidate = _cand("files", entry={"transport": "stdio", "command": "npx"})
+    monkeypatch.setattr(proxy_mod, "_discover_candidates", lambda _cwd: [candidate])
+    pruned: list[object] = []
+    monkeypatch.setattr(proxy_mod, "_handle_source_prune", lambda *a, **k: pruned.append(a))
+    monkeypatch.chdir(config.parent)
+    args = ["init", "--no-validate", "--prune-originals", "--client", "claude"]
+    result = runner.invoke(
+        cli, [*args, "--replace-registration", *_cfg_args(config)], input="all\n\n"
+    )
+
+    assert result.exit_code == (1 if stops else 0), result.output
+    assert bool(pruned) is (stops is None)
+    assert config.exists()  # saved before the registration step
+    assert not Path(".mcp.json").exists()
 
 
 # ── init --prune-originals integration ───────────────────────────────────
