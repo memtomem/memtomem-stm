@@ -57,6 +57,24 @@ uv run ruff format src
 uv run mypy src
 ```
 
+The CI jobs that run tests install the committed `uv.lock`, so the required
+checks test the locked versions. An install from PyPI resolves the
+declared requirements and can get a newer release of a dependency. The
+[Newest dependencies advisory](.github/workflows/newest-deps-advisory.yml)
+workflow re-resolves the lock to the newest versions the requirements admit,
+test tools included, and runs the test filter above on Ubuntu with Python
+3.12, daily and on demand. It is not a required check and does not run on
+pull requests.
+
+A run's `newest-deps-report` artifact holds what the run produced: the
+resolver's output, the upgraded `uv.lock` and the suite's output. That lock
+installs releases nobody here has reviewed, and a job that ran them wrote the
+artifact, so use it only in a disposable environment that holds no
+credentials. There, at the run's commit, copy the lock over the checkout's,
+then run `uv sync --frozen --python 3.12` and the first test command above
+with `--frozen` after `uv run`; without `--frozen` uv may resolve again. Do
+not commit that lock.
+
 ## Temporary process probes (macOS / Linux)
 
 A detached process is still its launcher's child. Keep its process handle and
