@@ -59,6 +59,17 @@ changes inline only. See the deprecation policy in
   prints a note; it used to remove them, the kept entry included, with STM
   registered nowhere. An STM started through a wrapper such as
   `uv run python -m memtomem_stm` is not recognized (#1877).
+- `mms init` no longer removes the imported originals when the STM registration
+  it keeps reads another proxy config, where nothing serves them.
+  **Behavior change**: when the kept entry, in Claude Code, `.mcp.json` or
+  Codex, is not shown to read the config `init` has just written, `init` leaves
+  every original in place, even with `--prune-originals`, asks no prune
+  question, and prints how to change the entry. An entry without
+  `MEMTOMEM_STM_PROXY__CONFIG_PATH` counts as reading the default
+  `~/.memtomem/stm_proxy.json`, unless the variable is set where `init` runs
+  to anything but an absolute or `~` path of that file. An entry where something
+  else may set the path does not pass; see [`register`](docs/cli.md#register)
+  (#1886).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
