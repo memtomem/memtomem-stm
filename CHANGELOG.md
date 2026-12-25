@@ -67,7 +67,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**: such a value is a usage error (exit 2) in `mms tune` and
   a tool error in `stm_admin`. `inf` still reads all retained rows, and both
   reports now say so in place of `infh`; `mms tune --json` gives `since_hours`
-  as `null` for it, where it printed `Infinity`, which is not JSON (issue #1862).
+  as `null` for it, where it printed `Infinity`, which is not JSON. The
+  `stm_admin` report also names a fractional window as given: `0.5` was shown
+  as `0h window` (issue #1862).
 
 ## [0.8.5] — 2026-12-25
 

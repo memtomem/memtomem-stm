@@ -503,7 +503,7 @@ def format_recommendations(
 ) -> str:
     """Format recommendations as a human-readable text report."""
     total_calls = sum(p.call_count for p in profiles)
-    window = f"{since_hours:.0f}h window" if math.isfinite(since_hours) else "all retained rows"
+    window = f"{since_hours:g}h window" if math.isfinite(since_hours) else "all retained rows"
     lines = [
         f"Tuning Recommendations ({window}, {total_calls} calls, {len(profiles)} tools analyzed)",
         "=" * 60,

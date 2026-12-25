@@ -523,7 +523,8 @@ class TestTuningWindow:
         ("value", "seconds", "window"),
         [
             ("inf", float("inf"), "all retained rows"),
-            (1.5, 5400.0, "2h window"),
+            (0.5, 1800.0, "0.5h window"),
+            (1.5, 5400.0, "1.5h window"),
             (72, 259200.0, "72h window"),
         ],
     )

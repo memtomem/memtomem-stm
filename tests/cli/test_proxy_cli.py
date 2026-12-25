@@ -21136,7 +21136,7 @@ class TestTune:
     def test_an_unbounded_window_with_nothing_to_tune_gets_no_window_line(
         self, runner, config, tmp_path
     ):
-        """It cannot be widened. It reads every row, so only a filter empties it."""
+        """It cannot be widened. The seeded rows do recommend, so a filter empties it."""
         metrics_db = tmp_path / "metrics.db"
         self._seed_config(config, metrics_db)
         self._seed_metrics(metrics_db)
