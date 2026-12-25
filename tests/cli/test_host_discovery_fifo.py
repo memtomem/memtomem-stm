@@ -46,7 +46,7 @@ def test_init_skips_a_cursor_fifo_and_prunes_only_what_it_imported(tmp_path, mon
         "init",
         "--no-validate",
         "--client",
-        "skip",
+        "json",
         "--lang",
         "en",
         "--config",
