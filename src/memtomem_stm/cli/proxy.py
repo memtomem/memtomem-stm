@@ -1527,7 +1527,7 @@ def _capture_codex_registration(name: str = "memtomem-stm") -> dict[str, Any] | 
         return None
     try:
         payload = json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -7675,28 +7675,193 @@ def _holds_stm(raw: object) -> bool:
     return _is_self_reference(entry) or [entry.get("command"), *entry.get("args", [])] == own
 
 
-def _kept_entry_is_stm(cwd: Path) -> bool:
-    """Whether the ``memtomem-stm`` entry a registration kept is STM (#1877).
+# The variable that carries the whole ``proxy`` block as one JSON payload.
+_PROXY_ENV_BLOCK = _CONFIG_PATH_ENV.partition("__")[0]
 
-    The registration step matched it by name only. ``claude mcp get`` answers
-    for any scope, so every scope that holds the name must hold STM. A Claude
-    Code config that cannot be read, or no entry found, is a no. Codex is not
-    an import source, so its entry is taken at its name.
+
+class _KeptEntry(NamedTuple):
+    """A ``memtomem-stm`` entry that a registration kept.
+
+    ``raw`` is ``None`` when the entry could not be read. ``replace_with`` is
+    the ``--client`` whose ``--replace-registration`` rewrites this entry, if
+    one does: with Claude Code it changes user scope only.
     """
+
+    where: str
+    raw: object
+    replace_with: str | None
+
+
+def _kept_entries(cwd: Path) -> list[_KeptEntry]:
+    """The entries the registration step may have matched by name.
+
+    ``claude mcp get`` answers for any scope, so that is every scope that holds
+    the name. Empty when none was found or Claude Code's config cannot be read.
+    """
+    name = "memtomem-stm"
     client = _SETUP_RESOLVED_CLIENT.get()
     if client == "codex":
-        return True
+        snapshot = _capture_codex_registration() or {}
+        transport = snapshot.get("transport")
+        args = transport.get("args") if isinstance(transport, dict) else None
+        if not (
+            isinstance(transport, dict)
+            and transport.get("type") == "stdio"
+            and isinstance(transport.get("command"), str)
+            and transport["command"]
+            and isinstance(args, list)
+            and all(isinstance(arg, str) for arg in args)
+        ):
+            return [_KeptEntry("Codex", None, None)]
+        replaceable = _codex_restore_plan(snapshot).command is not None
+        return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
     kinds = {"mcp-json"}
     if client == "claude":
         kinds |= _CLAUDE_GLOBAL_CONFIG_KINDS
         if read_claude_global_config().unread is not None:
-            return False
-    held = [
-        source.servers["memtomem-stm"]
+            return []
+    replace_with = {"mcp-json": "json", "claude-user": "claude"}
+    # The discovery label for that slot, "Claude Code (project)", reads as .mcp.json.
+    where = {"claude-project": "Claude Code (local scope)"}
+    return [
+        _KeptEntry(
+            where.get(source.spec.kind, source.spec.label),
+            source.servers[name],
+            replace_with.get(source.spec.kind),
+        )
         for source in _discovered_sources(cwd)
-        if source.spec.kind in kinds and "memtomem-stm" in source.servers
+        if source.spec.kind in kinds and name in source.servers
     ]
-    return bool(held) and all(_holds_stm(raw) for raw in held)
+
+
+def _kept_entry_is_stm(entries: list[_KeptEntry]) -> bool:
+    """Whether the ``memtomem-stm`` entry a registration kept is STM (#1877).
+
+    The registration step matched it by name only, so every entry must hold
+    STM, and finding none is a no. Codex is not an import source, so its entry
+    is taken at its name.
+    """
+    if _SETUP_RESOLVED_CLIENT.get() == "codex":
+        return True
+    return bool(entries) and all(_holds_stm(entry.raw) for entry in entries)
+
+
+# Every variable ``expanduser`` reads, on POSIX or Windows.
+_HOME_ENV_NAMES = frozenset({"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME"})
+
+
+def _fold_env_name(text: str) -> str:
+    """*text* as settings compares it: Windows upper-cases names first (``ı`` to ``I``)."""
+    return text.upper().lower()
+
+
+def _competing_config_path_names(env: Mapping[str, str]) -> list[str]:
+    """The names in *env*, other than the canonical one, that can set the config path.
+
+    Settings folds case and also reads the whole block from one variable.
+    """
+    folded = {_CONFIG_PATH_ENV.lower(), _PROXY_ENV_BLOCK.lower()}
+    return [name for name in env if name != _CONFIG_PATH_ENV and _fold_env_name(name) in folded]
+
+
+def _entry_env(raw: object) -> dict[str, str] | None:
+    """A host entry's ``env``, empty when it has none; ``None`` when it is unusable."""
+    env = raw.get("env") if isinstance(raw, dict) else ()
+    if env is None:
+        return {}
+    if not isinstance(env, dict) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in env.items()
+    ):
+        return None
+    return env
+
+
+def _entry_args_usable(raw: object) -> bool:
+    """Whether a host entry's ``args`` are absent or strings that do not name the config path.
+
+    A wrapper can set the variable itself: ``env MEMTOMEM_STM_PROXY__…=… mms``.
+    """
+    args = raw.get("args") if isinstance(raw, dict) else None
+    if args is None:
+        return True
+    return isinstance(args, list) and all(
+        isinstance(arg, str) and _PROXY_ENV_BLOCK.lower() not in _fold_env_name(arg) for arg in args
+    )
+
+
+def _reads_proxy_config(raw: object, config_path: Path) -> bool:
+    """Whether a host entry is shown to start STM on *config_path*, an existing file (#1886).
+
+    Accepts the shapes STM registers and refuses what it would have to resolve
+    as settings does. An entry that names no config reads what its client
+    passes on, else the default file. The client's environment is not known, so
+    the default file and this process's variable must both be *config_path*.
+    """
+    env = _entry_env(raw)
+    if env is None or not isinstance(raw, dict):
+        return False
+    if _competing_config_path_names(env) or _competing_config_path_names(os.environ):
+        return False
+    if not _entry_args_usable(raw):
+        return False
+    stated = env.get(_CONFIG_PATH_ENV)
+    default = str(_DEFAULT_CONFIG)
+    paths = [stated] if stated else [default, os.environ.get(_CONFIG_PATH_ENV) or default]
+    # As ``Path`` spells them: it turns ``./~/name`` into ``~/name``.
+    if any(str(Path(path)).startswith("~") for path in paths) and any(
+        name.upper() in _HOME_ENV_NAMES for name in env
+    ):
+        return False
+    try:
+        expanded = [Path(path).expanduser() for path in paths]
+        # ``samefile`` opens the path as the server will; ``resolve()`` would
+        # accept ``missing/../name``, which the server cannot open.
+        return all(path.is_absolute() and os.path.samefile(path, config_path) for path in expanded)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) -> None:
+    """Say why nothing was pruned beside these kept entries, and how to go on (#1886)."""
+    click.echo(
+        f"{_warn('Note:')} the imported servers' original client entries were left in place, "
+        "because the kept 'memtomem-stm' registration is not known to read "
+        f"{_disp(str(config_path))}, where they were imported:",
+        err=True,
+    )
+    ambient = _competing_config_path_names(os.environ)
+    if ambient:
+        click.echo(
+            f"  This environment sets {_disp(', '.join(ambient))}, which can change the config "
+            "of a client started from it: unset it there first.",
+            err=True,
+        )
+    for entry in unproven:
+        if entry.raw is None:
+            click.echo(
+                f"  {entry.where}: the registration could not be read, or is not a stdio one with "
+                "a command and a list of arguments. Look at it with `codex mcp get memtomem-stm`, "
+                f"and have it start STM with {_CONFIG_PATH_ENV} set to that path",
+                err=True,
+            )
+            continue
+        edit = f"set {_CONFIG_PATH_ENV} in its env to that path, and remove any other setting of it"
+        env = _entry_env(entry.raw)
+        if env is None:
+            edit = f"make its env a map of strings to strings, and {edit}"
+        if not _entry_args_usable(entry.raw):
+            edit += f"; make its args a list of strings that does not name {_PROXY_ENV_BLOCK}"
+        # Only Claude Code's replacement starts from an empty env; the others
+        # keep what is there, or refuse an env they cannot read.
+        repaired = entry.replace_with == "claude" or (
+            env is not None and not _competing_config_path_names(env)
+        )
+        if entry.replace_with is not None and repaired:
+            command = _register_command_hint(entry.replace_with, config_path, replacing=True)
+            edit = f"run {command}, or {edit}"
+        click.echo(f"  {entry.where}: {edit}", err=True)
+    look = _shell_join(["mms", "prune", "--all", "--config", str(config_path), "--dry-run"])
+    click.echo(f"  Then see what can be removed with: {look}", err=True)
 
 
 def _leave_out_own_registration(
@@ -9258,6 +9423,8 @@ def init(
     # * a server named ``mms`` was kept, or one named ``memtomem-stm`` that is
     #   not STM → nothing is pruned: STM may not be registered, and the kept
     #   entry can be one of the imported originals itself (#1861, #1877).
+    # * the kept STM is not shown to read this config → nothing is pruned: no
+    #   client would reach the imported servers (#1886).
     if not imported_candidates:
         return
     cwd = Path.cwd()
@@ -9266,7 +9433,8 @@ def init(
     imported_candidates = _leave_out_own_registration(
         imported_candidates, cwd, config_path=resolved, data=data
     )
-    if kept is not None and (kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(cwd)):
+    entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
+    if kept is not None and (kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(entries)):
         prune_all = ["mms", "prune", "--all", "--config", str(resolved)]
         if kept == _REGISTRATION_ALIAS:
             then = f"remove them with: {_shell_join(prune_all)}"
@@ -9280,6 +9448,10 @@ def init(
             f"is registered, {then}",
             err=True,
         )
+        return
+    unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, resolved)]
+    if unproven:
+        _echo_kept_with_other_config(unproven, resolved)
         return
     _handle_source_prune(
         imported_candidates, prune=prune_originals, config_path=resolved, data=data
