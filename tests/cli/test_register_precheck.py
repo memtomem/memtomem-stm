@@ -10,7 +10,9 @@ Both host CLIs are scripted; none of a developer's own is run.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -263,9 +265,14 @@ def test_a_failed_replacement_falls_back_beside_an_alias_entry(config, host, cho
 
 
 @pytest.mark.parametrize("chosen", ["flag", "prompt"])
-def test_only_the_flag_replaces_a_project_entry_after_a_failed_add(config, host, chosen):
+@pytest.mark.parametrize(
+    "old",
+    [{"command": "legacy"}, {"type": "http", "url": "https://example.invalid/mcp"}],
+    ids=["stdio", "remote"],
+)
+def test_only_the_flag_replaces_a_project_entry_after_a_failed_add(config, host, chosen, old):
     """Replace at the prompt is about Claude Code's entry, not the one in the project file."""
-    before = _mcp_json({"memtomem-stm": {"command": "legacy"}})
+    before = _mcp_json({"memtomem-stm": old})
     host.registered = {"memtomem-stm"}
     host.add_rc = 1
     if chosen == "flag":
@@ -276,7 +283,9 @@ def test_only_the_flag_replaces_a_project_entry_after_a_failed_add(config, host,
     assert [verb for verb, _ in host.did()] == ["get", "remove", "add"]
     after = Path(".mcp.json").read_text(encoding="utf-8")
     if chosen == "flag":
-        assert json.loads(after)["mcpServers"]["memtomem-stm"]["command"] != "legacy"
+        entry = json.loads(after)["mcpServers"]["memtomem-stm"]
+        assert set(entry) == {"command", "args", "env"}
+        assert entry["command"] == os.path.abspath(sys.executable)
     else:
         assert after == before
 
@@ -296,3 +305,106 @@ def test_replace_refreshes_the_canonical_entry_beside_an_alias_one(config, host)
     servers = json.loads(Path(".mcp.json").read_text())["mcpServers"]
     assert servers["memtomem-stm"]["command"] != "legacy"
     assert servers["mms"] == {"command": "mms"}
+
+
+# What an entry for a remote server holds. ``timeout`` is a host field STM does not
+# own and that does not say which server to reach.
+_REMOTE: dict[str, Any] = {
+    "url": "https://example.invalid/mcp",
+    "headers": {"Authorization": "Bearer old"},
+    "headersHelper": "old-helper",
+    "oauth": {"clientId": "old"},
+    "env": {"PYTHONPATH": "old", "OPERATOR_FLAG": "old"},
+    "timeout": 5000,
+}
+
+
+def _stm_entry() -> dict[str, Any]:
+    return json.loads(Path(".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["memtomem-stm"]
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        {"type": "http"},
+        {"type": "sse"},
+        {"type": "ws"},
+        {"type": "streamable-http"},
+        {"type": 1},
+        {},
+        {"type": "http", "command": "legacy", "args": ["old"]},
+        {"command": 1},
+        {"type": None, "command": "legacy"},
+    ],
+    ids=[
+        "http",
+        "sse",
+        "ws",
+        "streamable-http",
+        "non-string-type",
+        "url-without-type",
+        "left-by-1883",
+        "non-string-command",
+        "null-type",
+    ],
+)
+def test_replacing_an_entry_that_started_no_process_leaves_only_stm(config, host, old):
+    """The entry kept ``type`` and ``url``, so the client went on reaching them (#1883).
+
+    Its ``env`` configured no process either, so none of it reaches STM's.
+    """
+    _mcp_json({"memtomem-stm": {**_REMOTE, **old}})
+    result = _register(config, "json", "--replace-registration")
+    assert result.exit_code == 0, result.output
+    entry = _stm_entry()
+    assert set(entry) == {"command", "args", "env", "timeout"}
+    assert entry["command"] == os.path.abspath(sys.executable)
+    assert entry["args"] == ["-P", "-m", "memtomem_stm"]
+    assert entry["env"] == proxy_mod._registration_command(config)[2]
+    assert entry["timeout"] == 5000
+
+
+@pytest.mark.parametrize(
+    "old",
+    [{}, {"type": "stdio"}, {"command": ""}, {"type": "http", "command": "legacy"}],
+    ids=["env-only", "typed-without-command", "empty-command", "remote-type-without-url"],
+)
+def test_replacing_an_entry_that_has_no_url_and_ran_nothing(config, host, old):
+    """No ``url`` either: what decides is that nothing was started with that ``env``."""
+    _mcp_json({"memtomem-stm": {**old, "env": {"OPERATOR_FLAG": "old"}}})
+    result = _register(config, "json", "--replace-registration")
+    assert result.exit_code == 0, result.output
+    entry = _stm_entry()
+    assert entry.get("type") == ("stdio" if old.get("type") == "stdio" else None)
+    assert entry["env"] == proxy_mod._registration_command(config)[2]
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        {"type": "stdio", "command": "legacy"},
+        {"command": "legacy"},
+        {**_REMOTE, "type": "stdio", "command": "legacy"},
+        {**_REMOTE, "command": "legacy"},
+    ],
+    ids=["typed", "untyped", "typed-with-remote-fields", "untyped-with-remote-fields"],
+)
+def test_replacing_a_stdio_entry_keeps_its_environment(config, host, old):
+    """Claude Code starts the command of these, so their ``env`` was in use."""
+    _mcp_json({"memtomem-stm": {**old, "env": {"OPERATOR_FLAG": "keep"}, "timeout": 5000}})
+    result = _register(config, "json", "--replace-registration")
+    assert result.exit_code == 0, result.output
+    entry = _stm_entry()
+    kept_type = {"type"} if "type" in old else set()
+    assert set(entry) == {"command", "args", "env", "timeout"} | kept_type
+    assert entry.get("type") == old.get("type")
+    assert entry["command"] == os.path.abspath(sys.executable)
+    managed = proxy_mod._registration_command(config)[2]
+    assert entry["env"] == {"OPERATOR_FLAG": "keep", **managed}
+
+
+def test_a_remote_entry_is_left_alone_without_the_flag(config, host):
+    before = _mcp_json({"memtomem-stm": {**_REMOTE, "type": "http"}})
+    result = _register(config, "json")
+    assert result.exit_code == 0, result.output
+    assert Path(".mcp.json").read_text(encoding="utf-8") == before

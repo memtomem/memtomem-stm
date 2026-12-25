@@ -31,6 +31,17 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- Replacing a `memtomem-stm` entry for a remote server in `.mcp.json` now
+  registers STM. `register` and `init` with `--replace-registration` added STM's
+  `command` and `args` beside the entry's `type` and `url`, so the run reported
+  success and the client still reached the old server. **Behavior change**:
+  replacing an entry removes its `url`, `headers`, `headersHelper` and `oauth`,
+  and its `type` unless that is `"stdio"`. `env` is kept only from a stdio entry
+  (no `type`, or `"stdio"`, and a non-empty `command`): no other entry started a
+  process with it. No copy of what is removed is kept, unless `init` imported
+  that entry. An entry already mixed this way is repaired by `mms register
+  --client json --replace-registration`, with `--config` when the proxy config
+  is not the default one (issue #1883).
 - `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
   `--url` when passed empty, as it does when they carry a value. The check read
   the value of these five, so `--prefix ""` or `--prefix=` was not counted.

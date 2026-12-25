@@ -215,7 +215,7 @@ example, `mms register --config <file> --client json` in a role's project
 directory writes a `.mcp.json` entry that sets
 `MEMTOMEM_STM_PROXY__CONFIG_PATH` to the file. It keeps an existing
 `memtomem-stm` entry unless you pass `--replace-registration`, and replacing
-an entry keeps environment values it does not manage. Check that each entry
+a stdio entry keeps environment values it does not manage. Check that each entry
 points at its role's file, then restart each client and confirm in each role's
 session that the proxied tools listed are only that role's (STM's own `stm_*`
 tools appear alongside them). With the quickstart grants, the reviewer's call

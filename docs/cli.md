@@ -216,6 +216,8 @@ Requires that `mms init` has already been run so the config file exists — othe
 
 The pre-check looks for a server named `memtomem-stm` and, when there is none, for `mms`, the shorter name the [`health --names`](#health) note suggests. An `mms` entry is kept and nothing is added beside it. That is a name match, so `--replace-registration` refuses instead of touching it, and says how to remove it (a `<client> mcp remove` command, or editing `.mcp.json`). When both names exist, only the `memtomem-stm` entry is kept or replaced. If replacing it in Claude Code fails at the add and the command falls back to `.mcp.json`, it writes `memtomem-stm` there even beside an `mms` entry, so that the run does not end without a registration. If the `mms` entry is not STM, `--client skip` prints the manual steps.
 
+Replacing a `.mcp.json` entry keeps the fields STM does not set, such as `timeout`, with one exception: what an entry holds for reaching a remote server. `url`, `headers`, `headersHelper` and `oauth` are removed, and `type` unless it is `"stdio"`, so that the entry does not go on naming the old server beside STM's command. `env` is merged with STM's only when the replaced entry was a stdio one (no `type`, or `"stdio"`, and a non-empty `command`); otherwise it is dropped, because it configured no process. No copy of what is removed is kept, unless `init` imported that entry.
+
 Replacing a Claude Code registration removes the user-scope entry and adds a new one:
 
 - Before the remove, the command checks that the current directory's `.mcp.json`, where a failed add falls back to, can take the entry. If it cannot (for example, it is not valid JSON), nothing is removed and the command exits 1.
