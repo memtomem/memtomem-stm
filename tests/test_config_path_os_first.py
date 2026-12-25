@@ -542,15 +542,15 @@ async def test_lifespan_starts_and_reports_a_looped_config_path(tmp_path, monkey
     )
 
 
-# ``_unreachable_parent_step``: the CLI's check for a spelling the OS reads as
+# ``unreachable_parent_step``: the CLI's check for a spelling the OS reads as
 # absent because of a ``..`` it cannot step through (#1719). Each case is the OS's
 # own answer for that ``..``; ``resolve()`` would name the sibling instead.
 
 
 def _parent_step(path: Path) -> OSError | None:
-    from memtomem_stm.proxy.config import _unreachable_parent_step
+    from memtomem_stm.utils.fileio import unreachable_parent_step
 
-    return _unreachable_parent_step(path)
+    return unreachable_parent_step(path)
 
 
 def test_parent_step_through_a_missing_dir(tmp_path):

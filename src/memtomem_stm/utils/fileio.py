@@ -151,6 +151,77 @@ def read_regular_text(path: Path, encoding: str = "utf-8") -> str:
         return io.TextIOWrapper(handle, encoding=encoding).read()
 
 
+# Symlinks the walk below follows before it reports a loop, like the OS's own
+# bound on symlink traversal (40 on Linux; macOS uses 32).
+_MAX_LINK_STEPS = 40
+
+
+def unreachable_parent_step(expanded: Path) -> OSError | None:
+    """The OS's error for a ``..`` of *expanded* it cannot step through, else ``None``.
+
+    For a spelling the OS could not open, such as one ``_examine_config_path``
+    in ``proxy.config`` found absent. Non-strict
+    ``Path.resolve()`` drops a ``..`` lexically once a component before it
+    cannot be reached (missing, a file, a directory without search
+    permission), also inside the target of a dangling symlink it follows. The
+    spelling then resolves to a file the OS never reaches through it, which the
+    CLI would read and write while the server reads the path as missing (#1719).
+
+    Every judgement is an OS call on a prefix of the spelling as written: each
+    ``..`` is stepped through by ``os.stat`` of the prefix ending in it, and a
+    dangling symlink (``os.stat`` through it finds no entry) has its target
+    spliced in, the way ``resolve()`` follows it; any other refusal of a link
+    (``ELOOP``, ``EACCES``) is the OS's answer, returned as is.
+
+    From ``_cli_config_reading`` only ``FileNotFoundError`` and
+    ``NotADirectoryError`` come back: the OS walks a path left to right, so
+    when it answers ENOENT or ENOTDIR for the whole spelling no prefix can
+    answer EACCES or ELOOP (those already fail ``_examine_config_path``). The
+    other branches guard a direct call and a path that changes mid-walk.
+
+    Always ``None`` on Windows: Win32 normalizes ``..`` lexically before it
+    looks anything up, so ``resolve()`` already reads such a spelling as the OS
+    does, and a stat of ``missing\\sub\\..`` would refuse a file ``init``
+    can create. Extended-length (``\\\\?\\``) paths skip that normalization
+    and are not examined. Never raises.
+    """
+    if sys.platform == "win32":
+        return None
+    try:
+        parts = list(expanded.parts)
+        links = 0
+        i = 0
+        while i < len(parts):
+            prefix = Path(*parts[: i + 1])
+            if parts[i] == "..":
+                try:
+                    os.stat(prefix)
+                except OSError as exc:
+                    return exc
+            elif os.path.islink(prefix):
+                try:
+                    os.stat(prefix)
+                except (FileNotFoundError, NotADirectoryError):
+                    links += 1
+                    if links > _MAX_LINK_STEPS:
+                        return OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(expanded))
+                    target = prefix.parent / os.readlink(prefix)
+                    parts = [*target.parts, *parts[i + 1 :]]
+                    i = 0
+                    continue
+                except OSError as exc:
+                    # The OS refuses this link outright (ELOOP past its own
+                    # symlink limit, EACCES): splicing a target in would walk
+                    # a path the OS never takes.
+                    return exc
+            i += 1
+    except OSError as exc:  # ``readlink`` of a link removed mid-walk
+        return exc
+    except ValueError:  # an embedded NUL: ``_examine_config_path`` reports it
+        return None
+    return None
+
+
 def atomic_write_text(
     path: Path,
     content: str,
@@ -174,6 +245,9 @@ def atomic_write_text(
     Failure during the temp write removes the temp and re-raises, so the
     target is left untouched.
 
+    Raises the OS's own error, before anything is created, for a path with a
+    ``..`` the OS cannot step through, also inside a symlink's target.
+
     :param path: Destination path. ``~`` is expanded and the path is
         resolved before the write so callers can pass user-relative paths.
     :param content: Text payload.
@@ -196,7 +270,19 @@ def atomic_write_text(
         writers (single sources of truth that ``mms init`` refuses to
         recreate), leave it off for high-frequency hot-path writers.
     """
-    resolved = path.expanduser().resolve()
+    expanded = path.expanduser()
+    try:
+        os.stat(expanded)
+    except OSError:
+        # The caller may have read this spelling as absent. ``resolve()`` below
+        # could still name an existing file, by dropping a ``..`` the OS cannot
+        # step through, and the write would replace it.
+        step = unreachable_parent_step(expanded)
+        if step is not None:
+            raise step from None
+    except ValueError:  # an embedded NUL: ``resolve()`` reports it
+        pass
+    resolved = expanded.resolve()
     if ensure_parent:
         resolved.parent.mkdir(parents=True, exist_ok=True, mode=parent_mode)
     fd, tmp_path = tempfile.mkstemp(
