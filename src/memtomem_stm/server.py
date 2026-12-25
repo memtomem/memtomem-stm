@@ -314,9 +314,9 @@ def _make_proxy_handler(pm: ProxyManager, server_name: str, tool_name: str):  # 
     # returned envelope passes through ``convert_result`` and the
     # lowlevel handler verbatim — preserving structuredContent,
     # result-level _meta, isError, and content order end to end.
-    async def proxy_tool(**kwargs: object) -> CallToolResult:
+    async def proxy_tool(proxied_arguments: dict[str, object]) -> CallToolResult:
         try:
-            result = await pm.call_tool(server_name, tool_name, dict(kwargs))
+            result = await pm.call_tool(server_name, tool_name, proxied_arguments)
         except Exception as exc:
             raise ToolError(pm.safe_upstream_error(server_name, exc)) from None
         return to_call_tool_result(result)

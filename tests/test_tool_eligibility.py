@@ -976,9 +976,9 @@ class TestManagerWireIn:
         server = MCPServer("task-support-test")
 
         def _handler(info):
-            async def proxy_tool(**kwargs: object):
+            async def proxy_tool(proxied_arguments: dict[str, object]):
                 return to_call_tool_result(
-                    await mgr.call_tool(info.server, info.original_name, dict(kwargs))
+                    await mgr.call_tool(info.server, info.original_name, proxied_arguments)
                 )
 
             return proxy_tool
