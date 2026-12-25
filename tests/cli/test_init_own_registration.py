@@ -620,6 +620,31 @@ def test_the_note_names_a_competing_variable_of_this_environment(hosts, monkeypa
     result = _init_beside_other(hosts, "--client", "json")
     assert "other" in hosts.names("user")
     assert "This environment sets MEMTOMEM_STM_PROXY," in result.stderr
+    # The entry itself is right, so no step names it.
+    assert ".mcp.json (project):" not in result.stderr
+
+
+def test_an_entry_that_is_wrong_too_is_named_beside_the_environment(hosts, monkeypatch):
+    monkeypatch.setenv("MEMTOMEM_STM_PROXY", "{}")
+    hosts.put("project", NAME, _stm(hosts.old))
+    result = _init_beside_other(hosts, "--client", "json")
+    assert "This environment sets MEMTOMEM_STM_PROXY," in result.stderr
+    assert ".mcp.json (project):" in result.stderr
+
+
+def test_nothing_is_said_to_be_left_when_the_only_original_was_replaced(hosts, monkeypatch):
+    """Replace removed it, the add failed, and ``.mcp.json`` kept another entry."""
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_mcp_choice", lambda: 1)
+    hosts.put("user", NAME, FOREIGN)
+    hosts.put("project", NAME, _stm(hosts.old))
+    hosts.fails["add"] = 1
+    args = ["init", "--no-validate", "--prune-originals", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n2\n")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {}
+    assert hosts.backups() == [(NAME, "claude-user", FOREIGN)]
+    assert "were left in place" not in result.output
 
 
 @pytest.mark.parametrize(

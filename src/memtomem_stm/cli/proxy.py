@@ -7789,18 +7789,21 @@ def _entry_args_usable(raw: object) -> bool:
     )
 
 
-def _reads_proxy_config(raw: object, config_path: Path) -> bool:
+def _reads_proxy_config(raw: object, config_path: Path, *, ambient: bool = True) -> bool:
     """Whether a host entry is shown to start STM on *config_path*, an existing file (#1886).
 
     Accepts the shapes STM registers and refuses what it would have to resolve
     as settings does. An entry that names no config reads what its client
     passes on, else the default file. The client's environment is not known, so
     the default file and this process's variable must both be *config_path*.
+    ``ambient=False`` leaves out the competing names of this process.
     """
     env = _entry_env(raw)
     if env is None or not isinstance(raw, dict):
         return False
-    if _competing_config_path_names(env) or _competing_config_path_names(os.environ):
+    if _competing_config_path_names(env):
+        return False
+    if ambient and _competing_config_path_names(os.environ):
         return False
     if not _entry_args_usable(raw):
         return False
@@ -7837,6 +7840,8 @@ def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) 
             err=True,
         )
     for entry in unproven:
+        if _reads_proxy_config(entry.raw, config_path, ambient=False):
+            continue  # only this environment stands in the way
         if entry.raw is None:
             click.echo(
                 f"  {entry.where}: the registration could not be read, or is not a stdio one with "
@@ -9433,6 +9438,8 @@ def init(
     imported_candidates = _leave_out_own_registration(
         imported_candidates, cwd, config_path=resolved, data=data
     )
+    if not imported_candidates:
+        return  # the only original was replaced: none is left to prune or to report
     entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
     if kept is not None and (kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(entries)):
         prune_all = ["mms", "prune", "--all", "--config", str(resolved)]
