@@ -249,7 +249,7 @@ def _import_from_desktop(sandbox: Path, number: str | None, *flags: str) -> tupl
     else:
         _with_number(desktop, number, servers)
     before = desktop.read_bytes()
-    args = ["init", "--no-validate", "--client", "skip", "--config", str(sandbox / "stm.json")]
+    args = ["init", "--no-validate", "--client", "json", "--config", str(sandbox / "stm.json")]
     return _mms(*args, *flags, stdin="all\n\n"), before
 
 
@@ -308,7 +308,7 @@ def test_an_entry_that_holds_the_only_such_number_is_still_pruned(sandbox):
     desktop = sandbox / "desktop.json"
     text = '{"mcpServers": {"srv": {"command": "some-server", "timeout": 1e400}}}'
     desktop.write_text(text, encoding="utf-8")
-    args = ["init", "--no-validate", "--client", "skip", "--prune-originals"]
+    args = ["init", "--no-validate", "--client", "json", "--prune-originals"]
     result = _mms(*args, "--config", str(sandbox / "stm.json"), stdin="all\n\n")
     assert result.exit_code == 0, result.output
     assert json.loads(desktop.read_text(encoding="utf-8")) == {"mcpServers": {}}
