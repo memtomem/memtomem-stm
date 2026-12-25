@@ -366,15 +366,17 @@ def test_replacing_an_entry_that_started_no_process_leaves_only_stm(config, host
 
 @pytest.mark.parametrize(
     "old",
-    [{}, {"type": "stdio"}, {"command": ""}],
-    ids=["env-only", "typed-without-command", "empty-command"],
+    [{}, {"type": "stdio"}, {"command": ""}, {"type": "http", "command": "legacy"}],
+    ids=["env-only", "typed-without-command", "empty-command", "remote-type-without-url"],
 )
-def test_replacing_an_entry_without_a_command_drops_its_environment(config, host, old):
+def test_replacing_an_entry_that_has_no_url_and_ran_nothing(config, host, old):
     """No ``url`` either: what decides is that nothing was started with that ``env``."""
     _mcp_json({"memtomem-stm": {**old, "env": {"OPERATOR_FLAG": "old"}}})
     result = _register(config, "json", "--replace-registration")
     assert result.exit_code == 0, result.output
-    assert _stm_entry()["env"] == proxy_mod._registration_command(config)[2]
+    entry = _stm_entry()
+    assert entry.get("type") == ("stdio" if old.get("type") == "stdio" else None)
+    assert entry["env"] == proxy_mod._registration_command(config)[2]
 
 
 @pytest.mark.parametrize(
