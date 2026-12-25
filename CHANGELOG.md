@@ -100,7 +100,7 @@ changes inline only. See the deprecation policy in
   stdout UTF-8 unless `PYTHONIOENCODING` names another encoding. Text output
   is not part of this: `mms list` and `mms stats` without `--json` can still
   fail, or lose characters, on a stdout that cannot encode a name, which is
-  issue #1901 (issue #1872).
+  issue #1901 (#1902, issue #1872).
 
 ## [0.8.5] — 2026-12-25
 
