@@ -833,9 +833,32 @@ def claude_post_tool_handlers() -> tuple[Path, list[tuple[str, Any]] | None]:
 def _serialize(fmt: str, data: dict[str, Any]) -> str:
     """Serialize merged config back to its on-disk format (trailing newline)."""
     if fmt == "json":
-        return _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
+        # ``allow_nan=False``: ``inf`` and ``nan`` would be written as literals
+        # that are not JSON (#1876). They are valid TOML.
+        return _json_dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     text = tomli_w.dumps(data)
     return text if text.endswith("\n") else text + "\n"
+
+
+def _serialize_change(path: Path, fmt: str, data: dict[str, Any]) -> str:
+    """:func:`_serialize` for a config about to be rewritten, or the refusal.
+
+    ``json.loads`` reads ``1e400`` as ``inf`` and accepts the literals ``NaN``
+    and ``Infinity``. Written back they are not JSON, and a strict parser then
+    refuses the whole file, so such a config is not rewritten (#1876).
+    """
+    try:
+        return _serialize(fmt, data)
+    except RecursionError as exc:
+        raise _too_deep_to_rewrite(path) from exc
+    except ValueError as exc:
+        if fmt != "json":
+            raise
+        raise HookInstallError(
+            f"{path} holds a number STM cannot write as JSON (one beyond the range of a "
+            "float, or a NaN or Infinity literal); refusing to modify it. Fix the number, "
+            "then re-run."
+        ) from exc
 
 
 def _render_block(host_tag: str, command: str) -> str:
@@ -897,10 +920,15 @@ def plan_install(
 
     try:
         new_data = spec.install_fn(host_tag, copy.deepcopy(base), command, matcher_for(host_tag))
-        new_text = _serialize(spec.fmt, new_data)
         unchanged = new_data == base
     except RecursionError as exc:
         raise _too_deep_to_rewrite(path) from exc
+    # Serialized only for a write: a config that stays as it is is not refused
+    # for what it holds elsewhere.
+    if current_text is not None and unchanged:
+        new_text = current_text
+    else:
+        new_text = _serialize_change(path, spec.fmt, new_data)
 
     if current is None:
         status, changed = "create", True
@@ -956,9 +984,9 @@ def plan_uninstall(host_tag: str) -> HookChange:
     try:
         new_data = spec.uninstall_fn(host_tag, copy.deepcopy(base))
         changed = new_data != base
-        new_text = _serialize(spec.fmt, new_data)
     except RecursionError as exc:
         raise _too_deep_to_rewrite(path) from exc
+    new_text = _serialize_change(path, spec.fmt, new_data) if changed else current_text
     return HookChange(
         host_tag=host_tag,
         label=spec.label,

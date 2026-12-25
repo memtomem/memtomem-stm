@@ -48,6 +48,19 @@ changes inline only. See the deprecation policy in
   prints a note; it used to remove them, the kept entry included, with STM
   registered nowhere. An STM started through a wrapper such as
   `uv run python -m memtomem_stm` is not recognized (#1877).
+- `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
+  `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
+  was written back that way, and a strict parser then refuses the whole file:
+  Claude Code no longer found any server in such a `.mcp.json`.
+  **Behavior change**: when the text to write would hold such a number, or a
+  `NaN` or `Infinity` literal the file already had, the file is left as it is.
+  `register`, `init` at its registration step, `prune`, `eject`,
+  `hook install` and `hook uninstall` (in a preview too) exit 1 where they
+  exited 0; `init --prune-originals` and `add --import --prune` report the
+  entry as not removed. This covers the files `mms` writes itself: `.mcp.json`
+  on registration and eject, the Claude Desktop config, and the hook files of
+  Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
+  covered. A run that changes nothing in the file is not affected (#1876).
 
 ## [0.8.5] — 2026-12-25
 
