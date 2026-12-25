@@ -76,7 +76,7 @@ changes inline only. See the deprecation policy in
   `.mcp.json` entry alone allowed the prune. **Behavior change**: in that case an
   entry that the one read finds in user or local scope counts too, and `init`
   leaves the imported originals in place unless it recognizes that entry as STM
-  on the config it has just written (issue #1896).
+  on the config it has just written (#1904, issue #1896).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
