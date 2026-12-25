@@ -13,15 +13,13 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
-- `mms add --import` counts an empty `NAME`, `--prefix`, `--command`, `--args`
-  or `--url` among the single-server inputs it rejects. The check looked at the
-  value of these five, so an empty one (`--prefix ""`, `--prefix=`) was not
-  counted. **Behavior change**: an `--import` / `--from-clients` command that
-  check let through, because every such input on it was empty, now stops there
-  with a usage error (exit 2) that names each, before the config is written;
-  and the error for a command the check already stopped names the empty ones
-  too. Drop every input the error names to get the entries the command saved
-  before (issue #1865).
+- `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
+  `--url` when passed empty, as it does when they carry a value. The check read
+  the value of these five, so `--prefix ""` or `--prefix=` was not counted.
+  **Behavior change**: the check now counts such an input, so an `--import` /
+  `--from-clients` command that reaches it with one stops with the usage error
+  (exit 2) naming every single-server input passed, before the config is
+  written. Remove the inputs it names to run the import (#1881, issue #1865).
 
 ## [0.8.5] — 2026-12-25
 
