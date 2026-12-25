@@ -234,7 +234,7 @@ class TestManagerIngest:
             with caplog.at_level(logging.DEBUG):
                 for info in mgr.get_proxy_tools():
 
-                    async def proxy_tool(**kwargs: object) -> str:
+                    async def proxy_tool(proxied_arguments: dict[str, object]) -> str:
                         return "ok"
 
                     register_proxy_tool(server, proxy_tool, info)

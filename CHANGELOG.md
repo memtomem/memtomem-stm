@@ -97,6 +97,10 @@ changes inline only. See the deprecation policy in
   STM itself is not on the list, run it with `--yes` in place of `--dry-run`.
   The `mms register` command that a skip prints now carries the `--config` of
   this setup (#1885).
+- With `mcp` 2.4.0 or later installed, the proxy server no longer prints one
+  `MCPDeprecationWarning` per proxied tool to its stderr. The handler it
+  registers took `**kwargs`, which mcp 3.0 is to refuse; it now takes the
+  client's arguments as one dict (#1832).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.
