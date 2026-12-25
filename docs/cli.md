@@ -220,6 +220,8 @@ Replacing a Claude Code registration removes the user-scope entry and adds a new
 - If `claude mcp remove` does not report success, nothing is added and the command exits 1. This is what happens to a registration in local or project scope: `claude mcp get memtomem-stm` finds it, but only user scope is replaced.
 - If the add fails and the entry goes to `.mcp.json`, the output says that the user-scope registration was removed. Choosing Replace at the prompt does not cover a `memtomem-stm` entry the file already has: that one is kept as it is, and the output says that it was not checked. If the fallback fails too, the command exits 1 and says that STM is registered nowhere by this run.
 
+A client's JSON config that holds a number STM cannot write back is not rewritten: a number beyond the range of a float, such as `1e400`, or a `NaN` or `Infinity` literal, which is not JSON although Python reads it. Written back, each would become a literal that a strict parser refuses for the whole file. `register` exits 1 and leaves `.mcp.json` as it is, and so does `init` at its registration step, with the proxy config already saved; a replacement in Claude Code checks this before the remove, where its fallback would write the file. An entry that is kept is not affected, because nothing is written. The same rule holds wherever `mms` rewrites such a file: [`prune`](#prune) for the Claude Desktop config, and [`eject`](#eject) for that config and `.mcp.json`, exit 1 with the file untouched, `init --prune-originals` and `add --import --prune` report the entry as not removed and exit 0, and `mms hook install` and `mms hook uninstall` refuse for Claude Code's and Cursor's hook files, in a preview too. `prune --dry-run` and `eject --dry-run` do not check. An entry in `.mcp.json` or in Claude Code's own config is pruned by `claude mcp remove`, which this rule does not cover. The rule looks at the text to be written, so a change that itself takes the only such number out of the file goes through.
+
 If `claude mcp add` times out, is killed or cannot be run (a missing CLI aside), on a first registration too, the entry may or may not have been added. The command does not fall back to `.mcp.json`, because that could leave two registrations; it exits 1 and names the lookup to run by hand. `init` does the same after it has saved the config, and prunes nothing.
 
 For Claude Code and Codex the pre-check runs `<client> mcp get` and waits up to 15 seconds for each name, because `claude mcp get` starts a registered server before it answers. If a lookup times out, fails to run or ends with a status other than 0 or 1, the command adds nothing, exits 1, and names the lookup to run by hand. A client CLI that is not installed is not such a case: Claude Code falls back to `.mcp.json`, and Codex reports the missing CLI. `init` does the same at its registration step, after the config is saved. When `init` keeps an `mms` entry, it also leaves the imported servers' original client entries in place, even with `--prune-originals`: the `mms` server may not be STM, and it may be one of those originals. Run [`prune`](#prune) once STM is registered. The same holds when `init` keeps a `memtomem-stm` entry in Claude Code or `.mcp.json` that it does not recognize as STM: the pre-check matched the name only. In Claude Code every scope that STM can read and that has the name must hold STM, and its user config must be readable. In a linked worktree STM does not read local scope. An STM started through a wrapper such as `uv run python -m memtomem_stm` is not recognized either. A `memtomem-stm` entry kept in Codex is not checked.
@@ -1198,6 +1200,12 @@ Options:
   --inherit-runtime-env           Do not serialize daemon, timeout, or query-
                                   persistence settings.
 ```
+
+A JSON hook config (Claude Code, Cursor) that holds a number beyond the range of
+a float, or a `NaN` or `Infinity` literal, is not rewritten: install and
+uninstall exit 1, with or without `--apply`, when the file as they would write
+it still holds such a number, and exit 0 as before when they would not change
+the file. See [`register`](#register).
 
 Install and uninstall manage the handlers `mms hook install` writes, and no
 others. A handler is install's own when all three hold:

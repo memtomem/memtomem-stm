@@ -1928,6 +1928,16 @@ class _McpJsonRefusal(Exception):
 
 _MCP_JSON_ABORTED = "    Registration aborted; the file was not modified."
 
+# ``json.loads`` reads ``1e400`` as ``inf`` and accepts the literals ``NaN`` and
+# ``Infinity``; ``json.dumps`` would write each of them back as a literal that is
+# not JSON, which a strict parser refuses for the whole file (#1876). The
+# writers of a client's JSON config serialize with ``allow_nan=False`` and
+# refuse with this wording. The value is not shown.
+_UNWRITABLE_NUMBER = (
+    "a number STM cannot write as JSON (one beyond the range of a float, or a NaN or "
+    "Infinity literal)"
+)
+
 
 def _plan_mcp_json_for_stm(
     mcp_path: Path,
@@ -2051,7 +2061,14 @@ def _plan_mcp_json_for_stm(
         entry["env"] = {**(current_env or {}), **env}
     servers["memtomem-stm"] = entry
     try:
-        return "written", json.dumps(existing, indent=2) + "\n"
+        return "written", json.dumps(existing, indent=2, allow_nan=False) + "\n"
+    except ValueError as exc:
+        # One line: ``--json`` keeps the last one only.
+        what = f"holds {_UNWRITABLE_NUMBER}"
+        raise _McpJsonRefusal(
+            f"{shown} {what}",
+            f"{shown} {what}. Registration aborted; the file was not modified.",
+        ) from exc
     except RecursionError as exc:
         # The decoder above survived this file's nesting; the encoder runs at
         # a deeper stack and may not (#1280). Same outcome as a parse failure.
@@ -7162,9 +7179,11 @@ def _desktop_json_remove_entry(name: str) -> tuple[bool, str | None]:
     # encoder survives differs by interpreter (#1279), and a failure here must
     # leave the host file as it was.
     try:
-        serialized = _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
+        serialized = _json_dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except RecursionError:
         return (False, f"{path} is nested too deeply to rewrite")
+    except ValueError:
+        return (False, f"{path} holds {_UNWRITABLE_NUMBER}, so it was not rewritten")
     # Keep the host's own mode, as the restore counterpart
     # (``_json_config_set_entry``) does; removing an entry is not a reason
     # to change who can read the file.
@@ -10780,9 +10799,12 @@ def _json_config_set_entry(
         existing["mcpServers"] = servers
     servers[name] = entry
     try:
-        serialized = _json_dumps(existing, indent=2, ensure_ascii=False) + "\n"
+        serialized = _json_dumps(existing, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except RecursionError:
         return (False, f"{path} is nested too deeply to rewrite — fix or move it aside and retry")
+    except ValueError:
+        # The number can be in the file or in the entry being restored.
+        return (False, f"{path} would hold {_UNWRITABLE_NUMBER}; nothing was written")
     try:
         atomic_write_text(
             path,
