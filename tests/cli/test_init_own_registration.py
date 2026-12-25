@@ -404,6 +404,42 @@ def test_an_unreadable_claude_config_does_not_vouch_for_a_kept_entry(hosts, monk
     assert "may not be STM" in result.output
 
 
+@pytest.mark.parametrize(
+    ("scope", "stm", "pruned"),
+    [("user", False, False), ("local", False, False), ("user", True, True)],
+    ids=["foreign-user", "foreign-local", "stm-user"],
+)
+def test_a_kept_entry_is_checked_in_one_read_of_the_claude_config(
+    hosts, monkeypatch, scope, stm, pruned
+):
+    """The file can become unreadable right after it was judged readable (#1896)."""
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put(scope, NAME, _stm(hosts.config) if stm else FOREIGN)
+    hosts.put("desktop", "other", OTHER)
+    # Only "other": importing the foreign entry too would parse the broken file.
+    found = [cand.name for cand in proxy_mod._discover_candidates(Path.cwd())]
+    kept_entries = proxy_mod._kept_entries
+    read_config = proxy_mod.read_claude_global_config
+    reads: list[Any] = []
+
+    def read_then_break() -> Any:
+        reads.append(read_config())
+        hosts.claude_json.write_text("{broken", encoding="utf-8")
+        return reads[-1]
+
+    def check(cwd: Path) -> Any:
+        with monkeypatch.context() as patch:
+            patch.setattr(proxy_mod, "read_claude_global_config", read_then_break)
+            return kept_entries(cwd)
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", "claude", pick=str(found.index("other") + 1))
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert ("may not be STM" in result.output) is not pruned
+    assert [read.unread for read in reads] == [None]
+
+
 # ------------------------------------- the kept STM reads another proxy config
 
 UNPROVEN = "is not known to read"
