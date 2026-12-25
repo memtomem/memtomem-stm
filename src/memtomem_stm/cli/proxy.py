@@ -1939,6 +1939,11 @@ _UNWRITABLE_NUMBER = (
 )
 
 
+# What a server entry says only about reaching a remote server. STM's entry is a
+# stdio one, so a replacement drops these; a ``type`` other than ``"stdio"`` too.
+_REMOTE_ENTRY_FIELDS = ("url", "headers", "headersHelper", "oauth")
+
+
 def _plan_mcp_json_for_stm(
     mcp_path: Path,
     server_cmd: str,
@@ -2044,7 +2049,21 @@ def _plan_mcp_json_for_stm(
     # On explicit refresh, retain fields STM does not own and merge environment
     # values key-by-key.  This preserves host-specific metadata and operator
     # variables while updating only the command/args and managed STM keys.
+    # What says how to reach another server is not retained: beside STM's
+    # command, a ``type`` and ``url`` still name that server (#1883).
     entry: dict[str, Any] = dict(current_entry or {})
+    # ``env`` is carried only from an entry that started a process. One that did
+    # not configured nothing with it, and keeping it would hand it to STM.
+    # Claude Code 2.1.354 also skips an entry whose ``type`` is null.
+    started_a_process = (
+        entry.get("type", "stdio") == "stdio" and _plugin_server_transport(entry) == "stdio"
+    )
+    if not started_a_process:
+        entry.pop("env", None)
+    for field in _REMOTE_ENTRY_FIELDS:
+        entry.pop(field, None)
+    if entry.get("type") != "stdio":
+        entry.pop("type", None)
     entry["command"] = server_cmd
     if server_args:
         entry["args"] = server_args
@@ -6527,7 +6546,10 @@ def _plain_identifier(value: object) -> TypeGuard[str]:
 
 
 def _plugin_server_transport(raw: dict[str, Any]) -> str | None:
-    """Transport of a plugin server entry, reading only ``type`` / ``command`` / ``url``."""
+    """Transport of a plugin server entry, reading only ``type`` / ``command`` / ``url``.
+
+    The ``.mcp.json`` writer asks it too, whether an entry it replaces was stdio.
+    """
     type_hint = raw.get("type")
     if type_hint is not None and not isinstance(type_hint, str):
         return None

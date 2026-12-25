@@ -120,7 +120,10 @@ Windows and GUI-launched clients. New registrations also pin shared-daemon use,
 the effective surfacing timeout, and non-persistent query text in the host
 environment. Existing registrations are kept unchanged unless
 `--replace-registration` is explicit; a JSON/Codex refresh preserves unrelated
-environment values, and JSON refreshes preserve unknown host fields.
+environment values, and JSON refreshes preserve unknown host fields. In a JSON
+refresh the exceptions are the fields that reach a remote server, which are
+removed, and `env`, which is kept only from a stdio entry that has a command
+(see [`register`](cli.md#register)).
 
 ```bash
 mms register --client claude

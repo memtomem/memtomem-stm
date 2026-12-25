@@ -154,6 +154,29 @@ def test_a_replaced_project_entry_is_not_pruned(hosts):
     assert hosts.backups() == [(NAME, "mcp-json", FOREIGN)]
 
 
+@pytest.mark.parametrize("prune", [True, False], ids=["prune", "no-prune"])
+def test_a_replaced_remote_project_entry_leaves_only_stm(hosts, prune):
+    """The entry kept ``type`` and ``url``, so it still read as the original (#1883)."""
+    old = {"type": "http", "url": "https://example.invalid/mcp", "headers": {"X-Key": "old"}}
+    hosts.put("project", NAME, old)
+    flags = ("--client", "json", "--replace-registration", "--allow-project-configs")
+    result = _init(hosts, *flags, prune=prune)
+    assert result.exit_code == 0, result.output
+    # The raw entry: ``_starts_stm`` reads only the command and the arguments.
+    entry = json.loads(hosts.mcp_json.read_text(encoding="utf-8"))["mcpServers"][NAME]
+    assert set(entry) == {"command", "args", "env"}
+    assert entry["command"] == os.path.abspath(sys.executable)
+    assert hosts.backups() == [(NAME, "mcp-json", old)]
+    origin = hosts.origin()
+    assert origin["original"] == old
+    assert origin["source"]["pruned"] is True
+    preview = CliRunner().invoke(
+        cli, ["prune", "--all", "--dry-run", "--json", "--config", str(hosts.config)]
+    )
+    assert preview.exit_code == 0, preview.output
+    assert json.loads(preview.stdout)["planned"] == []
+
+
 def test_the_same_original_in_another_client_is_still_pruned(hosts):
     hosts.put("user", NAME, FOREIGN)
     hosts.put("desktop", NAME, FOREIGN)
