@@ -1,4 +1,7 @@
-"""``mms init`` must not remove, or advise removing, the registration it made or kept (#1877).
+"""What ``mms init`` leaves in the clients after its registration step.
+
+It must not remove, or advise removing, the registration it made or kept
+(#1877), and when registration is skipped it removes nothing (#1885).
 
 Nor may it remove the originals when the kept registration reads another proxy
 config, where nothing would serve them (#1886).
@@ -50,6 +53,7 @@ class _Hosts:
         self.old.write_text('{"upstream_servers": {}}', encoding="utf-8")
         self.fails: dict[str, Exception | int] = {}
         self.codex_snapshot: Any = None
+        self.added: list[list[str]] = []
 
     def _doc(self, scope: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
         path = {"project": self.mcp_json, "desktop": self.desktop}.get(scope, self.claude_json)
@@ -105,6 +109,7 @@ class _Hosts:
                 ok = self.drop(scope, name)
             else:
                 ok = name not in self._doc(scope)[2]
+                self.added.append(argv)
                 if ok:
                     self.put(scope, name, self._added(argv, "-e"))
         return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
@@ -755,7 +760,132 @@ def test_a_link_to_the_same_config_still_prunes(hosts):
     assert UNPROVEN not in result.output
 
 
+# --------------------------------------------------- registration was skipped
+
+
+SKIPPED = "because this run did not register STM"
+
+
+def _look(config: Path) -> str:
+    argv = ["mms", "prune", "--all", "--config", str(config.resolve()), "--dry-run"]
+    return proxy_mod._shell_join(argv)
+
+
+def _origin_rows(config: Path, name: str) -> list[dict[str, Any]]:
+    origin = json.loads(config.read_text(encoding="utf-8"))["upstream_servers"][name]["origin"]
+    return [origin["source"], *origin.get("duplicates", [])]
+
+
+@pytest.mark.parametrize("prune", [True, False], ids=["prune-originals", "no-flag"])
+@pytest.mark.parametrize(
+    "flags",
+    [("--client", "skip"), ("--mcp", "skip"), ("--json",)],
+    ids=["client-skip", "mcp-skip", "json-without-a-client"],
+)
+def test_a_skipped_registration_removes_nothing(hosts, flags, prune):
+    hosts.put("user", NAME, FOREIGN)
+    hosts.put("user", "other", OTHER)
+    hosts.put("desktop", "other", OTHER)
+    scopes = ("user", "desktop")
+    before = {scope: hosts.names(scope) for scope in scopes}
+    result = _init(hosts, *flags, prune=prune)
+    assert result.exit_code == 0, result.output
+    assert {scope: hosts.names(scope) for scope in scopes} == before
+    assert hosts.backups() == []
+    rows = [*_origin_rows(hosts.config, NAME), *_origin_rows(hosts.config, "other")]
+    assert [(row["pruned"], row.get("pruned_at")) for row in rows] == [(False, None)] * 3
+    assert SKIPPED in result.stderr
+    assert _look(hosts.config) in result.stderr
+    assert "claude mcp remove" not in result.output
+    if "--json" in flags:
+        assert json.loads(result.stdout)["client"] == "skip"
+
+
+def test_a_skip_beside_an_stm_that_is_registered_removes_nothing(hosts):
+    """That STM was not looked at: it can serve another config."""
+    hosts.put("project", NAME, STM)
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "skip")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {"other": "other-server"}
+    assert SKIPPED in result.stderr
+
+
+def test_a_skip_records_nothing_for_an_imported_stm(hosts, monkeypatch):
+    """Discovery offers this entry, but it is STM's own: nothing replaced it."""
+    monkeypatch.setattr(sys, "executable", str(hosts.root / "stm-interpreter"))
+    command, args, env = proxy_mod._registration_command(hosts.config)
+    hosts.put("user", NAME, {"command": command, "args": args, "env": env})
+    result = _init(hosts, "--client", "skip")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {NAME: "stm"}
+    assert hosts.backups() == []
+    assert [row["pruned"] for row in _origin_rows(hosts.config, NAME)] == [False]
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["after-the-save", "before-the-save"])
+def test_skip_at_the_prompt_does_not_ask_about_the_originals(hosts, monkeypatch, early):
+    """The prompt comes before the save when ``.mcp.json`` is the proxy config."""
+    config = hosts.mcp_json if early else hosts.config
+    asked: list[bool] = []
+
+    def answer_skip() -> int:
+        asked.append(config.exists())
+        return 3
+
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_mcp_choice", answer_skip)
+    monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
+    monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+    monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", lambda *_a: pytest.fail("asked"))
+    hosts.put("user", "other", OTHER)
+    args = ["init", "--no-validate", "--config", str(config)]
+    result = CliRunner().invoke(cli, args, input="\n")  # the prefix
+    assert result.exit_code == 0, result.output
+    assert asked == [not early]
+    assert hosts.names("user") == {"other": "other-server"}
+    assert SKIPPED in result.stderr
+    assert _look(config) in result.stderr
+
+
+def test_the_steps_a_skip_prints_end_with_stm_only(hosts):
+    """Another config at the default path must not be the one that gets registered."""
+    default = hosts.root / "home" / ".memtomem" / "stm_proxy.json"
+    default.parent.mkdir()
+    default.write_text('{"enabled": true, "upstream_servers": {}}', encoding="utf-8")
+    hosts.put("user", "other", OTHER)
+    skipped = _init(hosts, "--client", "skip")
+    assert skipped.exit_code == 0, skipped.output
+    assert hosts.names("user") == {"other": "other-server"}
+
+    [step] = [line for line in skipped.stdout.splitlines() if "re-run this wizard" in line]
+    register = proxy_mod._split_args(step.split("`")[1])[1:]
+    registered = CliRunner().invoke(cli, [*register, "--client", "claude"])
+    assert registered.exit_code == 0, registered.output
+    [added] = hosts.added
+    assert f"MEMTOMEM_STM_PROXY__CONFIG_PATH={hosts.config.resolve()}" in added
+
+    look = proxy_mod._split_args(skipped.stderr.strip().split("removed with: ")[1])[1:]
+    assert look[-1] == "--dry-run"
+    preview = CliRunner().invoke(cli, look)
+    assert preview.exit_code == 0, preview.output
+    assert "other-server" in preview.output
+    assert hosts.names("user") == {NAME: "stm", "other": "other-server"}
+    pruned = CliRunner().invoke(cli, [*look[:-1], "--yes"])
+    assert pruned.exit_code == 0, pruned.output
+    assert hosts.names("user") == {NAME: "stm"}
+    assert [row["pruned"] for row in _origin_rows(hosts.config, "other")] == [True]
+
+
 # ------------------------------------------------------------------- controls
+
+
+def test_a_registration_under_json_still_prunes(hosts):
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "claude", "--json")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {NAME: "stm"}
+    assert [row["pruned"] for row in _origin_rows(hosts.config, "other")] == [True]
 
 
 @pytest.mark.parametrize("scope", ["user", "local", "project"])

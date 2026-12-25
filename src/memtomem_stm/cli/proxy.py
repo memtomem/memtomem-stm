@@ -1263,6 +1263,10 @@ def _check_registration_policy_before_write(
 # Registration commands still write "memtomem-stm"; they and doctor look for both.
 _REGISTRATION_ALIAS = "mms"
 
+# What the registration step returns, in place of a kept entry's name, when the
+# user chose to register nothing (#1885).
+_REGISTRATION_SKIPPED = "skip"
+
 # How long a registration command waits for one ``mcp get``. ``claude mcp get``
 # starts a registered server before it answers, and that server is this gateway
 # connecting to its upstreams: 5.15 s was measured with five of them.
@@ -1286,9 +1290,14 @@ def _host_knows_server(
         return None
 
 
-def _register_command_hint(client: str, config_path: Path, *, replacing: bool = False) -> str:
-    """``mms register`` for *client* and this config, quoted for a sentence."""
-    argv = ["mms", "register", "--client", client]
+def _register_command_hint(
+    client: str | None, config_path: Path, *, replacing: bool = False
+) -> str:
+    """``mms register`` for this config, quoted for a sentence.
+
+    Without a *client* it is the command that asks for one.
+    """
+    argv = ["mms", "register", *(["--client", client] if client is not None else [])]
     if replacing:
         argv.append("--replace-registration")
     command = _shell_join([*argv, "--config", str(config_path)])
@@ -2216,7 +2225,10 @@ def _emit_skip_hints(config_path: Path = _DEFAULT_CONFIG) -> None:
         f"{json_args}{json_env} }} }} }}"
     )
     click.echo("")
-    click.echo(f"  Or run {_hdr('`mms register`')} later to re-run this wizard.")
+    # With the config: a bare ``mms register`` can pick another one, and the
+    # originals of this one could then be pruned with nothing serving them.
+    again = _register_command_hint(None, config_path)
+    click.echo(f"  Or run {_hdr(again)} later to re-run this wizard.")
 
 
 def _prompt_mcp_choice() -> int:
@@ -2348,10 +2360,11 @@ def _run_mcp_integration(
 ) -> str | None:
     """Run the 3-way MCP registration flow.
 
-    Returns the name of the entry that was kept in place of a registration:
-    ``memtomem-stm``, or the alias (#1861). That is a name match, so a caller
-    must not go on as if STM were known to be registered. Every other outcome
-    that does not raise is ``None``, ``skip`` included.
+    Returns ``None`` only when this run registered STM. Otherwise it returns
+    :data:`_REGISTRATION_SKIPPED`, or the name of the entry that was kept in
+    place of a registration: ``memtomem-stm``, or the alias (#1861). That is a
+    name match, so a caller must not go on as if STM were known to be
+    registered.
 
     Called by both ``mms init`` (after config save) and ``mms register``
     (post-init re-entry path).
@@ -2376,7 +2389,7 @@ def _run_mcp_integration(
     if client_mode == "skip":
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return None
+        return _REGISTRATION_SKIPPED
 
     server_cmd, server_args, server_env = _registration_command(config_path)
     if client_mode == "codex":
@@ -2473,7 +2486,7 @@ def _run_mcp_integration(
     if choice == 3:
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return None
+        return _REGISTRATION_SKIPPED
 
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
@@ -7884,19 +7897,10 @@ def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bo
     if kept is None:
         return True
     entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
-    if kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(entries):
-        prune_all = ["mms", "prune", "--all", "--config", str(config_path)]
-        if kept == _REGISTRATION_ALIAS:
-            then = f"remove them with: {_shell_join(prune_all)}"
-        else:
-            # A look first: an STM started through a wrapper that discovery
-            # does not recognize can be on that list itself.
-            then = f"see what can be removed with: {_shell_join([*prune_all, '--dry-run'])}"
-        click.echo(
-            f"{_warn('Note:')} the imported servers' original client entries were left in "
-            f"place, because the server named '{kept}' may not be STM. Once STM "
-            f"is registered, {then}",
-            err=True,
+    kept_alias = kept == _REGISTRATION_ALIAS
+    if kept_alias or not _kept_entry_is_stm(entries):
+        _echo_originals_left(
+            f"the server named '{kept}' may not be STM", config_path, look_first=not kept_alias
         )
         return False
     unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, config_path)]
@@ -9059,7 +9063,8 @@ def _init_resumes_named_config(kwargs: dict[str, Any]) -> bool:
         "registrations from the source MCP clients mms can write, so tools "
         "route through STM only; a Cursor registration is reported with the "
         "manual edit instead. TTY callers get a single y/N prompt (default "
-        "No); non-TTY scripted callers must pass the flag explicitly."
+        "No); non-TTY scripted callers must pass the flag explicitly. When "
+        "registration is skipped, nothing is removed and this prompt is not shown."
     ),
 )
 @click.option(
@@ -9441,7 +9446,7 @@ def init(
         )
 
     click.echo("")
-    kept = _run_mcp_integration(
+    not_registered = _run_mcp_integration(
         _MCP_MODE_TO_CHOICE.get(mcp_mode) if mcp_mode else None,
         client_mode=client_mode,
         config_path=resolved,
@@ -9462,12 +9467,18 @@ def init(
     # * TTY + no flag → single y/N confirm, default No.
     # * non-TTY + no flag → skip; fall through to the #203 hint-only warning.
     # Matches ``mms add --import --prune`` semantics via ``_handle_source_prune``.
+    # * registration was skipped → nothing is pruned or asked: this run gave no
+    #   client a way to reach the servers through STM (#1885).
     # * a server named ``mms`` was kept, or one named ``memtomem-stm`` that is
     #   not STM → nothing is pruned: STM may not be registered, and the kept
     #   entry can be one of the imported originals itself (#1861, #1877).
     # * the kept STM is not shown to read this config → nothing is pruned: no
     #   client would reach the imported servers (#1886).
     if not imported_candidates:
+        return
+    if not_registered == _REGISTRATION_SKIPPED:
+        # Before the replaced originals are looked for: a skip replaced none.
+        _echo_originals_left("this run did not register STM", resolved, look_first=True)
         return
     cwd = Path.cwd()
     # Before the kept check: a replacement can remove one original and then
@@ -9479,7 +9490,7 @@ def init(
         return  # the only original was replaced: none is left to prune or to report
 
     def may_prune() -> bool:
-        return _may_prune_beside_kept(kept, cwd, resolved)
+        return _may_prune_beside_kept(not_registered, cwd, resolved)
 
     if not may_prune():
         return
@@ -9489,6 +9500,24 @@ def init(
         config_path=resolved,
         data=data,
         recheck=may_prune,
+    )
+
+
+def _echo_originals_left(reason: str, config_path: Path, *, look_first: bool) -> None:
+    """Say that ``init`` pruned nothing, and the command for once STM is registered.
+
+    *look_first* gives its ``--dry-run``: an STM started through a wrapper that
+    discovery does not recognize can be on that list itself.
+    """
+    prune_all = ["mms", "prune", "--all", "--config", str(config_path)]
+    if look_first:
+        then = f"see what can be removed with: {_shell_join([*prune_all, '--dry-run'])}"
+    else:
+        then = f"remove them with: {_shell_join(prune_all)}"
+    click.echo(
+        f"{_warn('Note:')} the imported servers' original client entries were left in "
+        f"place, because {reason}. Once STM is registered, {then}",
+        err=True,
     )
 
 
