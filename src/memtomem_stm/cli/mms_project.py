@@ -588,6 +588,7 @@ def route_cmd(
     # ``cli._defaults`` module so runtime resolution and help text stay aligned.
     from memtomem_stm.cli.proxy import (
         _backup_config_snapshot,
+        _config_text,
         _examine_cli_config,
         _load,
         _read_config_text,
@@ -682,6 +683,7 @@ def route_cmd(
                 ),
                 path=str(path),
             )
+        _config_text(path, data)  # before the backup, which a refused save would leave behind
         backup: Path | None = None
         if path.exists():
             # Guarded like the first read in `_load` (#1095).

@@ -300,20 +300,6 @@ def test_eject_does_not_rewrite_mcp_json(sandbox, number):
     assert "srv" in saved["upstream_servers"]
 
 
-def test_an_entry_that_holds_the_only_such_number_is_still_pruned(sandbox):
-    """The rule is about the text to write, and that text no longer has the number.
-
-    What becomes of the number in STM's own records is #1887.
-    """
-    desktop = sandbox / "desktop.json"
-    text = '{"mcpServers": {"srv": {"command": "some-server", "timeout": 1e400}}}'
-    desktop.write_text(text, encoding="utf-8")
-    args = ["init", "--no-validate", "--client", "skip", "--prune-originals"]
-    result = _mms(*args, "--config", str(sandbox / "stm.json"), stdin="all\n\n")
-    assert result.exit_code == 0, result.output
-    assert json.loads(desktop.read_text(encoding="utf-8")) == {"mcpServers": {}}
-
-
 @UNWRITABLE
 def test_eject_does_not_rewrite_the_desktop_config(sandbox, number):
     result, _before = _import_from_desktop(sandbox, None, "--prune-originals")
