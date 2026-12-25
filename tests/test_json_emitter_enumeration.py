@@ -50,7 +50,10 @@ ALLOWLIST: dict[str, tuple[int, str]] = {
         "parse. Routing these 25 individually would have been worse — the "
         "budget probes measure ``len`` of a re-dumped tree, so they would "
         "count a form six characters shorter per surrogate than the one "
-        "delivered, and the non-JSON tiers reach ``TextContent`` unparsed.",
+        "delivered, and the non-JSON tiers reach ``TextContent`` unparsed. "
+        "Not counted, because it writes through ``json.JSONEncoder``: "
+        "``_shorten_long_strings`` parses with plain ``json.loads`` and hands "
+        "back nothing that fails its own ``.encode()``.",
     ),
     "proxy/selection_eval.py": (
         2,

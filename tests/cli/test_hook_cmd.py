@@ -1059,6 +1059,30 @@ def test_compress_reserves_sentinel_from_budget(monkeypatch: pytest.MonkeyPatch)
     assert out["stdout"] == f"{_COMPRESS_SENTINEL}\nBODY"
 
 
+@pytest.mark.parametrize("min_retention", [0.5, 0.65])
+def test_cut_json_object_is_not_padded_past_min_retention(min_retention):
+    """The cut stops before a six-character escape, five characters short of the
+    budget and just below 0.65 of the source; it must not be padded (#1846)."""
+    stdout = json.dumps({"log": "a" * 850 + " " + "\x01" * 100, "ok": True})
+    cfg = HookCompressionConfig(enabled=True, max_chars=959, min_retention=min_retention)
+    out = maybe_compress_builtin(_bash_call({"stdout": stdout}), cfg)
+    if min_retention == 0.65:
+        assert out is None
+    else:
+        body = out["stdout"].removeprefix(f"{_COMPRESS_SENTINEL}\n")
+        assert body == body.rstrip()
+        assert json.loads(body)["ok"] is True
+        assert len(out["stdout"]) < 0.65 * len(stdout) < cfg.max_chars
+
+
+@pytest.mark.parametrize("min_retention", [0.5, 0.65])
+def test_trailing_spaces_of_the_output_are_kept(min_retention):
+    stdout = "ok\n" * 30 + "FAIL" + " " * 20
+    cfg = HookCompressionConfig(enabled=True, max_chars=85, min_retention=min_retention)
+    out = maybe_compress_builtin(_bash_call({"stdout": stdout}), cfg)
+    assert out["stdout"].endswith("FAIL" + " " * 20)
+
+
 def test_compress_skipped_when_budget_below_sentinel():
     # max_chars only validates gt=0, so it can be configured below the
     # sentinel prefix length. Prepending the sentinel anyway would EXPAND
