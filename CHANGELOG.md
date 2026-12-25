@@ -38,6 +38,16 @@ changes inline only. See the deprecation policy in
   `--from-clients` command that reaches it with one stops with the usage error
   (exit 2) naming every single-server input passed, before the config is
   written. Remove the inputs it names to run the import (#1881, issue #1865).
+- `mms init` no longer removes the STM registration it has just made, or advises
+  removing it, when an imported server was itself named `memtomem-stm` and
+  `--replace-registration` or the Replace prompt replaced it. The replaced
+  original is backed up and, if that succeeds, recorded as pruned, also without
+  `--prune-originals`. **Behavior change**: when `init` keeps a `memtomem-stm`
+  entry in Claude Code or `.mcp.json` that it does not recognize as STM, it
+  leaves every imported original in place, even with `--prune-originals`, and
+  prints a note; it used to remove them, the kept entry included, with STM
+  registered nowhere. An STM started through a wrapper such as
+  `uv run python -m memtomem_stm` is not recognized (#1877).
 
 ## [0.8.5] — 2026-12-25
 

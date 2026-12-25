@@ -1794,7 +1794,8 @@ class OriginSource(BaseModel):
     ``claude-project``, the ``.mcp.json`` path for ``mcp-json``, the
     ``.cursor/mcp.json`` path for ``cursor-project``."""
     pruned: bool = False
-    """``True`` once this source's host entry was removed by a prune writer.
+    """``True`` once this source's host entry was removed by a prune writer, or
+    replaced by STM's own registration during ``mms init`` and backed up.
     Per-source rather than per-entry because prune permits partial failure
     across the primary source and its duplicates."""
     pruned_at: str | None = None

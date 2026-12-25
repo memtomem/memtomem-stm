@@ -2203,10 +2203,10 @@ def _register_in_mcp_json(
     server_env: dict[str, str],
     *,
     replacing: bool,
-) -> bool:
+) -> str | None:
     """Register in the current directory's ``.mcp.json`` and print the paste hints.
 
-    ``True`` when an entry named after the alias was kept instead.
+    Returns the name of the entry that was kept instead, if one was.
     """
     mcp_path, outcome = _write_mcp_json_for_stm(
         Path.cwd(),
@@ -2225,8 +2225,8 @@ def _report_mcp_json_outcome(
     *,
     config_path: Path,
     replacing: bool,
-) -> bool:
-    """Print what became of ``.mcp.json``; ``True`` when an alias entry was kept."""
+) -> str | None:
+    """Print what became of ``.mcp.json``; the name of the entry that was kept, if any."""
     if outcome == "alias":
         _keep_alias_registration(
             ".mcp.json",
@@ -2235,13 +2235,13 @@ def _report_mcp_json_outcome(
             config_path=config_path,
             replacing=replacing,
         )
-        return True
+        return _REGISTRATION_ALIAS
     if outcome == "written":
         click.echo(f"  {_ok('Wrote')} {mcp_path}")
     else:
         _echo_kept_registration(mcp_path)
     _emit_mcp_paste_hints()
-    return False
+    return "memtomem-stm" if outcome == "kept" else None
 
 
 def _fall_back_to_mcp_json(
@@ -2253,7 +2253,7 @@ def _fall_back_to_mcp_json(
     *,
     replacing: bool,
     removed: bool,
-) -> bool:
+) -> str | None:
     """Register in ``.mcp.json`` after ``claude mcp add`` failed for *reason*.
 
     *removed* says the Claude Code registration was removed first. The entry
@@ -2286,9 +2286,7 @@ def _fall_back_to_mcp_json(
             f"{reason}{gone}, and this run registered STM nowhere: {failure}. Once that is "
             f"fixed, run {_register_command_hint('claude', config_path)}"
         )
-    alias_kept = _report_mcp_json_outcome(
-        mcp_path, outcome, config_path=config_path, replacing=replacing
-    )
+    kept = _report_mcp_json_outcome(mcp_path, outcome, config_path=config_path, replacing=replacing)
     if removed:
         now = (
             "the 'memtomem-stm' entry this project's .mcp.json already had was kept as it is "
@@ -2301,7 +2299,7 @@ def _fall_back_to_mcp_json(
             f"{now}.",
             err=_SETUP_JSON_MODE.get(),
         )
-    return alias_kept
+    return kept
 
 
 def _run_mcp_integration(
@@ -2311,13 +2309,13 @@ def _run_mcp_integration(
     config_path: Path = _DEFAULT_CONFIG,
     replace_registration: bool = False,
     answered_choice: int | None = None,
-) -> bool:
+) -> str | None:
     """Run the 3-way MCP registration flow.
 
-    Returns ``True`` when a server named after the alias was kept in place of
-    a registration (#1861). That is a name match, so a caller must not go on as
-    if STM were known to be registered. Every other outcome that does not
-    raise is ``False``, ``skip`` included.
+    Returns the name of the entry that was kept in place of a registration:
+    ``memtomem-stm``, or the alias (#1861). That is a name match, so a caller
+    must not go on as if STM were known to be registered. Every other outcome
+    that does not raise is ``None``, ``skip`` included.
 
     Called by both ``mms init`` (after config save) and ``mms register``
     (post-init re-entry path).
@@ -2342,7 +2340,7 @@ def _run_mcp_integration(
     if client_mode == "skip":
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return False
+        return None
 
     server_cmd, server_args, server_env = _registration_command(config_path)
     if client_mode == "codex":
@@ -2359,11 +2357,11 @@ def _run_mcp_integration(
                 config_path=config_path,
                 replacing=replace_registration,
             )
-            return True
+            return _REGISTRATION_ALIAS
         if registered is not None:
             if not replace_registration:
                 click.echo(f"  {_ok('Kept existing Codex registration.')}")
-                return False
+                return registered
             # Replacing is remove-then-add, and ``add`` can fail. Capture a
             # rollback FIRST and refuse to remove anything we could not put
             # back exactly — a failed add would otherwise leave the user with
@@ -2416,7 +2414,7 @@ def _run_mcp_integration(
                         "failure above is resolved"
                     )
             raise click.ClickException(message)
-        return False
+        return None
 
     if client_mode == "json":
         _SETUP_RESOLVED_CLIENT.set("json")
@@ -2439,7 +2437,7 @@ def _run_mcp_integration(
     if choice == 3:
         _SETUP_RESOLVED_CLIENT.set("skip")
         _emit_skip_hints(config_path)
-        return False
+        return None
 
     if choice == 1:
         _SETUP_RESOLVED_CLIENT.set("claude")
@@ -2466,7 +2464,7 @@ def _run_mcp_integration(
                 config_path=config_path,
                 replacing=replace_registration,
             )
-            return True
+            return _REGISTRATION_ALIAS
         if registered is not None:
             click.echo(f"{_warn('Note:')} memtomem-stm is already registered with Claude Code.")
             if replace_registration:
@@ -2483,7 +2481,7 @@ def _run_mcp_integration(
                 action = 1
             if action == 1:
                 click.echo(f"  {_ok('Kept existing registration.')}")
-                return False
+                return registered
             # The remove runs first, and a failed add falls back to
             # ./.mcp.json below. If that fallback is the proxy config it is
             # refused, after the old registration is already gone (#1648).
@@ -2542,7 +2540,7 @@ def _run_mcp_integration(
         success, reason = _register_with_claude_code(server_cmd, server_args, env=server_env)
         if success:
             click.echo(f"  {_ok('Registered with Claude Code (user scope).')}")
-            return False
+            return None
 
         if reason not in ("not_installed", "failed"):
             gone = "the previous registration was removed, and " if removed else ""
@@ -6191,20 +6189,11 @@ def _stm_identity_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
 _EJECT_TARGETS_HELP = "claude-user | claude-project[:PATH] | mcp-json[:PATH] | claude-desktop"
 
 
-def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
-    """Scan known MCP-client configs and return importable candidates.
+def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
+    """The server table of each known MCP-client config, in discovery order.
 
-    Each is a :class:`_DiscoveredCandidate`, which is where the shape of one
-    scanned host entry is documented. The first source to claim a name wins.
-
-    A later source claiming the same name is one of two things, and the name
-    alone does not say which (#981). A same-name entry whose identity matches
-    the winner is the same server registered twice, and joins the winner's
-    ``duplicates`` as a record of its own so provenance and the prune backup
-    log can address every source. A same-name entry that is a **different**
-    server joins ``conflicts`` instead. No prune execution, backup or
-    provenance consumer reads that list — only the reporting helpers do — so
-    the entry is named to the operator and otherwise left alone.
+    Prints nothing. A config that is missing or cannot be read has
+    no table here; the two are not told apart.
     """
     sources: list[_DiscoveredSource] = []
 
@@ -6301,7 +6290,25 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
                     servers=servers,
                 )
             )
+    return sources
 
+
+def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
+    """Scan known MCP-client configs and return importable candidates.
+
+    Each is a :class:`_DiscoveredCandidate`, which is where the shape of one
+    scanned host entry is documented. The first source to claim a name wins.
+
+    A later source claiming the same name is one of two things, and the name
+    alone does not say which (#981). A same-name entry whose identity matches
+    the winner is the same server registered twice, and joins the winner's
+    ``duplicates`` as a record of its own so provenance and the prune backup
+    log can address every source. A same-name entry that is a **different**
+    server joins ``conflicts`` instead. No prune execution, backup or
+    provenance consumer reads that list — only the reporting helpers do — so
+    the entry is named to the operator and otherwise left alone.
+    """
+    sources = _discovered_sources(cwd)
     seen: dict[str, _DiscoveredCandidate] = {}
     warned_unreadable: set[tuple[tuple[str, ...], str, str]] = set()
     for source in sources:
@@ -7610,6 +7617,107 @@ def _handle_source_prune(
         _print_manual_prune_rows(manual)
         _print_conflict_rows(imported_candidates)
     return pruned, failed, manual
+
+
+def _holds_stm(raw: object) -> bool:
+    """Whether a host entry starts STM, as far as discovery can tell.
+
+    The launcher this process registers counts too: discovery does not know it
+    when the interpreter's file name is not a ``python*`` one.
+    """
+    from memtomem_stm.utils.exec_env import safe_module_argv
+
+    entry = _normalize_client_entry(raw) if isinstance(raw, dict) else None
+    if entry is None:
+        return False
+    own = [os.path.abspath(sys.executable), *safe_module_argv("memtomem_stm")[1:]]
+    return _is_self_reference(entry) or [entry.get("command"), *entry.get("args", [])] == own
+
+
+def _kept_entry_is_stm(cwd: Path) -> bool:
+    """Whether the ``memtomem-stm`` entry a registration kept is STM (#1877).
+
+    The registration step matched it by name only. ``claude mcp get`` answers
+    for any scope, so every scope that holds the name must hold STM. A Claude
+    Code config that cannot be read, or no entry found, is a no. Codex is not
+    an import source, so its entry is taken at its name.
+    """
+    client = _SETUP_RESOLVED_CLIENT.get()
+    if client == "codex":
+        return True
+    kinds = {"mcp-json"}
+    if client == "claude":
+        kinds |= _CLAUDE_GLOBAL_CONFIG_KINDS
+        if read_claude_global_config().unread is not None:
+            return False
+    held = [
+        source.servers["memtomem-stm"]
+        for source in _discovered_sources(cwd)
+        if source.spec.kind in kinds and "memtomem-stm" in source.servers
+    ]
+    return bool(held) and all(_holds_stm(raw) for raw in held)
+
+
+def _leave_out_own_registration(
+    imported_candidates: list[_DiscoveredCandidate],
+    cwd: Path,
+    *,
+    config_path: Path,
+    data: dict[str, Any],
+) -> list[_DiscoveredCandidate]:
+    """The candidates without the slots STM's registration has taken (#1877).
+
+    They were discovered before the registration, and an imported server named
+    ``memtomem-stm`` can have been replaced by STM's own entry since. Its slots
+    are read again, and only those that still hold the original stay, so that
+    the prune and its hints never name STM's entry. Reading the files covers
+    two paths to one file, which a record of what was replaced would not.
+
+    An original that is gone from its slot is backed up and marked pruned here,
+    as the prune would have done. If the backup fails it is not marked.
+    """
+    name = "memtomem-stm"
+    if not any(cand.name == name for cand in imported_candidates):
+        return imported_candidates
+    now = {source.spec.label: source.servers for source in _discovered_sources(cwd)}
+    remaining: list[_DiscoveredCandidate] = []
+    replaced: list[tuple[str, str]] = []
+    pruned_at = utc_now_iso()
+    for cand in imported_candidates:
+        if cand.name != name:
+            remaining.append(cand)
+            continue
+        originals = []
+        for reg in cand.registrations:
+            held = now.get(reg.source, {}).get(name)
+            if held == reg.raw and not _holds_stm(held):
+                originals.append(reg)
+        if originals:
+            conflicts = tuple(
+                c for c in cand.conflicts if not _holds_stm(now.get(c.source, {}).get(name))
+            )
+            remaining.append(
+                replace(originals[0], duplicates=tuple(originals[1:]), conflicts=conflicts)
+            )
+        for reg in cand.registrations:
+            # Taken by STM, or gone: a failed add that fell back to .mcp.json
+            # leaves the slot it removed empty. A table that is missing or
+            # could not be read says neither.
+            table = now.get(reg.source)
+            if table is None or (name in table and not _holds_stm(table[name])):
+                continue
+            ok, err = _append_pruned_backup(name, reg.source_ref, reg.raw, pruned_at)
+            if ok:
+                replaced.append((name, reg.source))
+            else:
+                click.echo(
+                    f"{_warn('Warning:')} the original '{name}' entry is no longer in {reg.source} "
+                    f"and could not be backed up: {_disp(err or '')}",
+                    err=True,
+                )
+    if _mark_pruned_sources(data["upstream_servers"], imported_candidates, replaced, pruned_at):
+        _save(config_path, data)
+    return remaining
 
 
 def _report_prune_results(
@@ -9085,7 +9193,7 @@ def init(
         )
 
     click.echo("")
-    alias_kept = _run_mcp_integration(
+    kept = _run_mcp_integration(
         _MCP_MODE_TO_CHOICE.get(mcp_mode) if mcp_mode else None,
         client_mode=client_mode,
         config_path=resolved,
@@ -9106,20 +9214,35 @@ def init(
     # * TTY + no flag → single y/N confirm, default No.
     # * non-TTY + no flag → skip; fall through to the #203 hint-only warning.
     # Matches ``mms add --import --prune`` semantics via ``_handle_source_prune``.
-    # * a server named ``mms`` was kept → nothing is pruned: it may not be STM,
-    #   and it can be one of the imported originals itself (#1861).
-    if imported_candidates and alias_kept:
-        prune_later = _shell_join(["mms", "prune", "--all", "--config", str(resolved)])
+    # * a server named ``mms`` was kept, or one named ``memtomem-stm`` that is
+    #   not STM → nothing is pruned: STM may not be registered, and the kept
+    #   entry can be one of the imported originals itself (#1861, #1877).
+    if not imported_candidates:
+        return
+    cwd = Path.cwd()
+    # Before the kept check: a replacement can remove one original and then
+    # fall back to a ``.mcp.json`` that keeps another.
+    imported_candidates = _leave_out_own_registration(
+        imported_candidates, cwd, config_path=resolved, data=data
+    )
+    if kept is not None and (kept == _REGISTRATION_ALIAS or not _kept_entry_is_stm(cwd)):
+        prune_all = ["mms", "prune", "--all", "--config", str(resolved)]
+        if kept == _REGISTRATION_ALIAS:
+            then = f"remove them with: {_shell_join(prune_all)}"
+        else:
+            # A look first: an STM started through a wrapper that discovery
+            # does not recognize can be on that list itself.
+            then = f"see what can be removed with: {_shell_join([*prune_all, '--dry-run'])}"
         click.echo(
             f"{_warn('Note:')} the imported servers' original client entries were left in "
-            f"place, because the server named '{_REGISTRATION_ALIAS}' may not be STM. Once STM "
-            f"is registered, remove them with: {prune_later}",
+            f"place, because the server named '{kept}' may not be STM. Once STM "
+            f"is registered, {then}",
             err=True,
         )
-    elif imported_candidates:
-        _handle_source_prune(
-            imported_candidates, prune=prune_originals, config_path=resolved, data=data
-        )
+        return
+    _handle_source_prune(
+        imported_candidates, prune=prune_originals, config_path=resolved, data=data
+    )
 
 
 def _recheck_fresh_init_target(path: Path, resolved: Path) -> None:
