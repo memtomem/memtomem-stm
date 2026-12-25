@@ -1,4 +1,4 @@
-"""``truncate`` on a flat JSON object whose long strings overflow (#1846)."""
+"""``truncate`` on a JSON object whose long strings overflow (#1846, #1879)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ import json
 
 import pytest
 
-from memtomem_stm.proxy.compression import TruncateCompressor, auto_select_strategy
+from memtomem_stm.proxy.compression import (
+    _MAX_JSON_DEPTH,
+    TruncateCompressor,
+    auto_select_strategy,
+)
 from memtomem_stm.proxy.config import CompressionStrategy
 
 
@@ -65,6 +69,41 @@ class TestCompressor:
         assert kept["error"] == data["error"]
         assert len(out) == len(out.rstrip()) == 2000
 
+    def test_nested_values_are_kept_whole_at_every_budget_that_holds_them(self):
+        """Including a nested string far past the length that is cut at the top."""
+        data = {
+            "body": "line\n" * 300,
+            "labels": [{"name": "bug", "ids": [1, 2]}, {"name": "p1", "ids": []}],
+            "user": {"login": "a", "bio": "b" * 200, "ok": None},
+            "state": "open",
+        }
+        text = json.dumps(data)
+        least = len(json.dumps({**data, "body": "..."}))
+        for budget in range(least, len(text)):
+            out = _cut(text, budget)
+            assert budget - 5 <= len(out) <= budget
+            kept = json.loads(out)
+            assert list(kept) == list(data)
+            for key in ("labels", "user", "state"):
+                assert json.dumps(kept[key]) == json.dumps(data[key]), (budget, key)
+            if kept["body"] != data["body"]:
+                assert kept["body"].endswith("...")
+                assert data["body"].startswith(kept["body"][:-3])
+        assert _json_or_none(_cut(text, least - 1)) is None
+
+    @pytest.mark.parametrize("over", [0, 1])
+    def test_nesting_past_the_limit_is_cut_by_position(self, over):
+        """The object itself is one level of the limit every tier shares."""
+        depth = _MAX_JSON_DEPTH - 1 + over
+        nested = "[" * depth + "]" * depth
+        text = '{"log": "' + "x y " * 1000 + '", "deep": ' + nested + ', "exit_code": 1}'
+        out = _cut(text, 2000)
+        if over:
+            assert "(truncated, original:" in out
+        else:
+            assert nested in out
+            assert out.endswith('"exit_code": 1}')
+
     @pytest.mark.parametrize("char", ["\x01", "\n", '"', "\\", "\u2028", "😀", "한"])
     def test_a_cut_never_splits_an_escape(self, char):
         data = {"a": char * 200, "b": "x" + char * 200, "ok": True}
@@ -95,8 +134,10 @@ class TestCompressor:
         "text",
         [
             '{"log": "%s"}',
-            '{"log": "%s", "exit_code": 1, "tags": []}',
-            '{"log": "%s", "exit_code": 1, "meta": {}}',
+            '{"log": "%s", "meta": {"n": 9007199254740993.0}}',
+            '{"log": "%s", "meta": {"n": "FAIL", "n": "OK"}}',
+            '{"log": "%s", "tags": ["\\ud800"]}',
+            '{"ok": true, "meta": {"log": "%s"}}',
             '["%s", 1]',
             '{"n": 9007199254740993.0, "log": "%s"}',
             '{"n": 1.00, "log": "%s"}',
@@ -111,8 +152,10 @@ class TestCompressor:
         ],
         ids=[
             "one_key",
-            "nested_list",
-            "nested_dict",
+            "nested_precision",
+            "nested_duplicate_key",
+            "nested_surrogate",
+            "nested_long_string_only",
             "list_root",
             "precision",
             "trailing_zero",

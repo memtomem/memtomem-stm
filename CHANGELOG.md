@@ -11,6 +11,24 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Changed
+
+- `truncate` also keeps the keys that follow a long string when the JSON object
+  holds nested values, such as an issue with `labels` and `user`. 0.8.5 did
+  this for flat objects only (#1874), so an over-budget
+  `{"stdout": …, "exit_code": 1, "tags": ["x"]}` still lost its exit code and
+  tags. **Behavior change**:
+  `truncate`, chosen by `auto` or configured, cuts only the long top-level
+  strings of such an object and returns JSON with every key and with each
+  nested object or array whole, where it returned the start of the text. A
+  large nested value leaves less room for the strings; when the object does not
+  fit even with `"..."` for each long string, or is nested more than 512 levels
+  deep, the text is cut by position as before. An object whose values are all
+  objects keeps its own path. The same holds where another strategy falls back
+  to `truncate`, and for Bash output in `mms hook`. The response cache is
+  emptied once, on its first successful open after the upgrade (#1880, issue
+  #1879).
+
 ## [0.8.5] — 2026-12-25
 
 ### Upgrade notes
