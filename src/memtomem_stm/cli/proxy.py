@@ -4036,6 +4036,60 @@ def _hook_status_line(
     return [f"{indent}status: {', '.join(parts)}{scope}"]
 
 
+def _mcp_strategies(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The ``mcp_strategies`` JSON value: MCP rows by tool, then strategy.
+
+    ``value`` is a summary's ``mcp_strategies`` (``None`` when it was not read
+    or could not be), from ``_read_mcp_strategies``. Tools are ordered by calls;
+    within one, the recorded strategies by calls, then the calls that recorded
+    none, then the errors.
+    """
+    if value is None:
+        return None
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in value["rows"]:
+        entry = {key: row[key] for key in ("strategy", "is_error", "calls")}
+        grouped.setdefault((row["server"], row["tool"]), []).append(entry)
+    by_tool: list[dict[str, Any]] = [
+        {
+            "server": server,
+            "tool": tool,
+            "strategies": sorted(
+                entries,
+                key=lambda e: (
+                    e["is_error"],
+                    e["strategy"] is None,
+                    -e["calls"],
+                    e["strategy"] or "",
+                ),
+            ),
+        }
+        for (server, tool), entries in sorted(
+            grouped.items(),
+            key=lambda item: (-sum(e["calls"] for e in item[1]), str(item[0])),
+        )
+    ]
+    return {"scope": value["scope"], "by_tool": by_tool}
+
+
+def _strategy_line(strategies: list[dict[str, Any]], all_time: bool) -> str:
+    """``strategy:`` counts printed under one MCP row of the per-tool table.
+
+    The arrow of a recorded label (``none→metadata_bypass``) prints as ``->``:
+    a redirected stdout can use a code page without it.
+    """
+    parts = []
+    for entry in strategies:
+        if entry["is_error"]:
+            name = "error"
+        elif entry["strategy"] is None:
+            name = "not recorded"
+        else:
+            name = _disp(entry["strategy"].replace("→", "->"))
+        parts.append(f"{name} {entry['calls']:,}")
+    return f"      strategy: {', '.join(parts)}{'  (retained rows)' if all_time else ''}"
+
+
 def _hook_host_lines(
     hosts: list[dict[str, Any]] | None,
     indent: str,
@@ -4167,10 +4221,12 @@ def _render_compression_block(
     hook_by_host: list[dict[str, Any]] | None = None,
     hook_status: dict[str, Any] | None = None,
     total_hook_status: dict[str, Any] | None = None,
+    mcp_strategies: dict[str, Any] | None = None,
 ) -> None:
-    """``hook_status`` is read with the hook summary, ``total_hook_status`` with
-    ``summary``: a line printed under a figure has to come from that figure's
-    snapshot, or a write between the reads shows more statuses than calls."""
+    """``hook_status`` is read with the hook summary, ``total_hook_status`` and
+    ``mcp_strategies`` with ``summary``: a line printed under a figure has to
+    come from that figure's snapshot, or a write between the reads shows more
+    statuses than calls."""
     raw_rollup = summary.get("rollup")
     rollup: dict[str, Any] | None = raw_rollup if isinstance(raw_rollup, dict) else None
     click.echo(_hdr("Proxy / Compression" if rollup is None else "Proxy / Compression (all time)"))
@@ -4295,6 +4351,11 @@ def _render_compression_block(
             f"  {'SERVER':<14} {'TOOL':<28} {'CALLS':>6} {'ORIG':>10} {'COMP':>10} {'SAVED%':>7}"
         )
         click.echo(_hdr(header))
+        strategies = {
+            (entry["server"], entry["tool"]): entry["strategies"]
+            for entry in (mcp_strategies or {}).get("by_tool", [])
+        }
+        none_shown = False
         for row in by_tool:
             saved_pct = float(row["saved_ratio"]) * 100
             # Truncate first, then escape: the slice keeps its existing
@@ -4306,6 +4367,18 @@ def _render_compression_block(
                 f"  {_disp(str(row['server'])[:14]):<14} {_disp(str(row['tool'])[:28]):<28} "
                 f"{row['calls']:>6} {row['original_chars']:>10,} "
                 f"{row['compressed_chars']:>10,} {saved_pct:>6.1f}%"
+            )
+            # Judged as printed: cleaning alone can take a character off each
+            # call, and a row that reads 0.0% needs its reason all the same.
+            recorded = strategies.get((row["server"], row["tool"]))
+            if recorded and float(f"{saved_pct:.1f}") <= 0:
+                click.echo(_strategy_line(recorded, all_time=rollup is not None))
+                none_shown = none_shown or any(e["strategy"] == "none" for e in recorded)
+        if none_shown:
+            click.echo(
+                "  strategy `none`: compression was skipped, because the tool is set to none, the\n"
+                "    response was within its token budget, or auto chose none. The label does not\n"
+                "    say which."
             )
 
 
@@ -4742,6 +4815,8 @@ def stats(
         # Also unfiltered: a lone host's status line hangs under this total,
         # so it has to come from the same snapshot.
         with_hook_status=source_filter in (None, "hook"),
+        # From this read alone: the per-tool table is printed from it.
+        with_mcp_strategies=True,
     )
     # ``--source`` scopes the compression rows only; unset, report each source
     # beside the aggregate so one high-volume source cannot hide another's ratio.
@@ -4773,6 +4848,8 @@ def stats(
     status_rows: Any = hook_summary.pop("hook_status", None) if hook_summary else None
     hook_status = _hook_status(status_rows)
     total_rows: Any = compression.pop("hook_status", None)
+    strategy_rows: Any = compression.pop("mcp_strategies", None)
+    mcp_strategies = _mcp_strategies(strategy_rows)
     total_hook_status = hook_status if compression is hook_summary else _hook_status(total_rows)
     # Only proxied tools are cached, so ``--source hook`` has no cache block.
     cache = (
@@ -4800,31 +4877,32 @@ def stats(
     )
 
     if as_json:
-        click.echo(
-            _json_dumps(
-                {
-                    "config_path": str(resolved),
-                    "config_status": config_status,
-                    "enabled": proxy_cfg.enabled,
-                    "servers": len(proxy_cfg.upstream_servers),
-                    "tool_filter": tool_filter,
-                    "source_filter": source_filter,
-                    "data_source": data_source,
-                    "compression_scope": "all_time" if all_time else "retained",
-                    "compression": compression,
-                    "compression_by_source": compression_by_source,
-                    "hook_by_host": hook_by_host,
-                    "hook_status": hook_status,
-                    "cache": cache,
-                    "progressive_scope": progressive["scope"],
-                    "progressive": progressive,
-                    "surfacing_scope": surfacing["scope"],
-                    "surfacing": surfacing,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        payload = {
+            "config_path": str(resolved),
+            "config_status": config_status,
+            "enabled": proxy_cfg.enabled,
+            "servers": len(proxy_cfg.upstream_servers),
+            "tool_filter": tool_filter,
+            "source_filter": source_filter,
+            "data_source": data_source,
+            "compression_scope": "all_time" if all_time else "retained",
+            "compression": compression,
+            "compression_by_source": compression_by_source,
+            "hook_by_host": hook_by_host,
+            "hook_status": hook_status,
+            "mcp_strategies": mcp_strategies,
+            "cache": cache,
+            "progressive_scope": progressive["scope"],
+            "progressive": progressive,
+            "surfacing_scope": surfacing["scope"],
+            "surfacing": surfacing,
+        }
+        # A recorded label holds an arrow (``none→metadata_bypass``), which a
+        # redirected stdout can lack (cp1252). Its JSON escape parses to the
+        # same value and leaves names in the payload readable. The arrow can
+        # only sit inside a string: everything ``dumps`` adds is ASCII.
+        text = _json_dumps(payload, indent=2, ensure_ascii=False)
+        click.echo(text.replace("→", "\\u2192"))
         return
 
     click.echo(f"Config : {resolved} ({config_status})")
@@ -4843,6 +4921,7 @@ def stats(
         hook_by_host=hook_by_host,
         hook_status=hook_status,
         total_hook_status=total_hook_status,
+        mcp_strategies=mcp_strategies,
     )
     if cache is not None:
         click.echo("")

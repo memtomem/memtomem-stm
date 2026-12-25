@@ -956,6 +956,7 @@ def read_compression_summary(
     source: str | None = None,
     *,
     with_hook_status: bool = False,
+    with_mcp_strategies: bool = False,
 ) -> dict[str, object]:
     """Aggregate per-``(server, tool)`` compression stats read-only from disk.
 
@@ -986,9 +987,19 @@ def read_compression_summary(
     the two describe the same rows. Under ``source=None`` they are the hook
     share of the totals. ``source='mcp'``, an unavailable summary or a failed
     read leaves it ``None``.
+
+    ``with_mcp_strategies`` adds an ``mcp_strategies`` key the same way: the
+    retained ``source='mcp'`` rows by recorded strategy, see
+    :func:`_read_mcp_strategies`. ``source='hook'``, an unavailable summary or
+    a failed read leaves it ``None``.
     """
     return _read_compression(
-        db_path, tool=tool, source=source, all_time=False, with_hook_status=with_hook_status
+        db_path,
+        tool=tool,
+        source=source,
+        all_time=False,
+        with_hook_status=with_hook_status,
+        with_mcp_strategies=with_mcp_strategies,
     )
 
 
@@ -998,6 +1009,7 @@ def read_compression_all_time(
     source: str | None = None,
     *,
     with_hook_status: bool = False,
+    with_mcp_strategies: bool = False,
 ) -> dict[str, object]:
     """All-time compression totals: retained rows plus the daily rollup (#1316).
 
@@ -1042,10 +1054,16 @@ def read_compression_all_time(
     ``source='hook'``; its ``not_kept_calls`` are successful trimmed calls whose
     value was not kept. Both are ``None`` on a file without the ``source`` or
     ``surfacing_added_chars`` column. ``context_query`` is not kept for trimmed rows and is
-    always ``None``.
+    always ``None``. No rollup keeps the strategy either, so ``mcp_strategies``
+    counts the retained rows here too.
     """
     return _read_compression(
-        db_path, tool=tool, source=source, all_time=True, with_hook_status=with_hook_status
+        db_path,
+        tool=tool,
+        source=source,
+        all_time=True,
+        with_hook_status=with_hook_status,
+        with_mcp_strategies=with_mcp_strategies,
     )
 
 
@@ -1495,6 +1513,65 @@ def _read_hook_status(
     return result
 
 
+def _read_mcp_strategies(
+    db: sqlite3.Connection, cols: Collection[str], tool: str | None
+) -> dict[str, object] | None:
+    """Retained ``source='mcp'`` rows grouped by ``(server, tool)`` and strategy.
+
+    Returns ``{"scope": "retained", "rows": [...]}``, each row with ``server``,
+    ``tool``, ``strategy``, ``is_error`` and ``calls``. The rows counted are the
+    MCP ones behind the ``calls`` of ``by_tool``, so structured deliveries are
+    left out, as they are there. ``strategy`` is the recorded
+    ``compression_strategy``: ``None`` where the row has none, ``"other"`` for a
+    value that is not text (none is written; ``bytes`` would not serialize).
+    Error rows form one group per tool, with ``strategy`` ``None`` whatever they
+    recorded.
+
+    ``None`` when the read fails, such as on text that is not valid UTF-8: the
+    breakdown is an addition to totals that are already read, and must not cost
+    them.
+    """
+    label = "NULL"
+    if "compression_strategy" in cols:
+        label = (
+            "CASE WHEN compression_strategy IS NULL THEN NULL "
+            "WHEN typeof(compression_strategy) = 'text' THEN compression_strategy "
+            "ELSE 'other' END"
+        )
+    is_error = "CASE WHEN is_error THEN 1 ELSE 0 END" if "is_error" in cols else "0"
+    conditions = [f"NOT ({_structured_predicate(cols)})"]
+    params: list[object] = []
+    if "source" in cols:
+        conditions.append("source = 'mcp'")
+    if tool is not None:
+        conditions.append("tool = ?")
+        params.append(tool)
+    try:
+        rows = db.execute(
+            "SELECT server, tool, CASE WHEN failed THEN NULL ELSE label END AS strategy, "
+            "failed, COUNT(*) "
+            f"FROM (SELECT server, tool, {label} AS label, {is_error} AS failed "
+            f"FROM proxy_metrics WHERE {' AND '.join(conditions)}) "
+            "GROUP BY server, tool, strategy, failed",
+            params,
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return {
+        "scope": "retained",
+        "rows": [
+            {
+                "server": server,
+                "tool": tool_name,
+                "strategy": strategy,
+                "is_error": bool(failed),
+                "calls": calls,
+            }
+            for server, tool_name, strategy, failed, calls in rows
+        ],
+    }
+
+
 def _read_added_by_surfacing(
     db: sqlite3.Connection,
     cols: Collection[str],
@@ -1728,6 +1805,7 @@ def _read_compression(
     source: str | None,
     all_time: bool,
     with_hook_status: bool = False,
+    with_mcp_strategies: bool = False,
 ) -> dict[str, object]:
     summary: dict[str, object] = {
         "path": str(db_path),
@@ -1776,6 +1854,9 @@ def _read_compression(
         summary["rollup"] = rollup
     if with_hook_status:
         summary["hook_status"] = None
+    if with_mcp_strategies:
+        summary["mcp_strategies"] = None
+    want_strategies = with_mcp_strategies and source in (None, "mcp")
     # The hook rows among these totals: all of them under ``source='hook'``,
     # the hook share under no filter. Under ``'mcp'`` there are none, so the
     # value stays ``None`` rather than describing rows the totals exclude.
@@ -1837,6 +1918,8 @@ def _read_compression(
             summary["available"] = True
             if want_status:
                 summary["hook_status"] = _read_hook_status(db, (), tool, all_time=all_time)
+            if want_strategies:
+                summary["mcp_strategies"] = {"scope": "retained", "rows": []}
             return summary
 
         if source is not None and not has_source and source != "mcp":
@@ -1952,6 +2035,7 @@ def _read_compression(
             if all_time and source in (None, "mcp"):
                 mcp_surfacing = _add_trimmed(mcp_surfacing, _read_rolled_up_mcp_surfacing(db, tool))
         hook_status = _read_hook_status(db, cols, tool, all_time=all_time) if want_status else None
+        mcp_strategies = _read_mcp_strategies(db, cols, tool) if want_strategies else None
     except sqlite3.Error as exc:
         summary["error"] = exception_summary(exc)
         return summary
@@ -2038,6 +2122,8 @@ def _read_compression(
         summary["context_query"] = {"observed": query_observed, "agent": query_agent}
     if with_hook_status:
         summary["hook_status"] = hook_status
+    if with_mcp_strategies:
+        summary["mcp_strategies"] = mcp_strategies
     if all_time:
         rollup["earliest_created_at"] = earliest
         rollup["unknown_date_calls"] = unknown_dates

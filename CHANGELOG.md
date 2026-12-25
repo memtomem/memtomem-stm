@@ -11,6 +11,18 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+### Added
+
+- `mms stats`: an MCP row of the per-tool table whose `SAVED%` prints as `0.0%`
+  or below is followed by the strategies recorded for its calls, for example
+  `strategy: none 58, error 7`. The row gave no reason before. `none` covers a
+  tool set to `none`, a response within its token budget and one for which
+  `auto` chose `none`; the label does not tell them apart, and a note under the
+  table says so. Under `--all-time` the line counts the retained rows only.
+  `--json` has the counts of every MCP tool with a retained call to count in a
+  new top-level key, `mcp_strategies`. **Behavior change**: the text table has extra lines, and
+  `--json` one more key (issue #1849).
+
 ### Changed
 
 - `truncate` keeps the keys that follow a long string in a flat JSON object. It
