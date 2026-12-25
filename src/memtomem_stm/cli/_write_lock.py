@@ -327,16 +327,15 @@ def _fail(
     if json_envelope and kwargs.get("as_json"):
         import sys as _sys
 
-        from memtomem_stm.utils.json_out import dumps as _json_dumps
+        from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 
         ctx = click.get_current_context(silent=True)
         action = ctx.command.name if ctx and ctx.command.name else f.__name__
         click.echo(f"Error: {shown}", err=True)
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {"action": action, "ok": False, "error": code, "message": message, **fields},
                 indent=2,
-                ensure_ascii=False,
             )
         )
         _sys.exit(1)

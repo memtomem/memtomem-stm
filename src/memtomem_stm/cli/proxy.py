@@ -59,6 +59,7 @@ from memtomem_stm.cli._defaults import (
 # unchanged — which is what makes that move a pure refactor.
 from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
 from memtomem_stm.cli._write_lock import (
     CONFIG_ENV_REJECTED,
@@ -490,7 +491,7 @@ def _setup_json_result(action: str):  # noqa: ANN201
                         captured_err, _all_config_secret_values(config_data)
                     )
                 click.echo(captured_err, err=True, nl=False)
-            click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+            click.echo(_stdout_json(payload, indent=2))
             if exit_code:
                 raise SystemExit(exit_code)
 
@@ -3050,7 +3051,7 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
                 bundle_provenance_warnings(bundle.path) if _provenance_checked() else None
             )
     if as_json:
-        click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
+        click.echo(_stdout_json(result, sort_keys=True))
         return
     proxy_note = "" if config.enabled else "; proxy disabled"
     click.echo(
@@ -3165,7 +3166,7 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
         "env_overrides": env_fields,
     }
     if as_json:
-        click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
+        click.echo(_stdout_json(result, sort_keys=True))
     else:
         click.echo(f"{_disp(tool_key)}: {_disp(decision.decision)}")
         if decision.reason:
@@ -3492,7 +3493,7 @@ def _echo_json(payload: dict[str, Any]) -> None:
     diagnostics stay on stderr — so ``mms <cmd> --json | jq`` parses on
     success and failure alike. Same formatting as the read-only commands.
     """
-    click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+    click.echo(_stdout_json(payload, indent=2))
 
 
 def _json_fail(
@@ -3679,7 +3680,7 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
         # count keys are additive so callers can match the human summary
         # without re-deriving the pruned predicate.
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     "config_path": str(resolved),
                     "enabled": enabled,
@@ -3692,7 +3693,6 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
                     "servers": _redacted_servers_json(servers),
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -3813,7 +3813,7 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
 
     if as_json:
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     "config_path": str(resolved),
                     "config_valid": config_error is None,
@@ -3824,7 +3824,6 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
                     "effective_compression": compression_info,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -4958,11 +4957,12 @@ def stats(
             "surfacing_scope": surfacing["scope"],
             "surfacing": surfacing,
         }
-        # A recorded label holds an arrow (``none→metadata_bypass``), which a
-        # redirected stdout can lack (cp1252). Its JSON escape parses to the
-        # same value and leaves names in the payload readable. The arrow can
-        # only sit inside a string: everything ``dumps`` adds is ASCII.
-        text = _json_dumps(payload, indent=2, ensure_ascii=False)
+        # A recorded label holds an arrow (``none→metadata_bypass``). It is
+        # written as its JSON escape on a UTF-8 stdout too, where the rest of
+        # the document stays readable; on any other stdout the whole document
+        # is ASCII already and this changes nothing. The arrow can only sit
+        # inside a string: everything ``dumps`` adds is ASCII.
+        text = _stdout_json(payload, indent=2)
         click.echo(text.replace("→", "\\u2192"))
         return
 
@@ -10116,7 +10116,7 @@ def tune(
             payload = _tune_json_payload(
                 [], [], resolved=resolved, since_hours=since_hours, tool_filter=tool_filter
             )
-            click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+            click.echo(_stdout_json(payload, indent=2))
             return
         click.echo(note)
         return
@@ -10186,7 +10186,7 @@ def tune(
         payload = _tune_json_payload(
             changes, skipped, resolved=resolved, since_hours=since_hours, tool_filter=tool_filter
         )
-        click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(payload, indent=2))
         return
 
     if not changes:
@@ -13848,12 +13848,12 @@ def health(
     obs_tools_hint = _hidden_obs_tools_hint()
 
     # JSON output format matches ``status --json`` / ``list --json`` (indent=2,
-    # ensure_ascii=False) so scripts piping the three commands through the
-    # same formatter don't hit one compact-one-line outlier.
+    # readable on a UTF-8 stdout) so scripts piping the three commands through
+    # the same formatter don't hit one compact-one-line outlier.
     if not servers:
         if as_json:
             click.echo(
-                _json_dumps(
+                _stdout_json(
                     {
                         "servers": {},
                         "config_valid": config_error is None,
@@ -13864,7 +13864,6 @@ def health(
                         "obs_tools_hint": obs_tools_hint,
                     },
                     indent=2,
-                    ensure_ascii=False,
                 )
             )
         else:
@@ -13884,7 +13883,7 @@ def health(
 
     if as_json:
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     # Legacy probe keys plus additive ``stage`` /
                     # ``failed_stage`` / ``transport`` — scripts written
@@ -13898,7 +13897,6 @@ def health(
                     "obs_tools_hint": obs_tools_hint,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -15909,7 +15907,7 @@ def doctor(
             payload["servers"] = servers_payload
         if surfacing_status is not None:
             payload["surfacing"] = surfacing_status
-        click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(payload, indent=2))
     else:
         # `resolved` is argv-derived like every other rendered value here: an
         # unescaped CR/LF in the path would forge a line of its own above the
