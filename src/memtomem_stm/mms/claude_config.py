@@ -216,11 +216,22 @@ class ClaudeConfigRead:
     unread: str | None
 
 
-def read_claude_global_config() -> ClaudeConfigRead:
+def refuse_json_constant(name: str) -> object:
+    """A ``parse_constant`` for ``json.loads`` that refuses ``NaN`` and ``Infinity``.
+
+    Python accepts them, but they are not JSON: Claude Code 2.1.354 finds no
+    server in a ``.mcp.json`` that holds one (#1909). ``1e400`` is JSON and does
+    not come here.
+    """
+    raise ValueError(f"not a JSON value: {name}")
+
+
+def read_claude_global_config(*, strict: bool = False) -> ClaudeConfigRead:
     """Resolve Claude Code's global config with :func:`claude_global_config` and read it.
 
     Anything but a regular file there (a FIFO would block a plain read, #1698)
-    is ``"unreadable"``.
+    is ``"unreadable"``. With *strict*, so is a file that holds a constant
+    :func:`refuse_json_constant` refuses.
     """
     resolved = claude_global_config()
     if isinstance(resolved, ClaudeConfigUnknown):
@@ -232,7 +243,7 @@ def read_claude_global_config() -> ClaudeConfigRead:
     except (OSError, ValueError):
         return ClaudeConfigRead(resolved, None, "unreadable")
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=refuse_json_constant if strict else None)
     except (ValueError, RecursionError):
         return ClaudeConfigRead(resolved, None, "unreadable")
     if not isinstance(data, dict):
