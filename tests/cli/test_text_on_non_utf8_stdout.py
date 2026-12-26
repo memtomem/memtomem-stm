@@ -9,6 +9,9 @@ carry is replaced, because an escaped command names something else.
 Most tests also run on UTF-8. That run is the positive control: the character
 is in the report, so the other run had it to write. Tests named ``preserved``
 hold on the code before the fix too: they pin what it must not change.
+
+Stderr never failed: Python opens it with ``backslashreplace``. That escaped
+the commands on it too, so they are replaced in the same way (#1915).
 """
 
 from __future__ import annotations
@@ -69,6 +72,10 @@ def _run(argv: list[str], charset: str = "utf-8", **kwargs: Any) -> Result:
 
 def _out(result: Result, charset: str = "utf-8") -> str:
     return result.stdout_bytes.decode(charset)
+
+
+def _err(result: Result, charset: str = "utf-8") -> str:
+    return result.stderr_bytes.decode(charset)
 
 
 # ── the report is written ─────────────────────────────────────────────────
@@ -260,10 +267,9 @@ def test_eject_retry_target_with_a_control_character(
 
 
 @pytest.mark.parametrize("command", ["eject", "prune"])
-def test_preserved_stderr_of_a_failed_write(
+def test_the_manual_step_of_a_failed_write(
     tmp_path: Path, _home: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    """stderr does not follow stdout's encoding: same text, in its own bytes."""
     monkeypatch.setattr(proxy_mod, "_claude_mcp_remove", lambda *a, **k: (False, "no"))
     monkeypatch.setattr(proxy_mod, "_claude_mcp_add_json", lambda *a, **k: (False, "no"))
     entry = {"command": "mms-no-such-command", "args": []}
@@ -275,14 +281,17 @@ def test_preserved_stderr_of_a_failed_write(
         expected = _shell_join(["claude", "mcp", "remove", NAME, "-s", "user"])
     else:
         argv += ["--to", "claude-user"]
-        expected = "claude mcp add-json"
+        expected = _shell_join(["claude", "mcp", "add-json", NAME])
     argv += ["--config", str(_config(tmp_path))]
 
     utf8, cp1252 = _run(argv), _run(argv, "cp1252")
 
-    text = utf8.stderr_bytes.decode("utf-8")
-    assert expected in text
-    assert cp1252.stderr_bytes == text.encode("cp1252", "backslashreplace")
+    assert f"  {expected}" in _err(utf8)
+    lines = _err(cp1252, "cp1252").splitlines()
+    assert lines[-1] == f"  {_HINT_UNRENDERABLE}"
+    # The name in the sentence above is shown escaped, not replaced.
+    assert any("\\ubb38\\uc11c" in line for line in lines)
+    assert json.loads(cp1252.stdout_bytes) == json.loads(utf8.stdout_bytes)
 
 
 def test_doctor_templates_keep_the_option_and_lose_the_path(tmp_path: Path) -> None:
@@ -402,7 +411,7 @@ def test_init_follow_ups(tmp_path: Path, argv: list[str], command: str) -> None:
 def test_a_note_that_can_go_to_either_stream(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, site: str, err: bool
 ) -> None:
-    """Only the stdout copy is changed."""
+    """Each copy is checked against the stream it goes to."""
 
     @click.command()
     def note() -> None:
@@ -426,8 +435,8 @@ def test_a_note_that_can_go_to_either_stream(
     result = CliRunner(charset="cp1252").invoke(note)
 
     text = (result.stderr_bytes if err else result.stdout_bytes).decode("cp1252")
-    assert (_HINT_UNRENDERABLE in text) is not err, text
-    assert ("claude plugin disable" in text or "mms register" in text) is err
+    assert _HINT_UNRENDERABLE in text
+    assert "claude plugin disable" not in text and "mms register" not in text
 
 
 def test_the_refresh_of_a_kept_registration(tmp_path: Path) -> None:
@@ -452,32 +461,45 @@ def test_the_refresh_of_a_kept_registration(tmp_path: Path) -> None:
 
 
 def _unguarded_commands(tree: ast.Module) -> list[int]:
-    """``click.echo`` / ``info`` calls to stdout that render a command in place
-    without ``for_stdout``. One spelling, not an inventory: a command built in
-    another statement or returned by a helper is not seen."""
+    """``click.echo`` / ``info`` / ``ClickException`` calls that render a command
+    in place without the check for their stream. One spelling, not an inventory:
+    a command built in another statement or returned by another helper is not seen."""
 
-    def bare(node: ast.AST) -> bool:
+    def bare(node: ast.AST, guard: str) -> bool:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == "for_stdout":
+            if node.func.id == guard:
                 return False
-            if node.func.id == "_shell_join":
+            if node.func.id in {"_shell_join", "_register_command_hint"}:
                 return True
-        return any(bare(child) for child in ast.iter_child_nodes(node))
+        return any(bare(child, guard) for child in ast.iter_child_nodes(node))
 
-    return [
-        node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and ast.unparse(node.func) in {"click.echo", "info"}
-        and not any(kw.arg == "err" for kw in node.keywords)
-        and any(bare(arg) for arg in node.args)
-    ]
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = ast.unparse(node.func)
+        if name not in {"click.echo", "info", "click.ClickException"}:
+            continue
+        to_stderr = name == "click.ClickException" or any(kw.arg == "err" for kw in node.keywords)
+        guard = "for_stderr" if to_stderr else "for_stdout"
+        if any(bare(arg, guard) for arg in node.args):
+            found.append(node.lineno)
+    return sorted(found)
 
 
 def test_no_echo_renders_a_command_past_the_check() -> None:
-    seen = 'click.echo(f"{_shell_join(a)}")\ninfo("x" + _shell_join(a))\n'
-    fine = "click.echo(for_stdout(_shell_join(a)))\nclick.echo(_shell_join(a), err=True)\n"
-    assert _unguarded_commands(ast.parse(seen + fine)) == [1, 2]
+    seen = (
+        'click.echo(f"{_shell_join(a)}")\n'
+        'info("x" + _shell_join(a))\n'
+        "click.echo(for_stdout(_shell_join(a)), err=True)\n"
+        "raise click.ClickException(_register_command_hint(a, b))\n"
+    )
+    fine = (
+        "click.echo(for_stdout(_shell_join(a)))\n"
+        "click.echo(for_stderr(_shell_join(a)), err=True)\n"
+        "raise click.ClickException(for_stderr(_register_command_hint(a, b)))\n"
+    )
+    assert _unguarded_commands(ast.parse(seen + fine)) == [1, 2, 3, 4]
 
     source = Path(proxy_mod.__file__).read_text(encoding="utf-8")
     assert _unguarded_commands(ast.parse(source)) == []
@@ -504,7 +526,283 @@ def test_import_follow_ups_that_name_the_config(
     assert [hint for hint in hints if hint in outputs["cp1252"]] == []
 
 
-# ── the two functions ─────────────────────────────────────────────────────
+# ── stderr ────────────────────────────────────────────────────────────────
+
+
+def test_a_config_that_does_not_parse(tmp_path: Path) -> None:
+    config = tmp_path / f"{NAME}.json"
+    config.write_text("{", encoding="utf-8")
+    argv = ["list", "--config", str(config)]
+    command = _shell_join(["mms", "config", "validate", "--config", str(config)])
+
+    assert f"Run `{command}` for details." in _err(_run(argv))
+    assert f"Run `{command}` for details." in _err(_run(argv, "cp949"), "cp949")
+    assert f"Run `{_HINT_UNRENDERABLE}` for details." in _err(_run(argv, "cp1252"), "cp1252")
+
+
+def test_the_json_tool_command_for_a_broken_mcp_json(
+    tmp_path: Path, _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _home / NAME
+    project.mkdir()
+    (project / ".mcp.json").write_text("{", encoding="utf-8")
+    monkeypatch.chdir(project)
+    argv = ["register", "--client", "json", "--config", str(_config(tmp_path, "docs"))]
+
+    assert f"(python3 -m json.tool {shlex.quote(str(Path.cwd() / '.mcp.json'))})" in _err(
+        _run(argv)
+    )
+    err = _err(_run(argv, "cp1252"), "cp1252")
+    assert f"Fix the JSON ({_HINT_UNRENDERABLE}) or rename the file aside" in err
+
+
+def _refuse_lookup(config: Path) -> None:
+    proxy_mod._registered_name("claude", config_path=config, replacing=False)
+
+
+def _refuse_alias(config: Path) -> None:
+    proxy_mod._keep_alias_registration(
+        "the config", client="claude", remove="remove it", config_path=config, replacing=True
+    )
+
+
+def _refuse_fallback(config: Path) -> None:
+    Path(".mcp.json").write_text("{", encoding="utf-8")
+    proxy_mod._fall_back_to_mcp_json("why", config, "mms", [], {}, replacing=False, removed=False)
+
+
+def _refuse_remove(config: Path) -> None:
+    proxy_mod._run_mcp_integration(
+        config_path=config, client_mode="claude", replace_registration=True
+    )
+
+
+def _refuse_unknown_add(config: Path) -> None:
+    proxy_mod._run_mcp_integration(config_path=config, client_mode="claude")
+
+
+@pytest.mark.parametrize(
+    ("site", "sentence"),
+    [
+        (_refuse_lookup, "could not tell whether STM is already registered"),
+        (_refuse_alias, "a replacement does not touch"),
+        (_refuse_fallback, "this run registered STM nowhere"),
+        (_refuse_remove, "did not report success"),
+        (_refuse_unknown_add, "it is not known whether the new one was added"),
+        (
+            lambda config: proxy_mod._echo_kept_with_other_config(
+                [proxy_mod._KeptEntry("here", {"command": "mms", "args": []}, "json")], config
+            ),
+            "not known to read",
+        ),
+        (
+            lambda config: proxy_mod._echo_originals_left("why", config, look_first=True),
+            "see what can be removed with",
+        ),
+        (
+            lambda config: proxy_mod._echo_originals_left("why", config, look_first=False),
+            "remove them with",
+        ),
+    ],
+    ids=["lookup", "alias", "fallback", "remove", "add", "other-config", "look", "prune"],
+)
+def test_the_commands_of_a_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Any, sentence: str
+) -> None:
+    def no_answer(argv: list[str], *, timeout: int) -> Any:
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    if site is _refuse_lookup:
+        monkeypatch.setattr(proxy_mod, "_run_claude_mcp", no_answer)
+    else:
+        known = "memtomem-stm" if site is _refuse_remove else None
+        monkeypatch.setattr(proxy_mod, "_registered_name", lambda *a, **k: known)
+    monkeypatch.setattr(proxy_mod, "_remove_from_claude_code", lambda: False)
+    monkeypatch.setattr(
+        proxy_mod, "_register_with_claude_code", lambda *a, **k: (False, "gave no answer")
+    )
+    config = _config(tmp_path, "docs", f"{NAME}.json")
+
+    @click.command()
+    def command() -> None:
+        _text_stdout.install_text_stdout()  # the group does this
+        site(config)
+
+    utf8 = _err(CliRunner().invoke(command))
+    cp1252 = _err(CliRunner(charset="cp1252").invoke(command), "cp1252")
+
+    named = _shell_join(["--config", str(config)])
+    assert sentence in utf8 and named in utf8
+    assert sentence in cp1252 and _HINT_UNRENDERABLE in cp1252
+    assert "--config" not in cp1252
+
+
+def test_a_missing_project(tmp_path: Path) -> None:
+    root = tmp_path / NAME
+    root.mkdir()
+    assert _run(["project", "init", str(root), "--name", "docs"]).exit_code == 0
+    (root / ".mms" / "project.toml").unlink()
+    argv = ["project", "show", "docs"]
+
+    assert "`mms project init" in _err(_run(argv))
+    for extra in ([], ["--json"]):
+        err = _err(_run([*argv, *extra], "cp1252"), "cp1252")
+        assert f"Recreate the marker with `{_HINT_UNRENDERABLE}` (enabled MCPs" in err
+    assert json.loads(_run([*argv, "--json"], "cp1252").stdout_bytes) == json.loads(
+        _run([*argv, "--json"]).stdout_bytes
+    )
+
+
+def test_the_replay_of_a_json_setup_command(tmp_path: Path, _home: Path) -> None:
+    """The capture has no encoding, so the check is made when it is replayed."""
+    (_home / ".mcp.json").write_text('{"mcpServers": {"mms": {"command": "x"}}}', encoding="utf-8")
+    config = _config(tmp_path, "docs", f"{NAME}.json")
+    argv = ["register", "--client", "json", "--json", "--config", str(config)]
+
+    utf8, cp1252 = _run(argv), _run(argv, "cp1252")
+
+    assert "`mms register --client skip --config" in _err(utf8)
+    assert f"If that server is not STM, `{_HINT_UNRENDERABLE}` prints" in _err(cp1252, "cp1252")
+    assert json.loads(cp1252.stdout_bytes) == json.loads(utf8.stdout_bytes)
+
+
+def test_a_failed_json_setup_document(tmp_path: Path, _home: Path) -> None:
+    """Its ``message`` is the last captured line, and that one holds the command."""
+    (_home / ".mcp.json").write_text('{"mcpServers": {"mms": {"command": "x"}}}', encoding="utf-8")
+    config = _config(tmp_path, "docs", f"{NAME}.json")
+    argv = ["register", "--client", "json", "--config", str(config), "--replace-registration"]
+
+    assert _HINT_UNRENDERABLE in _err(_run(argv, "cp1252"), "cp1252")
+    document = json.loads(_run([*argv, "--json"], "cp1252").stdout_bytes)
+    assert document == json.loads(_run([*argv, "--json"]).stdout_bytes)
+    assert str(config) in document["message"]
+
+
+def _init_json(charset: str, config: Path, client: str) -> tuple[str, dict[str, Any]]:
+    """A fresh ``init --json`` that imports one server; the config is written anew."""
+    config.unlink(missing_ok=True)
+    argv = ["init", "--no-validate", "--json", "--client", client, "--config", str(config)]
+    result = _run(argv, charset, input="all\n\n\n\n")
+    return _err(result, charset), json.loads(result.stdout_bytes)
+
+
+def test_init_json_replays_the_prune_hint(tmp_path: Path, _home: Path) -> None:
+    (_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"docs": {"command": "npx"}}}), encoding="utf-8"
+    )
+    config = tmp_path / f"{NAME}.json"
+
+    utf8, document = _init_json("utf-8", config, "skip")
+    cp1252, other = _init_json("cp1252", config, "skip")
+
+    assert document["ok"] and document == other
+    assert _shell_join(["mms", "prune", "--all", "--config", str(config), "--dry-run"]) in utf8
+    assert f"see what can be removed with: {_HINT_UNRENDERABLE}" in cp1252
+    assert "mms prune --all" not in cp1252
+
+
+def test_preserved_document_of_a_failed_init_json(
+    tmp_path: Path, _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its ``message`` is the line with the ``json.tool`` command."""
+    (_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"docs": {"command": "npx"}}}), encoding="utf-8"
+    )
+    project = _home / NAME
+    project.mkdir()
+    (project / ".mcp.json").write_text("{", encoding="utf-8")
+    monkeypatch.chdir(project)
+    config = tmp_path / "proxy.json"
+
+    _, document = _init_json("utf-8", config, "json")
+    _, other = _init_json("cp1252", config, "json")
+
+    assert not document["ok"] and document == other
+    assert shlex.quote(str(Path.cwd() / ".mcp.json")) in document["message"]
+
+
+def test_the_replay_masks_before_it_replaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other order cuts the command out of the secret and shows the rest."""
+    secret = "token_xyz mms list"
+    command = f"mms list --config {NAME}"
+    config = _config(tmp_path, "docs", env={"TOKEN": secret})
+
+    @click.command()
+    @proxy_mod._setup_json_result("register")
+    def setup(config_path: str) -> None:
+        _text_stdout.note_command(command, "REPLACED")
+        click.echo(f"skipping {secret} --config {NAME}", err=True)
+        click.echo(f"run {command}", err=True)
+
+    @click.command()
+    def run() -> None:
+        _text_stdout.install_text_stdout()  # the group does this
+        setup.callback(config_path=str(config), as_json=True)  # type: ignore[misc]
+
+    err = _err(CliRunner(charset="cp1252").invoke(run), "cp1252")
+
+    assert "token_xyz" not in err
+    assert "run REPLACED" in err
+
+
+@pytest.mark.parametrize(
+    ("charset", "name", "value"),
+    [
+        ("cp1252", NAME, "é😀문¥"),
+        ("cp949", NAME, "é😀문¥"),
+        # Nothing here is rejected: shift_jis writes the yen sign as a
+        # backslash, and ``\\n`` is a valid escape for another value.
+        ("shift_jis", "docs", "¥n"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["mcp-json", "cursor-user"])
+def test_the_json_fragment_of_a_restore_hint(
+    monkeypatch: pytest.MonkeyPatch, charset: str, name: str, value: str, kind: str
+) -> None:
+    """``backslashreplace`` writes ``\\xe9`` and ``\\U0001f600``, which JSON rejects."""
+    payload = {"command": "npx", "args": [value, 'a"\\b\x7f']}
+
+    def fragment(charset: str) -> Any:
+        stream = io.TextIOWrapper(io.BytesIO(), encoding=charset, errors="backslashreplace")
+        monkeypatch.setattr(sys, "stderr", stream)
+        hint = proxy_mod._eject_manual_hint(name, kind, "/x/.mcp.json", payload)
+        click.echo(_text_stdout.for_stderr(hint), err=True)
+        text = stream.buffer.getvalue().decode(charset)  # type: ignore[attr-defined]
+        return text, json.loads("{" + text.split("under mcpServers: ", 1)[1] + "}")
+
+    text, restored = fragment("utf-8")
+    assert name in text and value in text and restored == {name: payload}
+    assert fragment(charset)[1] == {name: payload}
+
+
+@pytest.mark.parametrize(
+    ("directory", "name"), [(f"/{NAME}", "docs"), ("/docs", NAME)], ids=["directory", "name"]
+)
+def test_a_command_chain_is_replaced_as_one(
+    monkeypatch: pytest.MonkeyPatch, directory: str, name: str
+) -> None:
+    monkeypatch.setattr(sys, "stderr", _stdout("cp1252"))
+
+    hint = proxy_mod._eject_manual_hint(name, "claude-project", directory, {"command": "npx"})
+
+    assert hint.startswith("cd ") and "claude mcp add-json" in hint
+    assert _text_stdout.for_stderr(hint) == _HINT_UNRENDERABLE
+
+
+def test_the_restore_hint_of_a_failed_eject(
+    tmp_path: Path, _home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_mod, "_claude_mcp_add_json", lambda *a, **k: (False, "no"))
+    argv = ["eject", "docs", "--yes", "--to", f"claude-project:{_home}"]
+    argv += ["--config", str(_config(tmp_path, "docs", args=["😀"]))]
+
+    assert "&& claude mcp add-json" in _err(_run(argv))
+    assert _err(_run(argv, "cp1252"), "cp1252").splitlines()[-1] == f"  {_HINT_UNRENDERABLE}"
+
+
+# ── the functions ─────────────────────────────────────────────────────
 
 
 def _stdout(encoding: str) -> io.TextIOWrapper:
@@ -519,17 +817,42 @@ def test_for_stdout_replaces_the_longest_command_first(monkeypatch: pytest.Monke
     assert _text_stdout.for_stdout(f"run mms list {NAME} --all") == "run LONG"
 
 
+@pytest.mark.parametrize("name", ["stdout", "stderr"])
 @pytest.mark.parametrize("stream", [_stdout("utf-8"), _stdout("ascii"), io.StringIO(), None])
-def test_for_stdout_leaves_these_streams_alone(
-    monkeypatch: pytest.MonkeyPatch, stream: Any
+def test_these_streams_are_left_alone(
+    monkeypatch: pytest.MonkeyPatch, stream: Any, name: str
 ) -> None:
-    """Click writes UTF-8 to a stdout that claims ASCII; captured text has no encoding."""
-    monkeypatch.setattr(sys, "stdout", _stdout("cp1252"))
+    """Click writes UTF-8 to a stream that claims ASCII; captured text has no encoding."""
+    check = getattr(_text_stdout, f"for_{name}")
+    monkeypatch.setattr(sys, name, _stdout("cp1252"))
     _text_stdout.note_command(f"mms list {NAME}", "X")
-    assert _text_stdout.for_stdout(f"mms list {NAME}") == "X"
-    monkeypatch.setattr(sys, "stdout", stream)
+    assert check(f"mms list {NAME}") == "X"
+    monkeypatch.setattr(sys, name, stream)
 
-    assert _text_stdout.for_stdout(f"mms list {NAME}") == f"mms list {NAME}"
+    assert check(f"mms list {NAME}") == f"mms list {NAME}"
+
+
+@pytest.mark.parametrize(("out", "err"), [("cp1252", "utf-8"), ("utf-8", "cp1252")])
+def test_each_stream_is_asked_for_its_own_text(
+    monkeypatch: pytest.MonkeyPatch, out: str, err: str
+) -> None:
+    """``mms ... > file`` on Windows: a cp1252 stdout and a UTF-8 console."""
+    monkeypatch.setattr(sys, "stdout", _stdout(out))
+    monkeypatch.setattr(sys, "stderr", _stdout(err))
+    command = f"mms list {NAME}"
+    _text_stdout.note_command(command, "X")
+
+    assert _text_stdout.for_stdout(command) == ("X" if out == "cp1252" else command)
+    assert _text_stdout.for_stderr(command) == ("X" if err == "cp1252" else command)
+
+
+def test_a_path_that_is_not_text_is_refused_on_utf8_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file name with a byte that is no UTF-8: printed, it is ``\\udcff``, another name."""
+    monkeypatch.setattr(sys, "stderr", _stdout("utf-8"))
+    command = "python3 -m json.tool '/bad\udcff/.mcp.json'"
+    _text_stdout.note_command(command, "X")
+
+    assert _text_stdout.for_stderr(f"Fix it ({command}).") == "Fix it (X)."
 
 
 def test_a_second_command_on_the_same_stream(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,3 +955,17 @@ def test_a_real_process(tmp_path: Path, _home: Path, handler: str) -> None:
 
     assert proc.returncode == 0, proc.stderr
     assert ESCAPED.encode() in proc.stdout
+
+
+def test_the_stderr_of_a_real_process(tmp_path: Path, _home: Path) -> None:
+    config = tmp_path / f"{NAME}.json"
+    config.write_text("{", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("MEMTOMEM_STM_")}
+    env.update({"HOME": str(_home), "USERPROFILE": str(_home), "PYTHONIOENCODING": "cp1252"})
+    argv = [sys.executable, "-c", "from memtomem_stm.cli.proxy import cli; cli()"]
+    argv += ["list", "--config", str(config)]
+
+    proc = subprocess.run(argv, capture_output=True, env=env, timeout=60, check=False)
+
+    assert proc.returncode == 1
+    assert f"Run `{_HINT_UNRENDERABLE}` for details.".encode() in proc.stderr

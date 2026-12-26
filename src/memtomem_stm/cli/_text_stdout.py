@@ -1,4 +1,4 @@
-"""Text reports on a stdout whose encoding cannot carry every character (#1901).
+"""Text output on a stream whose encoding cannot carry every character (#1901, #1915).
 
 The text half of what ``utils/json_out.dumps_for_stdout`` does for ``--json``.
 Stdout's encoding is the caller's choice: redirected on Windows it is often
@@ -9,16 +9,20 @@ A report is prose and commands, and the two need different answers. Prose is
 shown with ``\\uXXXX`` for what the encoding rejects (:func:`install_text_stdout`). A command
 printed to be pasted cannot be: escaped, it names another server or file. So
 the code that renders one calls :func:`note_command`, and the code that prints
-text to stdout passes it through :func:`for_stdout`, which swaps the command for
-a diagnostic and leaves the sentence around it. Rendering does not know where
-its result goes, and the same string can end up in a ``--json`` document or on
-stderr. Neither of those calls ``for_stdout``, and neither changes.
+the text passes it through :func:`for_stdout` or :func:`for_stderr`, which swaps
+the command for a diagnostic and leaves the sentence around it. Rendering does
+not know where its result goes: the two streams can have different encodings,
+and a ``--json`` document gets the string as it is.
+
+Stderr needs only the second half. Python opens it with ``backslashreplace``, so
+nothing fails there, but an escaped command is as wrong as on stdout.
 """
 
 from __future__ import annotations
 
 import codecs
 import sys
+from typing import Any
 
 from memtomem_stm.utils.json_out import stdout_is_utf8
 
@@ -58,34 +62,44 @@ def install_text_stdout() -> None:
 
 
 def note_command(command: str, instead: str) -> None:
-    """Remember a rendered command for :func:`for_stdout`, if stdout cannot carry it.
+    """Remember a rendered command for :func:`for_stdout` and :func:`for_stderr`.
 
-    Nothing is kept on a UTF-8 stdout; a command can hold a server's ``env``.
+    No stream is asked here: the text may go to either one, and under a setup
+    command's ``--json`` both are a capture. A command can hold a server's
+    ``env``; it stays in memory until the next command starts.
     """
-    if not command.isascii() and not _stdout_carries(command):
+    if not command.isascii():
         _commands[command] = instead
 
 
 def for_stdout(text: str) -> str:
     """``text`` without the noted commands that stdout cannot carry."""
-    if text.isascii():
+    return _for_stream(sys.stdout, text)
+
+
+def for_stderr(text: str) -> str:
+    """:func:`for_stdout` for text that goes to stderr."""
+    return _for_stream(sys.stderr, text)
+
+
+def _for_stream(stream: Any, text: str) -> str:
+    if text.isascii() or _carries(stream, text):
         return text
-    # Longest first: one command can be the start of another. Asked again here,
-    # because one process can run several commands with different streams.
+    # Longest first: one command can be the start of another.
     for command in sorted(_commands, key=len, reverse=True):
-        if command in text and not _stdout_carries(command):
+        if command in text and not _carries(stream, command):
             text = text.replace(command, _commands[command])
     return text
 
 
-def _stdout_carries(text: str) -> bool:
-    """Whether ``text`` comes back from stdout's encoding as it was.
+def _carries(stream: Any, text: str) -> bool:
+    """Whether ``text`` comes back from the stream's encoding as it was.
 
     Encoding without an error is not enough: ``shift_jis`` writes ``¥`` as a
     backslash. A stream without an encoding is captured text, and Click writes
-    UTF-8 to a stdout that claims ASCII.
+    UTF-8 to a stream that claims ASCII.
     """
-    encoding = getattr(sys.stdout, "encoding", None)
+    encoding = getattr(stream, "encoding", None)
     if not isinstance(encoding, str):
         return True
     try:
