@@ -71,14 +71,22 @@ class SelectionEvaluationReport:
         return json.loads(self.to_json())
 
     def to_json(self, *, indent: int = 2) -> str:
-        # Surrogate-safe (#757): this is what `mms selection replay --json`
-        # echoes and what `--output-dir` writes, and the report embeds
-        # telemetry strings such as ``query_source`` that arrive through
-        # ``json.loads``, where ``"\udcff"`` is a legal escape.
+        # Surrogate-safe (#757): this is what `--output-dir` writes and what
+        # `mms selection replay --json` echoes on a UTF-8 stdout, and the
+        # report embeds telemetry strings such as ``query_source`` that arrive
+        # through ``json.loads``, where ``"\udcff"`` is a legal escape.
         return (
             json_out.dumps(
                 self.data, indent=indent, sort_keys=True, ensure_ascii=False, allow_nan=False
             )
+            + "\n"
+        )
+
+    def to_stdout_json(self, *, indent: int = 2) -> str:
+        """:meth:`to_json` for the copy echoed to stdout: the same text when
+        stdout is UTF-8, ASCII with the same value otherwise (#1872)."""
+        return (
+            json_out.dumps_for_stdout(self.data, indent=indent, sort_keys=True, allow_nan=False)
             + "\n"
         )
 

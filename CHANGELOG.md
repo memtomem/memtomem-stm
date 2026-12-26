@@ -70,6 +70,13 @@ changes inline only. See the deprecation policy in
   to anything but an absolute or `~` path of that file. An entry where something
   else may set the path does not pass; see [`register`](docs/cli.md#register)
   (#1886).
+- `mms init --client claude` reads Claude Code's config once when it checks the
+  `memtomem-stm` entry it kept. It read the file twice, and when only the second
+  read failed, for example while the file was being rewritten, a matching
+  `.mcp.json` entry alone allowed the prune. **Behavior change**: in that case an
+  entry that the one read finds in user or local scope counts too, and `init`
+  leaves the imported originals in place unless it recognizes that entry as STM
+  on the config it has just written (#1904, issue #1896).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
@@ -83,6 +90,16 @@ changes inline only. See the deprecation policy in
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
   covered. A run that changes nothing in the file is not affected (#1876).
+- `mms` no longer loses such a number when it rewrites its proxy config, or
+  imports or prunes a client's entry. The config got `Infinity`,
+  `origin.original` got `null`, and the prune backup got `Infinity` right before
+  the client's entry, the only exact copy, was removed. **Behavior change**: a
+  command that would rewrite the proxy config with such a number in it, an
+  `Infinity` or `NaN` that an earlier version wrote included, exits 1 and names
+  the field; correct it by hand or `mms remove` the entry that holds it. `init`
+  and `add --import` exit 1 and write nothing when a picked entry holds one,
+  `prune` reports that entry as not removed, and `eject` refuses to restore one.
+  A number already recorded as `null` cannot be recovered (#1887).
 - `mms init` no longer removes the imported servers' original client entries
   when registration is skipped. `--client skip --prune-originals` removed
   them, which could leave the servers out of every client's reach until STM was
@@ -110,6 +127,21 @@ changes inline only. See the deprecation policy in
   as `null` for it, where it printed `Infinity`, which is not JSON. The
   `stm_admin` report also names a fractional window as given: `0.5` was shown
   as `0h window` (#1894, issue #1862).
+- A `--json` document is written with ASCII characters only on a stdout that
+  is not UTF-8. Most commands wrote it with names readable whatever stdout
+  was, so on one that could not encode a server or tool name such as `문서` (a
+  redirect on Windows is often cp1252) the write raised `UnicodeEncodeError`:
+  exit 1 and no document, also from `mms add --json` after it had saved the
+  change. Under a lossy handler (`PYTHONIOENCODING=cp1252:replace`) the name
+  came out as `??`. **Behavior change**: on a stdout whose encoding is not
+  UTF-8, the non-ASCII characters of a `--json` document are `\uXXXX` escapes,
+  and it parses to the same value. That includes text the encoding could
+  carry, such as Korean on a cp949 redirect, which was written as it is
+  before. On a UTF-8 stdout the bytes are unchanged; `PYTHONUTF8=1` makes
+  stdout UTF-8 unless `PYTHONIOENCODING` names another encoding. Text output
+  is not part of this: `mms list` and `mms stats` without `--json` can still
+  fail, or lose characters, on a stdout that cannot encode a name, which is
+  issue #1901 (#1902, issue #1872).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was

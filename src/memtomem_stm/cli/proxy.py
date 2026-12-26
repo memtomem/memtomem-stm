@@ -59,10 +59,13 @@ from memtomem_stm.cli._defaults import (
 # unchanged — which is what makes that move a pure refactor.
 from memtomem_stm.cli._display import _disp, _disp_escapes
 from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
+from memtomem_stm.utils.json_out import first_nonfinite_path
 from memtomem_stm.utils.json_out import has_lone_surrogate, unencodable_field
 from memtomem_stm.cli._write_lock import (
     CONFIG_ENV_REJECTED,
     ConfigPathRefused,
+    ConfigNumberUnwritable,
     ConfigWriteError,
     rejected_env_write_error,
     with_config_write_lock,
@@ -74,6 +77,7 @@ from memtomem_stm.cli.host_runtime import (
 )
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
+    ClaudeConfigRead,
     ClaudeConfigUnknown,
     claude_config_candidates,
     claude_global_config,
@@ -490,7 +494,7 @@ def _setup_json_result(action: str):  # noqa: ANN201
                         captured_err, _all_config_secret_values(config_data)
                     )
                 click.echo(captured_err, err=True, nl=False)
-            click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+            click.echo(_stdout_json(payload, indent=2))
             if exit_code:
                 raise SystemExit(exit_code)
 
@@ -889,6 +893,34 @@ def _format_logging_destination(status: dict[str, Any]) -> str:
     return "Logging: stderr only (set MEMTOMEM_STM_LOG_FILE for a persistent log)"
 
 
+def _shown_config_path(config_path: Path) -> Path:
+    """The path a config write error names: resolved, or as given when it cannot be."""
+    try:
+        return config_path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return config_path
+
+
+def _config_text(config_path: Path, data: dict[str, Any], *, shown: Path | None = None) -> str:
+    """The text :func:`_save` writes for ``data``, or the error it would refuse with.
+
+    A command with an effect before its save (a probe, a host write, a backup
+    file) asks this first, so that a config STM cannot write back stops it
+    before that effect (#1887).
+    """
+    shown = _shown_config_path(config_path) if shown is None else shown
+    try:
+        return _json_dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    except RecursionError as exc:
+        # A hand-edited config can hold a value the decoder parsed but the
+        # encoder cannot re-emit at this stack depth; nothing was written yet
+        # (#1280).
+        raise ConfigWriteError("serialize", shown, exc) from exc
+    except ValueError as exc:
+        reason = _unwritable_number(data) or _UNWRITABLE_NUMBER
+        raise ConfigNumberUnwritable(shown, reason) from exc
+
+
 def _save(config_path: Path, data: dict[str, Any]) -> None:
     """Write the proxy config atomically.
 
@@ -903,19 +935,9 @@ def _save(config_path: Path, data: dict[str, Any]) -> None:
     # relative path reads the cwd, and an error handler must not repeat a
     # filesystem call that can fail the same way (a cwd deleted mid-command
     # would turn the clean error back into a traceback).
-    shown = config_path
-    try:
-        shown = shown.expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        pass
+    shown = _shown_config_path(config_path)
     _refuse_claude_config_path(config_path, shown=shown)
-    try:
-        payload = _json_dumps(data, indent=2, ensure_ascii=False) + "\n"
-    except RecursionError as exc:
-        # A hand-edited config can hold a value the decoder parsed but the
-        # encoder cannot re-emit at this stack depth; nothing was written yet
-        # (#1280).
-        raise ConfigWriteError("serialize", shown, exc) from exc
+    payload = _config_text(config_path, data, shown=shown)
     try:
         atomic_write_text(config_path, payload, mode=0o600, durable=True)
     except OSError as exc:
@@ -1940,12 +1962,31 @@ _MCP_JSON_ABORTED = "    Registration aborted; the file was not modified."
 # ``json.loads`` reads ``1e400`` as ``inf`` and accepts the literals ``NaN`` and
 # ``Infinity``; ``json.dumps`` would write each of them back as a literal that is
 # not JSON, which a strict parser refuses for the whole file (#1876). The
-# writers of a client's JSON config serialize with ``allow_nan=False`` and
-# refuse with this wording. The value is not shown.
+# writers of a client's JSON config and of the proxy config (#1887) serialize
+# with ``allow_nan=False`` and refuse with this wording. The value is not shown.
 _UNWRITABLE_NUMBER = (
     "a number STM cannot write as JSON (one beyond the range of a float, or a NaN or "
     "Infinity literal)"
 )
+
+
+def _unwritable_number(value: object, *within: str) -> str | None:
+    """``_UNWRITABLE_NUMBER`` and its field in ``value``, or ``None`` without one (#1887).
+
+    ``within`` names where ``value`` itself sits. Nothing below ``env``,
+    ``headers`` or ``args`` is named, since a malformed one can hold a secret in
+    a key. The text is raw; the caller escapes it for the terminal.
+    """
+    found = first_nonfinite_path(value)
+    if found is None:
+        return None
+    parts = (*within, *found)
+    for i, part in enumerate(parts):
+        if part in ("env", "headers", "args"):
+            parts = parts[: i + 1]
+            break
+    field = "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts).removeprefix(".")
+    return f"{_UNWRITABLE_NUMBER} at {field} (value withheld)"
 
 
 # What a server entry says only about reaching a remote server. STM's entry is a
@@ -3050,7 +3091,7 @@ def gateway_status(config_path: str | None, *, as_json: bool = False) -> None:
                 bundle_provenance_warnings(bundle.path) if _provenance_checked() else None
             )
     if as_json:
-        click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
+        click.echo(_stdout_json(result, sort_keys=True))
         return
     proxy_note = "" if config.enabled else "; proxy disabled"
     click.echo(
@@ -3165,7 +3206,7 @@ def gateway_explain(tool_key: str, config_path: str | None, *, as_json: bool = F
         "env_overrides": env_fields,
     }
     if as_json:
-        click.echo(_json_dumps(result, ensure_ascii=False, sort_keys=True))
+        click.echo(_stdout_json(result, sort_keys=True))
     else:
         click.echo(f"{_disp(tool_key)}: {_disp(decision.decision)}")
         if decision.reason:
@@ -3492,7 +3533,7 @@ def _echo_json(payload: dict[str, Any]) -> None:
     diagnostics stay on stderr — so ``mms <cmd> --json | jq`` parses on
     success and failure alike. Same formatting as the read-only commands.
     """
-    click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+    click.echo(_stdout_json(payload, indent=2))
 
 
 def _json_fail(
@@ -3679,7 +3720,7 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
         # count keys are additive so callers can match the human summary
         # without re-deriving the pruned predicate.
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     "config_path": str(resolved),
                     "enabled": enabled,
@@ -3692,7 +3733,6 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
                     "servers": _redacted_servers_json(servers),
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -3813,7 +3853,7 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
 
     if as_json:
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     "config_path": str(resolved),
                     "config_valid": config_error is None,
@@ -3824,7 +3864,6 @@ def list_servers(config_path: str | None, *, as_json: bool = False) -> None:
                     "effective_compression": compression_info,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -4958,11 +4997,12 @@ def stats(
             "surfacing_scope": surfacing["scope"],
             "surfacing": surfacing,
         }
-        # A recorded label holds an arrow (``none→metadata_bypass``), which a
-        # redirected stdout can lack (cp1252). Its JSON escape parses to the
-        # same value and leaves names in the payload readable. The arrow can
-        # only sit inside a string: everything ``dumps`` adds is ASCII.
-        text = _json_dumps(payload, indent=2, ensure_ascii=False)
+        # A recorded label holds an arrow (``none→metadata_bypass``). It is
+        # written as its JSON escape on a UTF-8 stdout too, where the rest of
+        # the document stays readable; on any other stdout the whole document
+        # is ASCII already and this changes nothing. The arrow can only sit
+        # inside a string: everything ``dumps`` adds is ASCII.
+        text = _stdout_json(payload, indent=2)
         click.echo(text.replace("→", "\\u2192"))
         return
 
@@ -5489,8 +5529,10 @@ def add(
         sys.exit(1)
 
     # Before the probe, which can start the server: `_save` would refuse
-    # this path only after it ran (#1716).
+    # this path, or a config it cannot serialize, only after it ran (#1716, #1887).
     _refuse_claude_config_path(path)
+    servers[name] = entry
+    _config_text(path, data)
     tools_reachable: int | None = None
     if validate:
         if not as_json:
@@ -5511,7 +5553,6 @@ def add(
                 f"{_ok('Validated:')} {probe.tools} tool(s) reachable{probe.nonconforming_note}."
             )
 
-    servers[name] = entry
     _save(path, data)
     if as_json:
         _echo_json(
@@ -6238,11 +6279,15 @@ def _stm_identity_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
 _EJECT_TARGETS_HELP = "claude-user | claude-project[:PATH] | mcp-json[:PATH] | claude-desktop"
 
 
-def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
+def _discovered_sources(
+    cwd: Path, claude_read: ClaudeConfigRead | None = None
+) -> list[_DiscoveredSource]:
     """The server table of each known MCP-client config, in discovery order.
 
     Prints nothing. A config that is missing or cannot be read has
-    no table here; the two are not told apart.
+    no table here; the two are not told apart. A caller that has checked its own
+    read of Claude Code's global config passes it as *claude_read*: a second
+    read could fail where the first did not (#1896).
     """
     sources: list[_DiscoveredSource] = []
 
@@ -6264,7 +6309,8 @@ def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
     #    user scope, plus the ``projects`` slot Claude Code uses for cwd. A
     #    file STM cannot place is skipped, never guessed (#1271); callers say
     #    so through ``_echo_claude_config_gap``.
-    claude_read = read_claude_global_config()
+    if claude_read is None:
+        claude_read = read_claude_global_config()
     cc = claude_read.data
     claude_json = claude_read.path
     if cc and claude_json is not None:
@@ -6851,22 +6897,42 @@ def _echo_plugin_bypass(rows: list[_PluginBypass], *, err: bool) -> None:
         )
 
 
-class _OriginTooDeep(Exception):
+class _OriginUnrecordable(Exception):
+    """A candidate's verbatim host entry cannot be kept as ``origin.original``.
+
+    Raised before any write; each import command turns it into its own abort.
+    ``code`` is the ``--json`` error. The message is raw: the terminal line
+    display-escapes it, the document does not.
+    """
+
+    code: str
+
+    def __init__(self, cand: _DiscoveredCandidate, problem: str) -> None:
+        self.name = cand.name
+        self.source = cand.source
+        super().__init__(f"'{cand.name}' in {cand.source} holds {problem}; nothing was written")
+
+
+class _OriginNumberUnwritable(_OriginUnrecordable):
+    """The entry holds a number JSON has no form for, which the dump turns into ``null`` (#1887)."""
+
+    code = "origin_number_unwritable"
+
+
+class _OriginTooDeep(_OriginUnrecordable):
     """A candidate's verbatim host entry cannot be serialized as ``origin.original``.
 
     pydantic-core's serializer refuses nesting past a fixed depth (254 levels
     under pydantic-core 2.50, on every interpreter) with a plain
     ``ValueError``, well before the interpreter's own recursion limit, so an
-    entry discovery could copy can still fail here (#1280). Raised before any
-    write; each import command turns it into its own abort.
+    entry discovery could copy can still fail here (#1280).
     """
 
+    code = "origin_too_deep"
+
     def __init__(self, cand: _DiscoveredCandidate) -> None:
-        self.name = cand.name
-        self.source = cand.source
         super().__init__(
-            f"'{_disp(cand.name)}' in {cand.source} holds a value nested too deeply to "
-            "record as origin.original (value withheld); nothing was written"
+            cand, "a value nested too deeply to record as origin.original (value withheld)"
         )
 
 
@@ -6878,6 +6944,10 @@ def _build_origin(cand: _DiscoveredCandidate, imported_at: str) -> dict[str, Any
     (``proxy/config.py``). ``pruned`` / ``pruned_at`` stay at their defaults
     here; the prune writers update them per source (PR2 of #475).
 
+    Raises :class:`_OriginNumberUnwritable` when the entry holds a number the
+    config could not keep. Only this entry is asked: a duplicate in another
+    client is not recorded here, and its prune refuses for itself.
+
     Raises :class:`_OriginTooDeep` when the dump fails on nesting depth. Only
     the dump is covered: a ``ValidationError`` from construction is a
     ``ValueError`` too, and is not a depth failure.
@@ -6887,6 +6957,9 @@ def _build_origin(cand: _DiscoveredCandidate, imported_at: str) -> dict[str, Any
     # cold-start path.
     from memtomem_stm.proxy.config import OriginSource, UpstreamOrigin
 
+    number = _unwritable_number(cand.raw)
+    if number is not None:
+        raise _OriginNumberUnwritable(cand, number)
     origin = UpstreamOrigin(
         source=OriginSource(**cand.source_ref),
         duplicates=[OriginSource(**dup.source_ref) for dup in cand.duplicates],
@@ -7468,6 +7541,19 @@ def _prune_imported_candidates(
             if alias is not None:
                 failed.append((cand.name, src, alias))
                 continue
+            # Refused here and not by the append: its other caller backs up an
+            # entry that is already gone, where an inexact row beats none.
+            number = _unwritable_number(registration.raw)
+            if number is not None:
+                failed.append(
+                    (
+                        cand.name,
+                        src,
+                        f"the entry holds {number}, so STM cannot back it up exactly and left "
+                        "it in place; keep a copy of it if you remove it by hand",
+                    )
+                )
+                continue
             ok, err = _append_pruned_backup(
                 cand.name, registration.source_ref, registration.raw, pruned_at
             )
@@ -7507,13 +7593,12 @@ def _same_source_slot(row: dict[str, Any], ref: dict[str, Any] | None) -> bool:
     return row_key is not None and row_key == claude_project_key(Path(ref_path))
 
 
-def _mark_pruned_sources(
+def _unmarked_origin_rows(
     servers: dict[str, Any],
     candidates: list[_DiscoveredCandidate],
     pruned: list[tuple[str, str]],
-    pruned_at: str,
-) -> bool:
-    """Flip per-source ``origin`` ``pruned``/``pruned_at`` for successful prunes.
+) -> list[dict[str, Any]]:
+    """The per-source ``origin`` rows of ``pruned`` that are not marked pruned yet.
 
     Matches each pruned ``(name, source-label)`` against the entry's
     ``origin.source`` / ``origin.duplicates`` rows by structured
@@ -7521,7 +7606,6 @@ def _mark_pruned_sources(
     block deliberately doesn't store. Prune permits partial failure across
     sources, so only rows whose writer succeeded flip; a failed duplicate
     keeps ``pruned: false`` and stays visible to ``mms eject`` (PR3).
-    Returns ``True`` when anything changed so the caller knows to save.
 
     A ``claude-project`` row records the directory the server runs in, and
     several directories share one ``projects`` slot (a repository and its
@@ -7532,7 +7616,7 @@ def _mark_pruned_sources(
     for cand in candidates:
         for registration in cand.registrations:
             refs[(cand.name, registration.source)] = registration.source_ref
-    changed = False
+    rows: list[dict[str, Any]] = []
     for name, label in pruned:
         ref = refs.get((name, label))
         if ref is None:
@@ -7547,10 +7631,25 @@ def _mark_pruned_sources(
             if not _same_source_slot(row, ref):
                 continue
             if not row.get("pruned"):
-                row["pruned"] = True
-                row["pruned_at"] = pruned_at
-                changed = True
-    return changed
+                rows.append(row)
+    return rows
+
+
+def _mark_pruned_sources(
+    servers: dict[str, Any],
+    candidates: list[_DiscoveredCandidate],
+    pruned: list[tuple[str, str]],
+    pruned_at: str,
+) -> bool:
+    """Flip per-source ``origin`` ``pruned``/``pruned_at`` for successful prunes.
+
+    Returns ``True`` when anything changed so the caller knows to save.
+    """
+    rows = _unmarked_origin_rows(servers, candidates, pruned)
+    for row in rows:
+        row["pruned"] = True
+        row["pruned_at"] = pruned_at
+    return bool(rows)
 
 
 def _confirm_prune_prompt(
@@ -7736,9 +7835,11 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
         replaceable = _codex_restore_plan(snapshot).command is not None
         return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
     kinds = {"mcp-json"}
+    claude_read = None
     if client == "claude":
         kinds |= _CLAUDE_GLOBAL_CONFIG_KINDS
-        if read_claude_global_config().unread is not None:
+        claude_read = read_claude_global_config()
+        if claude_read.unread is not None:
             return []
     replace_with = {"mcp-json": "json", "claude-user": "claude"}
     # The discovery label for that slot, "Claude Code (project)", reads as .mcp.json.
@@ -7749,7 +7850,7 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
             source.servers[name],
             replace_with.get(source.spec.kind),
         )
-        for source in _discovered_sources(cwd)
+        for source in _discovered_sources(cwd, claude_read)
         if source.spec.kind in kinds and name in source.servers
     ]
 
@@ -8735,13 +8836,13 @@ def _add_from_clients(
         used_prefixes.add(prefix)
         try:
             origin = _build_origin(cand, imported_at)
-        except _OriginTooDeep as exc:
+        except _OriginUnrecordable as exc:
             # Abort rather than skip: the operator picked this server, and
             # ``--prune`` acts on the imported set, so a quiet partial import
             # would prune the rest and report success (#1280).
-            click.echo(f"{_err('Error:')} {exc}.", err=True)
+            click.echo(f"{_err('Error:')} {_disp(str(exc))}.", err=True)
             if as_json:
-                _json_fail("add", "origin_too_deep", str(exc), names=[cand.name])
+                _json_fail("add", exc.code, str(exc), names=[cand.name])
             raise SystemExit(1) from exc
         entry = {"prefix": prefix, **cand.entry, "origin": origin}
         imported[cand.name] = entry
@@ -8759,8 +8860,10 @@ def _add_from_clients(
             return
 
     # Before the probe, which can start the servers: `_save` would refuse
-    # this path only after it ran (#1716).
+    # this path, or a config it cannot serialize, only after it ran (#1716, #1887).
     _refuse_claude_config_path(resolved)
+    servers.update(imported)
+    _config_text(config_path, data)
     if validate:
         info("")
         info(f"Validating {len(imported)} server(s) (timeout={validate_timeout}s)...")
@@ -8814,7 +8917,6 @@ def _add_from_clients(
                 err=True,
             )
 
-    servers.update(imported)
     _save(config_path, data)
 
     # Redacted like the manual `add --json` path: env/header values are
@@ -9243,11 +9345,11 @@ def init(
             used_prefixes.add(prefix)
             try:
                 origin = _build_origin(cand, imported_at)
-            except _OriginTooDeep as exc:
+            except _OriginUnrecordable as exc:
                 # Nothing is saved until every pick is configured, so this
                 # leaves no config behind; ``_setup_json_result`` turns the
                 # exit into init's own failure document (#1280).
-                click.echo(f"{_err('Error:')} {exc}.", err=True)
+                click.echo(f"{_err('Error:')} {_disp(str(exc))}.", err=True)
                 raise SystemExit(1) from exc
             imported[cand.name] = {"prefix": prefix, **cand.entry, "origin": origin}
             imported_candidates.append(cand)
@@ -10335,7 +10437,7 @@ def tune(
             payload = _tune_json_payload(
                 [], [], resolved=resolved, since_hours=since_hours, tool_filter=tool_filter
             )
-            click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+            click.echo(_stdout_json(payload, indent=2))
             return
         click.echo(note)
         return
@@ -10405,7 +10507,7 @@ def tune(
         payload = _tune_json_payload(
             changes, skipped, resolved=resolved, since_hours=since_hours, tool_filter=tool_filter
         )
-        click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(payload, indent=2))
         return
 
     if not changes:
@@ -10453,6 +10555,7 @@ def tune(
         )
         sys.exit(1)
 
+    _config_text(resolved, data)  # before the backup, which a refused save would leave behind
     backup = _backup_config_snapshot(resolved, original_text)
     click.echo(f"Backup: {backup}")
     _save(resolved, data)
@@ -10741,6 +10844,16 @@ def prune(
 
     pruned_at = utc_now_iso()
     allowed_sources = {(row["name"], row["source"]) for row in planned}
+    # The rows this run can mark pruned; one the prune will refuse is not among
+    # them. The save that marks them comes after the host removals (#1887).
+    markable = [
+        (cand.name, reg.source)
+        for cand in dual
+        for reg in cand.registrations
+        if (cand.name, reg.source) in allowed_sources and _unwritable_number(reg.raw) is None
+    ]
+    if _unmarked_origin_rows(upstreams, dual, markable):
+        _config_text(resolved, data)
     if allowed_sources:
         pruned, failed = _prune_imported_candidates(
             dual,
@@ -11421,6 +11534,7 @@ def _resolve_eject_plan(
     if isinstance(original, dict):
         payload: dict[str, Any] = copy.deepcopy(original)
         verbatim = True
+        number = _unwritable_number(original, "origin", "original")
         normalized = _normalize_client_entry(original)
         if normalized is not None:
             if (
@@ -11446,8 +11560,18 @@ def _resolve_eject_plan(
     else:
         payload, loss = _denormalize_client_entry(entry)
         verbatim = False
+        # Asked of the entry's own fields: the payload holds them as text, and
+        # its ``type`` is read from ``transport``.
+        used = ("transport", *(key for key in payload if key != "type"))
+        number = _unwritable_number({key: entry.get(key) for key in used})
         warnings.append("no verbatim original captured — restoring a reconstructed entry")
         warnings.extend(loss)
+    if number is not None:
+        # The host would get another value, or a literal that is not JSON (#1887).
+        return _EjectPlan(
+            name=name,
+            error=f"the entry holds {number} — fix it in the proxy config by hand",
+        )
 
     # Step 3 — no-clobber guard against the live host config.
     skip_write = overwrite = False
@@ -11950,6 +12074,14 @@ def eject(
     if not proceed:
         click.echo("Aborted. No changes made.")
         return
+
+    if not keep:
+        # The save comes after the host writes (#1887). A single entry is
+        # either out of the text by then or nothing is saved; in a batch, one
+        # whose restore fails stays in it.
+        gone = {actionable[0].name} if len(actionable) == 1 else set()
+        rest = {name: entry for name, entry in servers.items() if name not in gone}
+        _config_text(resolved, {**data, "upstream_servers": rest})
 
     restored: list[_EjectPlan] = []
     failed: list[tuple[_EjectPlan, str]] = []
@@ -14067,12 +14199,12 @@ def health(
     obs_tools_hint = _hidden_obs_tools_hint()
 
     # JSON output format matches ``status --json`` / ``list --json`` (indent=2,
-    # ensure_ascii=False) so scripts piping the three commands through the
-    # same formatter don't hit one compact-one-line outlier.
+    # readable on a UTF-8 stdout) so scripts piping the three commands through
+    # the same formatter don't hit one compact-one-line outlier.
     if not servers:
         if as_json:
             click.echo(
-                _json_dumps(
+                _stdout_json(
                     {
                         "servers": {},
                         "config_valid": config_error is None,
@@ -14083,7 +14215,6 @@ def health(
                         "obs_tools_hint": obs_tools_hint,
                     },
                     indent=2,
-                    ensure_ascii=False,
                 )
             )
         else:
@@ -14103,7 +14234,7 @@ def health(
 
     if as_json:
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     # Legacy probe keys plus additive ``stage`` /
                     # ``failed_stage`` / ``transport`` — scripts written
@@ -14117,7 +14248,6 @@ def health(
                     "obs_tools_hint": obs_tools_hint,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -16128,7 +16258,7 @@ def doctor(
             payload["servers"] = servers_payload
         if surfacing_status is not None:
             payload["surfacing"] = surfacing_status
-        click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(payload, indent=2))
     else:
         # `resolved` is argv-derived like every other rendered value here: an
         # unescaped CR/LF in the path would forge a line of its own above the

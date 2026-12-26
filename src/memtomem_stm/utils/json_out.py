@@ -10,6 +10,8 @@ The boundary policy has three distinct shapes (#761, #783):
 
 - :func:`dumps` for an emitter — a value we are *serializing now*, where the
   escape belongs in the emitted text and a consumer decodes it back.
+  :func:`dumps_for_stdout` is the same for a ``--json`` document echoed to
+  stdout, whose encoding the caller's environment chose (#1872).
 - :func:`escape_lone_surrogates` / :func:`scrub_lone_surrogates` for an
   *ingest* point — content arriving from an upstream server, the daemon wire
   or Core, where the surrogate is escaped once on the way in so that every
@@ -23,8 +25,12 @@ The boundary policy has three distinct shapes (#761, #783):
 
 from __future__ import annotations
 
+import codecs
 import json
+import math
 import re
+import sys
+from collections.abc import Iterator
 from typing import Any
 
 # Every character in this range is, in a Python ``str``, a *lone* surrogate:
@@ -95,6 +101,84 @@ def dumps(payload: Any, **kwargs: Any) -> str:
     matches nothing and the dumped text is returned unchanged.
     """
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", json.dumps(payload, **kwargs))
+
+
+def stdout_is_utf8() -> bool:
+    """Whether ``sys.stdout`` reports a UTF-8 encoding, under any of its names.
+
+    ``False`` for a missing stdout, a stream with no string ``encoding`` and a
+    name Python does not know: no answer is treated as "not UTF-8".
+    """
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not isinstance(encoding, str):
+        return False
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except (LookupError, ValueError):
+        return False
+
+
+def dumps_for_stdout(
+    payload: Any, *, indent: int | None = None, sort_keys: bool = False, allow_nan: bool = True
+) -> str:
+    """:func:`dumps` for a document ``click.echo`` writes to stdout (#1872).
+
+    Readable (``ensure_ascii=False``) when stdout is UTF-8, ASCII otherwise.
+    Stdout is not ours to choose: redirected on Windows it can be cp1252, where
+    a name such as ``문서`` raises ``UnicodeEncodeError`` at the write, after a
+    mutating command has already saved its change. Under a lossy error handler
+    (``PYTHONIOENCODING=cp1252:replace``) nothing raises and the name comes out
+    as ``??``. The ASCII form parses to the same value on both.
+
+    The test is the encoding's name, not a trial encode. UTF-8 takes every
+    character but a lone surrogate, which :func:`dumps` escapes; whether some
+    other encoding takes a given document depends on more than an encode that
+    does not raise (``shift_jis`` writes ``¥`` as a backslash). So text such an
+    encoding could carry, Korean on cp949, is escaped as well.
+
+    Only the formatting arguments the emitters pass are accepted. With
+    ``**kwargs`` a caller could pass ``ensure_ascii`` back in, or a separator
+    that is not ASCII.
+    """
+    return dumps(
+        payload,
+        indent=indent,
+        sort_keys=sort_keys,
+        allow_nan=allow_nan,
+        ensure_ascii=not stdout_is_utf8(),
+    )
+
+
+def first_nonfinite_path(value: object) -> tuple[str | int, ...] | None:
+    """Where in parsed JSON the first ``inf`` or ``nan`` is, or ``None``.
+
+    The keys and indexes that lead to it, in document order: the value itself
+    is ``()``. ``json.loads`` reads ``1e400`` as ``inf`` and accepts the
+    literals ``NaN`` and ``Infinity``, and none of them has a JSON form to be
+    written back as. Iterative, so a deeply nested value cannot exhaust the
+    stack.
+    """
+    path: list[str | int] = []
+    levels: list[Iterator[tuple[str | int, object]]] = []
+    while True:
+        if isinstance(value, float) and not math.isfinite(value):
+            return tuple(path)
+        if isinstance(value, dict):
+            levels.append(iter(value.items()))
+        elif isinstance(value, list):
+            levels.append(iter(enumerate(value)))
+        else:
+            levels.append(iter(()))
+        path.append("")  # this level's slot, set by the step below
+        while levels:
+            step = next(levels[-1], None)
+            if step is not None:
+                path[-1], value = step
+                break
+            levels.pop()
+            path.pop()
+        else:
+            return None
 
 
 def escape_lone_surrogates(text: str) -> str:
