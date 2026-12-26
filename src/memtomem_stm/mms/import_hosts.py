@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -650,15 +651,17 @@ def refusal_note(cand: ImportCandidate, bad_field: str) -> str:
     )
 
 
-def starts_own_program(server: RegistryServer) -> bool:
-    """Whether an entry the scan returned names STM or LTM by a Windows launcher.
+def starts_own_program(command: str, args: Sequence[str]) -> bool:
+    """Whether a host entry names STM or LTM, with or without ``.exe``.
 
     :func:`_is_self_reference` reads ``mms`` and not ``mms.exe``. It decides
     what the scan finds, and without a scanned definition ``mms host sync`` can
     read an entry imported before as removed at its host and delete it. So the
     scan keeps these, and the commands that add new entries ask here (#1908).
+    ``init``, ``add --import`` and ``prune`` have a discovery of their own, which
+    asks here too (#1914).
     """
-    names = [Path(server.command).name, *server.args]
+    names = [Path(command).name, *args]
     return any(name.lower().removesuffix(".exe") in _BLOCKED_IMPORT_NAMES for name in names)
 
 

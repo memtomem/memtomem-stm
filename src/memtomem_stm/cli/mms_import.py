@@ -166,8 +166,10 @@ def _classify_against_registry(
     for cand in candidates:
         if cand.name in seen_in_batch:
             existing = seen_in_batch[cand.name]
-            if cand.name not in registry.servers and starts_own_program(existing.server):
-                if not starts_own_program(cand.server):
+            if cand.name not in registry.servers and starts_own_program(
+                existing.server.command, existing.server.args
+            ):
+                if not starts_own_program(cand.server.command, cand.server.args):
                     reason = (
                         f"the earlier definition from {existing.source_label} "
                         "names STM or LTM, which are not imported"
@@ -182,7 +184,7 @@ def _classify_against_registry(
 
         existing_in_registry = registry.servers.get(cand.name)
         if existing_in_registry is None:
-            if not starts_own_program(cand.server):
+            if not starts_own_program(cand.server.command, cand.server.args):
                 new.append(cand)
         elif existing_in_registry == cand.server:
             idempotent.append(cand)
