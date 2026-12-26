@@ -242,17 +242,6 @@ def test_every_allowlist_entry_states_a_reason(path: str) -> None:
     assert len(reason) > 40, path
 
 
-# path relative to src/memtomem_stm → (count, why it is not a stdout document)
-ECHOED_IN_PLACE: dict[str, tuple[int, str]] = {
-    "cli/proxy.py": (
-        1,
-        "``mms gateway mode`` prints a JSON preview of the fields ``--apply`` "
-        "would write, followed by sentences. It has no ``--json``: the output "
-        "is a text report, and those are not written in ASCII (#1872).",
-    ),
-}
-
-
 def _readable_dumps_in_echo(tree: ast.Module) -> list[int]:
     """Lines of ``click.echo(...)`` calls holding a ``dumps`` call, stdlib or
     routed, that passes ``ensure_ascii=False``.
@@ -318,7 +307,4 @@ def test_no_echo_serializes_a_readable_document_in_place() -> None:
         for path in sorted(SRC.rglob("*.py"))
         if (lines := _readable_dumps_in_echo(ast.parse(path.read_text(encoding="utf-8"))))
     }
-    counts = {path: len(lines) for path, lines in found.items()}
-    assert counts == {path: count for path, (count, _) in ECHOED_IN_PLACE.items()}, (
-        f"readable JSON echoed in place, use dumps_for_stdout: {found}"
-    )
+    assert not found, f"readable JSON echoed in place, use dumps_for_stdout: {found}"

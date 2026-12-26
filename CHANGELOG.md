@@ -77,6 +77,17 @@ changes inline only. See the deprecation policy in
   entry that the one read finds in user or local scope counts too, and `init`
   leaves the imported originals in place unless it recognizes that entry as STM
   on the config it has just written (#1904, issue #1896).
+- `mms init` no longer removes the originals beside a kept `memtomem-stm` entry
+  when a scope that may hold another server under that name could not be read.
+  The check passed over an invalid `.mcp.json`, and Claude Code's local scope in
+  a linked worktree or a submodule, where STM cannot tell which project entry is
+  used. **Behavior change**: a `.mcp.json`, or an `mcpServers`, `projects` or
+  project entry that may apply here, that is there but is not a JSON object now
+  leaves the originals in place, and the note says which scope could not be
+  read. Where the project entry is not known, every project that has a
+  `memtomem-stm` entry must pass the check; one that is right for another
+  checkout can stop the prune. `mms prune --all --dry-run` then shows what can
+  be removed (#1910, issue #1905).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
@@ -135,6 +146,14 @@ changes inline only. See the deprecation policy in
   **Behavior change**: `prune` no longer removes such a registration from a
   client either. One that is already in the proxy config stays there; take it out
   with `mms remove` (#1895).
+- `mms import` and `mms host sync` no longer add STM or its LTM server to the mms
+  registry when the entry names a Windows launcher, such as `mms.exe` or
+  `memtomem-server.exe`, as its command or in its arguments. Only the names
+  without `.exe` were left out. **Behavior change**: when such an entry is the
+  first definition of a name the registry does not hold, it is neither listed by
+  `mms import` nor added by either command, and another server under that name at
+  a later host is reported as a conflict. One that is already registered stays,
+  and `sync` compares it with its host as before (#1908).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.
@@ -156,9 +175,22 @@ changes inline only. See the deprecation policy in
   carry, such as Korean on a cp949 redirect, which was written as it is
   before. On a UTF-8 stdout the bytes are unchanged; `PYTHONUTF8=1` makes
   stdout UTF-8 unless `PYTHONIOENCODING` names another encoding. Text output
-  is not part of this: `mms list` and `mms stats` without `--json` can still
-  fail, or lose characters, on a stdout that cannot encode a name, which is
-  issue #1901 (#1902, issue #1872).
+  has its own entry below (#1902, issue #1872).
+- A text report no longer ends in `UnicodeEncodeError` on a stdout that cannot
+  encode part of it. `mms list`, `mms stats` and `mms health` exited 1 part of
+  the way through when a server was named `문서` and stdout was cp1252. On
+  cp949, which has no em dash, `mms health`, `mms doctor --help` and others
+  did so whatever the names were. **Behavior change**: on a stdout that is
+  not UTF-8, a character its encoding lacks is written as `\uXXXX`, also under
+  a lossy handler (`PYTHONIOENCODING=cp1252:replace`), which printed `??`. A
+  command printed to be copied is not escaped, because it would then name
+  another server or file: "copy/paste hint unavailable" is printed in its
+  place. Text the encoding carries, such as Korean on cp949, stays as it is,
+  except in the JSON preview of `mms gateway mode`, which is ASCII there.
+  Output on stderr is unchanged. On every stdout, the `--to` option that
+  `mms eject` suggests from the prune backup log is withheld in the same way
+  when the recorded path holds a control character; it was printed escaped,
+  naming another path (issues #1901 and #1872).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was

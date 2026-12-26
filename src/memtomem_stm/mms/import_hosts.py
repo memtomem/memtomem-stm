@@ -650,6 +650,18 @@ def refusal_note(cand: ImportCandidate, bad_field: str) -> str:
     )
 
 
+def starts_own_program(server: RegistryServer) -> bool:
+    """Whether an entry the scan returned names STM or LTM by a Windows launcher.
+
+    :func:`_is_self_reference` reads ``mms`` and not ``mms.exe``. It decides
+    what the scan finds, and without a scanned definition ``mms host sync`` can
+    read an entry imported before as removed at its host and delete it. So the
+    scan keeps these, and the commands that add new entries ask here (#1908).
+    """
+    names = [Path(server.command).name, *server.args]
+    return any(name.lower().removesuffix(".exe") in _BLOCKED_IMPORT_NAMES for name in names)
+
+
 def discover(host: HostId | str, cwd: Path) -> list[ImportCandidate]:
     """Discover candidates from one host (or all when host == ``"all"``).
 

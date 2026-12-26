@@ -1232,6 +1232,7 @@ def sync_cmd(
     \b
     Mutating buckets:
       - ``new`` (host candidate not in registry) → ADD.
+        One recognized as STM or LTM is left out, as in ``mms import``.
       - ``removed_at_host`` (registry entry absent from every host
         scan) → REMOVE registry + sidecar entry.
       - ``no_baseline`` with matched host candidate → BACKFILL sidecar.
