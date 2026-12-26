@@ -1464,3 +1464,133 @@ def test_an_original_in_a_slot_stm_did_not_take_is_still_pruned(hosts):
     assert hosts.names("user") == {}
     assert hosts.backups() == [(NAME, "claude-user", FOREIGN)]
     assert hosts.origin()["source"]["pruned"] is True
+
+
+# ------------------------------------- entries that name an ``.exe`` launcher
+
+LTM_EXE: dict[str, Any] = {"type": "stdio", "command": "memtomem-server.exe", "args": []}
+
+
+def _run(hosts: _Hosts, *args: str) -> Result:
+    return CliRunner().invoke(cli, [*args, "--config", str(hosts.config)])
+
+
+def _save_upstreams(hosts: _Hosts, **entries: dict[str, Any]) -> None:
+    servers = {
+        name: {"prefix": name, "transport": "stdio", "command": e["command"], "args": e["args"]}
+        for name, e in entries.items()
+    }
+    hosts.config.write_text(json.dumps({"upstream_servers": servers}), encoding="utf-8")
+
+
+def _upstreams(hosts: _Hosts) -> dict[str, str]:
+    servers = json.loads(hosts.config.read_text(encoding="utf-8"))["upstream_servers"]
+    return {name: entry["command"] for name, entry in servers.items()}
+
+
+@pytest.mark.parametrize(
+    ("entry", "offered"),
+    [
+        ({"command": "memtomem-server.exe"}, False),
+        ({"command": "C:/Tools/MEMTOMEM-SERVER.EXE"}, False),
+        ({"command": "memtomem.exe", "args": ["serve"]}, False),
+        ({"command": "mms.exe", "args": ["daemon", "run"]}, False),
+        ({"command": "uvx", "args": ["memtomem-server.exe"]}, False),
+        ({"command": "memtomem-server.exe.bak"}, True),
+        ({"command": "npx", "args": ["--x=memtomem-server.exe"]}, True),
+        ({"type": "http", "url": "https://example.invalid/memtomem-server.exe"}, True),
+    ],
+)
+def test_discovery_leaves_out_exe_launchers(hosts, entry, offered):
+    """STM reaches LTM on its own, and would run behind itself (#1914)."""
+    hosts.put("user", "entry", entry)
+    hosts.put("user", "other", OTHER)
+    found = [cand.name for cand in proxy_mod._discover_candidates(hosts.root / "project")]
+    assert found == (["entry", "other"] if offered else ["other"])
+
+
+def test_init_does_not_import_ltm_by_its_exe_launcher(hosts):
+    hosts.put("user", "ltm", LTM_EXE)
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert _upstreams(hosts) == {"other": "other-server"}
+    assert hosts.names("user") == {"ltm": "memtomem-server.exe", NAME: "stm"}
+
+
+def test_init_with_only_an_exe_launcher_asks_for_a_server(hosts):
+    hosts.put("user", "ltm", LTM_EXE)
+    result = CliRunner().invoke(
+        cli,
+        ["init", "--no-validate", "--client", "skip", "--config", str(hosts.config)],
+        input="typed\ntyped\n\ntyped-server\n\n\n\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert _upstreams(hosts) == {"typed": "typed-server"}
+
+
+def test_add_import_leaves_out_ltm_by_its_exe_launcher(hosts):
+    hosts.put("user", "ltm", LTM_EXE)
+    hosts.put("user", "other", OTHER)
+    _save_upstreams(hosts)
+    named = _run(hosts, "add", "--import", "--select", "ltm,other", "--json")
+    assert named.exit_code == 1
+    assert json.loads(named.stdout)["error"] == "unknown_server"
+    assert "STM or its LTM server is left out" in named.stderr
+    assert _upstreams(hosts) == {}
+    result = _run(hosts, "add", "--import", "--all")
+    assert result.exit_code == 0, result.output
+    assert _upstreams(hosts) == {"other": "other-server"}
+    # Imported before, and selected again by the same script.
+    _save_upstreams(hosts, ltm=LTM_EXE, other=OTHER)
+    assert _run(hosts, "add", "--import", "--select", "other").exit_code == 0
+    assert _run(hosts, "add", "--import", "--select", "ltm").exit_code == 1
+
+
+def test_prune_leaves_an_imported_ltm_original(hosts):
+    hosts.put("user", "ltm", LTM_EXE)
+    hosts.put("user", "other", OTHER)
+    _save_upstreams(hosts, ltm=LTM_EXE, other=OTHER)
+    named = _run(hosts, "prune", "ltm", "other", "--yes")
+    assert named.exit_code == 1
+    assert "STM or its LTM server, which is not pruned" in named.stderr
+    assert set(hosts.names("user")) == {"ltm", "other"}
+    result = _run(hosts, "prune", "--all", "--yes")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {"ltm": "memtomem-server.exe"}
+    assert _upstreams(hosts) == {"ltm": "memtomem-server.exe", "other": "other-server"}
+
+
+def test_a_later_server_takes_the_name_of_an_exe_launcher(hosts):
+    """The same as after a plain ``memtomem-server``. The project entry asked
+    for ``--allow-project-configs`` while it held the name."""
+    hosts.put("project", "x", LTM_EXE)
+    hosts.put("desktop", "x", OTHER)
+    _save_upstreams(hosts)
+    result = _run(hosts, "add", "--import", "--select", "x", "--prune")
+    assert result.exit_code == 0, result.output
+    assert _upstreams(hosts) == {"x": "other-server"}
+    assert hosts.names("desktop") == {}
+    assert hosts.names("project") == {"x": "memtomem-server.exe"}
+
+
+def test_a_later_exe_launcher_is_not_reported_as_a_conflict(hosts):
+    hosts.put("user", "x", OTHER)
+    hosts.put("desktop", "x", LTM_EXE)
+    _save_upstreams(hosts, x=OTHER)
+    result = _run(hosts, "prune", "--all", "--dry-run", "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [row["source"] for row in payload["planned"]] == ["Claude Code (user)"]
+    assert payload["conflicts"] == []
+
+
+@pytest.mark.parametrize("command", ["memtomem-server", "memtomem-server.exe"])
+def test_a_replaced_ltm_entry_is_not_backed_up(hosts, command):
+    """Only an imported original is, and LTM is not imported."""
+    hosts.put("project", NAME, {**LTM_EXE, "command": command, "args": ["--custom"]})
+    hosts.put("project", "other", OTHER)
+    result = _init(hosts, "--client", "json", "--replace-registration", "--allow-project-configs")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("project") == {NAME: "stm"}
+    assert [name for name, _, _ in hosts.backups()] == ["other"]
