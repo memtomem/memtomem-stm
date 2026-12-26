@@ -70,6 +70,13 @@ changes inline only. See the deprecation policy in
   to anything but an absolute or `~` path of that file. An entry where something
   else may set the path does not pass; see [`register`](docs/cli.md#register)
   (#1886).
+- `mms init --client claude` reads Claude Code's config once when it checks the
+  `memtomem-stm` entry it kept. It read the file twice, and when only the second
+  read failed, for example while the file was being rewritten, a matching
+  `.mcp.json` entry alone allowed the prune. **Behavior change**: in that case an
+  entry that the one read finds in user or local scope counts too, and `init`
+  leaves the imported originals in place unless it recognizes that entry as STM
+  on the config it has just written (#1904, issue #1896).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
