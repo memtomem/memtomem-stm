@@ -9982,7 +9982,7 @@ class TestAddFromClientsNonInteractive:
             cli, ["add", "--from-clients", "--select", "github,typo", *_cfg_args(config)]
         )
         assert result.exit_code == 1, result.output
-        assert "no MCP client advertises: typo" in result.output
+        assert "not found to import: typo" in result.output
         assert config.read_bytes() == before
 
     def test_select_already_registered_is_a_skip_not_an_error(self, runner, config, monkeypatch):

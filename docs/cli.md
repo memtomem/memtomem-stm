@@ -130,7 +130,7 @@ Options:
                             'ko' sets the calibrated Korean budget preset.
 ```
 
-Interactive wizard for the first-time setup. It first looks for servers in existing MCP client configs and imports the ones you pick — several are allowed; project-local entries are offered only with `--allow-project-configs`. Picking none exits without writing a config. If no entry is eligible (this can happen even when client config files exist), it prompts for one upstream server (name, prefix, transport, command/URL). `--demo` skips discovery and configures the bundled read-only demo server; its entry carries a tool override that gives `demo_issue_thread` the settings `mms try` reads that thread under (selective compression, a configured budget of 2,000 characters), and a fresh demo setup ends by printing a request to give the client (not under `--json`). Either way it optionally probes connectivity, writes the config, then offers a 3-way MCP-client registration prompt. In an interactive setup where `./.mcp.json` is already the proxy config (the same path, or one existing file), the prompt comes after the probe but before the config is written, and choosing **Generate `.mcp.json`** while that still holds is refused before `init` writes either file; the answers are still read in the same order:
+Interactive wizard for the first-time setup. It first looks for servers in existing MCP client configs and imports the ones you pick — several are allowed; project-local entries are offered only with `--allow-project-configs`, and entries for STM or its LTM server, recognized as described under [`prune`](#prune), are not offered. Picking none exits without writing a config. If no entry is eligible (this can happen even when client config files exist), it prompts for one upstream server (name, prefix, transport, command/URL). `--demo` skips discovery and configures the bundled read-only demo server; its entry carries a tool override that gives `demo_issue_thread` the settings `mms try` reads that thread under (selective compression, a configured budget of 2,000 characters), and a fresh demo setup ends by printing a request to give the client (not under `--json`). Either way it optionally probes connectivity, writes the config, then offers a 3-way MCP-client registration prompt. In an interactive setup where `./.mcp.json` is already the proxy config (the same path, or one existing file), the prompt comes after the probe but before the config is written, and choosing **Generate `.mcp.json`** while that still holds is refused before `init` writes either file; the answers are still read in the same order:
 
 1. **Add to Claude Code** — shells out to `claude mcp add` for you.
 2. **Generate `.mcp.json`** — writes a project-scoped snippet in the current directory, then prints per-client paste targets for Cursor, Windsurf, Claude Desktop (OS-appropriate path), and Gemini CLI.
@@ -342,7 +342,8 @@ and the OS-specific Claude Desktop config — macOS
 of the `init` discovery step — servers already registered in this config are
 filtered out by name and by the identity signature described under
 [`prune`](#prune) — `(transport, command, args, env)` /
-`(transport, url, headers)` — before the selection UI. `--validate` and `--timeout` work on the
+`(transport, url, headers)` — before the selection UI. Entries for STM or its LTM
+server are left out as in `init`, so `--select` does not find them. `--validate` and `--timeout` work on the
 selected subset.
 
 A selected entry from a project-local file in the current checkout —
@@ -375,10 +376,12 @@ folded to `_`, plus a numeric suffix (`filesystem2`) when that collides with a
 prefix already in the config, truncated if it would not fit the 64-char MCP
 tool-name budget. To choose a prefix yourself, use the interactive flow or
 register the server with `mms add NAME --prefix ...`. `--select` treats its two
-failure modes differently: a name no MCP client advertises is a typo, so the
+failure modes differently: a name the scan does not find is read as a typo, so the
 run exits 1 (`unknown_server`) before writing anything, while a name already
 registered here is skipped with a warning and exit 0 — re-running the same
-scripted import stays idempotent.
+scripted import stays idempotent. That does not hold for an entry for STM or its
+LTM server that an earlier version imported: the scan leaves it out, so naming it
+exits 1.
 
 To remove the original direct registrations after a successful import, pass `--prune`. On a TTY you get a `(name, source)` confirm prompt that defaults to **No** before any file edits; in non-TTY callers (CI, scripts) you must pass `--prune` explicitly — the flag never auto-fires on inferred consent. A candidate registered in more than one source client is pruned from every source `mms` can write, not just the one it was imported from — provided that source's entry really is the same server. A source holding a *different* server under the same name is reported as such and left alone (`conflicts` in `--json`), with no edit recommended, because that entry is not this server's registration. Prune failures are non-fatal: the import stays, and each failed entry prints the exact manual `claude mcp remove` or config edit to retry. A Cursor entry is not a failure — `mms` never writes those files, so it is reported separately as manual-only (under `manual` in `--json`) with the edit to make, and a run whose whole plan is manual skips the confirm prompt rather than asking consent for an action it cannot take. `--prune` without `--from-clients` is a usage error rather than a silent no-op.
 
@@ -529,6 +532,8 @@ Options:
 ```
 
 Removes direct registrations for STM upstreams that are still registered in a source MCP client (`~/.claude.json`, `.mcp.json`, Claude Desktop). Cursor entries are reported separately as manual-only rather than planned, attempted, or failed — `mms` never writes a Cursor config, so each one carries the manual edit to make. Claude Code entries are read from, and removed in, the [config Claude Code uses](#which-claude-code-config-stm-reads). A run whose plan is entirely manual-only rows prints them and exits 0 without asking for confirmation, unless the proxy config is one of Claude Code's own config files and a row is held because its file is the proxy config (see below); with `--json` the `--yes` requirement below still applies. Use this to collapse the dual-path state that `mms init` and `mms add --import` leave behind when you didn't opt into pruning at import time — the tools then route through STM only, picking up compression, caching, and LTM surfacing.
+
+A registration of STM or its LTM server is not pruned, even when an earlier version imported it, and is not listed in `conflicts`. It is recognized by the names given under [`mms import`](#mms-import--populate-the-registry-from-host-configs); an `args` that is not a list of strings counts as no arguments. STM run with the interpreter `mms` itself runs on is recognized under any file name when the arguments are exactly `-m` and its module, with or without `-P` before them. Take such an upstream out of the proxy config with `mms remove`.
 
 Scope selection is explicit by design: pass `--all` to act on every dual-registered upstream, or pass one or more `NAMES` to limit the action. Either way the run only writes the sources `mms` can write; the rest are listed as `(manual)` with the edit to make. Running `mms prune` with no arguments is a usage error rather than defaulting to "everything" — this is a destructive operation against external config files and the default should be visible.
 

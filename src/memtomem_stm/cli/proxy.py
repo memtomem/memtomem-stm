@@ -96,6 +96,7 @@ from memtomem_stm.mms.import_hosts import (
     _read_json_safely,
     _table_or_gap,
     project_local_gate_message,
+    starts_own_program,
 )
 from memtomem_stm.mms.secrets import REDACTED_DISPLAY
 from memtomem_stm.proxy import prefixes, tool_name_budget
@@ -6458,9 +6459,12 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
             entry = _normalize_client_entry(raw)
             if entry is None or _is_self_reference(entry):
                 continue
-            # The launchers that rule does not know, such as ``mms.exe``:
-            # imported, STM would start itself as its own upstream (#1895).
-            if _holds_stm(entry):
+            # What that rule does not know: STM run by an interpreter under
+            # another file name (#1895), and an ``.exe`` launcher of STM or
+            # LTM (#1914).
+            if _holds_stm(entry) or starts_own_program(
+                entry.get("command", ""), entry.get("args", [])
+            ):
                 continue
             if spec.kind == "cursor-project" and entry.get("transport") == "stdio":
                 # Cursor launches project-scoped stdio servers from the
@@ -8735,10 +8739,11 @@ def _add_from_clients(
         if unknown:
             available = sorted(discovered)
             msg = (
-                f"--select named server(s) no MCP client advertises: {', '.join(unknown)}. "
+                f"--select named server(s) not found to import: {', '.join(unknown)}. "
                 f"Discovered: {', '.join(available) if available else '(none)'}"
             )
             click.echo(f"{_err('Error:')} {_disp(msg)}", err=True)
+            click.echo("  An entry for STM or its LTM server is left out of the scan.", err=True)
             plugin_servers = {row.server for row in plugin_bypass}
             for name in unknown:
                 if name in plugin_servers:
@@ -10856,8 +10861,10 @@ def prune(
             )
             click.echo(
                 "  These names are either not STM upstreams, not in any source "
-                "client, or registered with a different command/URL, `env` or "
-                "`headers` in the source.",
+                "client, registered there as a different server (transport, "
+                "command, arguments, URL, `env`, `headers` or checkout), "
+                "registered with a part of that which cannot be read, or an "
+                "entry for STM or its LTM server, which is not pruned.",
                 err=True,
             )
             if as_json:
