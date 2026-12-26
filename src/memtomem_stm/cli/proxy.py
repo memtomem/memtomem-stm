@@ -78,7 +78,6 @@ from memtomem_stm.cli.host_runtime import (
 )
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
-    ClaudeConfigRead,
     ClaudeConfigUnknown,
     claude_config_candidates,
     claude_global_config,
@@ -93,7 +92,9 @@ from memtomem_stm.mms.import_hosts import (
     _desktop_config_path,
     _is_self_reference,
     _mcp_servers,
+    _read_json_or_gap,
     _read_json_safely,
+    _table_or_gap,
     project_local_gate_message,
 )
 from memtomem_stm.mms.secrets import REDACTED_DISPLAY
@@ -6302,15 +6303,11 @@ def _stm_identity_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
 _EJECT_TARGETS_HELP = "claude-user | claude-project[:PATH] | mcp-json[:PATH] | claude-desktop"
 
 
-def _discovered_sources(
-    cwd: Path, claude_read: ClaudeConfigRead | None = None
-) -> list[_DiscoveredSource]:
+def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
     """The server table of each known MCP-client config, in discovery order.
 
     Prints nothing. A config that is missing or cannot be read has
-    no table here; the two are not told apart. A caller that has checked its own
-    read of Claude Code's global config passes it as *claude_read*: a second
-    read could fail where the first did not (#1896).
+    no table here; the two are not told apart.
     """
     sources: list[_DiscoveredSource] = []
 
@@ -6332,8 +6329,7 @@ def _discovered_sources(
     #    user scope, plus the ``projects`` slot Claude Code uses for cwd. A
     #    file STM cannot place is skipped, never guessed (#1271); callers say
     #    so through ``_echo_claude_config_gap``.
-    if claude_read is None:
-        claude_read = read_claude_global_config()
+    claude_read = read_claude_global_config()
     cc = claude_read.data
     claude_json = claude_read.path
     if cc and claude_json is not None:
@@ -7848,21 +7844,29 @@ _PROXY_ENV_BLOCK = _CONFIG_PATH_ENV.partition("__")[0]
 class _KeptEntry(NamedTuple):
     """A ``memtomem-stm`` entry that a registration kept.
 
-    ``raw`` is ``None`` when the entry could not be read. ``replace_with`` is
-    the ``--client`` whose ``--replace-registration`` rewrites this entry, if
-    one does: with Claude Code it changes user scope only.
+    ``raw`` is ``None`` when the entry, or the scope it would be in, could not
+    be read. ``replace_with`` is the ``--client`` whose ``--replace-registration``
+    rewrites this entry, if one does: with Claude Code it changes user scope
+    only. ``other_project`` marks an entry of a project that may not be the one
+    Claude Code uses here.
     """
 
     where: str
     raw: object
     replace_with: str | None
+    other_project: bool = False
 
 
 def _kept_entries(cwd: Path) -> list[_KeptEntry]:
     """The entries the registration step may have matched by name.
 
     ``claude mcp get`` answers for any scope, so that is every scope that holds
-    the name. Empty when none was found or Claude Code's config cannot be read.
+    the name, and every scope that is there but could not be read: it may hold
+    another server (#1905). Empty when Claude Code's config cannot be read.
+
+    When STM cannot tell which project entry Claude Code uses for *cwd*, any
+    project may be the one. Those entries can fail the check but not pass it
+    alone, so they are left out when no other scope holds the name.
     """
     name = "memtomem-stm"
     client = _SETUP_RESOLVED_CLIENT.get()
@@ -7881,25 +7885,54 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
             return [_KeptEntry("Codex", None, None)]
         replaceable = _codex_restore_plan(snapshot).command is not None
         return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
-    kinds = {"mcp-json"}
-    claude_read = None
+    # Each file is read once: a second read could differ from the first (#1896).
+    config: dict[str, Any] = {}
     if client == "claude":
-        kinds |= _CLAUDE_GLOBAL_CONFIG_KINDS
         claude_read = read_claude_global_config()
         if claude_read.unread is not None:
             return []
-    replace_with = {"mcp-json": "json", "claude-user": "claude"}
-    # The discovery label for that slot, "Claude Code (project)", reads as .mcp.json.
-    where = {"claude-project": "Claude Code (local scope)"}
-    return [
-        _KeptEntry(
-            where.get(source.spec.kind, source.spec.label),
-            source.servers[name],
-            replace_with.get(source.spec.kind),
-        )
-        for source in _discovered_sources(cwd, claude_read)
-        if source.spec.kind in kinds and name in source.servers
+        config = claude_read.data or {}
+    doc, unread = _read_json_or_gap(cwd / ".mcp.json")
+    table, malformed = _table_or_gap(doc or {}, "mcpServers")
+    # (where, its servers or ``None`` when unread, ``replace_with``)
+    scopes: list[tuple[str, dict[str, Any] | None, str | None]] = [
+        (".mcp.json (project)", None if unread or malformed else table, "json")
     ]
+    other_projects: list[tuple[str, dict[str, Any] | None]] = []
+    if client == "claude":
+        table, malformed = _table_or_gap(config, "mcpServers")
+        scopes.append(("Claude Code (user)", None if malformed else table, "claude"))
+        projects, malformed = _table_or_gap(config, "projects")
+        key = claude_project_key(cwd)
+        # "Claude Code (project)", the discovery label, reads as .mcp.json.
+        if malformed:
+            scopes.append(("Claude Code (local scope)", None, None))
+        elif key is not None:
+            scopes.append(("Claude Code (local scope)", _project_servers(projects, key), None))
+        else:
+            other_projects = [
+                (f"Claude Code (local scope of {path})", _project_servers(projects, path))
+                for path in projects
+            ]
+    entries = [
+        _KeptEntry(where, None if servers is None else servers[name], replace_with)
+        for where, servers, replace_with in scopes
+        if servers is None or name in servers
+    ]
+    if any(servers is not None and name in servers for _, servers, _ in scopes):
+        entries += [
+            _KeptEntry(where, None if servers is None else servers[name], None, True)
+            for where, servers in other_projects
+            if servers is None or name in servers
+        ]
+    return entries
+
+
+def _project_servers(projects: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """The local-scope servers of ``projects[key]``; ``None`` when they are malformed."""
+    slot, bad_slot = _table_or_gap(projects, key)
+    servers, bad_servers = _table_or_gap(slot, "mcpServers")
+    return None if bad_slot or bad_servers else servers
 
 
 def _kept_entry_is_stm(entries: list[_KeptEntry]) -> bool:
@@ -7992,6 +8025,10 @@ def _reads_proxy_config(raw: object, config_path: Path, *, ambient: bool = True)
         return False
 
 
+# Discovery has said that project servers were not read; this check looked at them.
+_EVERY_PROJECT_CHECKED = "STM cannot tell which project entry Claude Code uses here, so this check looked at every project"
+
+
 def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) -> None:
     """Say why nothing was pruned beside these kept entries, and how to go on (#1886)."""
     click.echo(
@@ -8032,7 +8069,12 @@ def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) 
         if entry.replace_with is not None and repaired:
             command = _register_command_hint(entry.replace_with, config_path, replacing=True)
             edit = f"run {command}, or {edit}"
-        click.echo(f"  {entry.where}: {edit}", err=True)
+        if entry.other_project:
+            edit = (
+                f"{_EVERY_PROJECT_CHECKED}. This one may be right for its own checkout. "
+                f"Only if it is used here, {edit}"
+            )
+        click.echo(f"  {_disp(entry.where)}: {edit}", err=True)
     look = _shell_join(["mms", "prune", "--all", "--config", str(config_path), "--dry-run"])
     click.echo(f"  Then see what can be removed with: {look}", err=True)
 
@@ -8047,9 +8089,23 @@ def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bo
     entries = _kept_entries(cwd) if kept == "memtomem-stm" else []
     kept_alias = kept == _REGISTRATION_ALIAS
     if kept_alias or not _kept_entry_is_stm(entries):
-        _echo_originals_left(
-            f"the server named '{kept}' may not be STM", config_path, look_first=not kept_alias
-        )
+        reason = f"the server named '{kept}' may not be STM"
+        failed = [entry for entry in entries if not _holds_stm(entry.raw)]
+        unread = [_disp(e.where) for e in failed if e.raw is None and not e.other_project]
+        if unread:
+            reason += f" (what is under that name could not be read in {', '.join(unread)})"
+        _echo_originals_left(reason, config_path, look_first=not kept_alias)
+        others = [
+            _disp(entry.where) + (" (could not be read)" if entry.raw is None else "")
+            for entry in failed
+            if entry.other_project
+        ]
+        if others:
+            click.echo(
+                f"  {_EVERY_PROJECT_CHECKED}. Not recognized as STM, and only a problem if used "
+                f"here: {', '.join(others)}",
+                err=True,
+            )
         return False
     unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, config_path)]
     if unproven:
