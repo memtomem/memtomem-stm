@@ -175,6 +175,12 @@ changes inline only. See the deprecation policy in
   and remove its original. `init --replace-registration` that replaces such an
   entry named `memtomem-stm` keeps no backup of it, since it was not imported
   (#1914).
+- `mms prune` no longer removes this checkout's own registration of a name when
+  the upstream runs in another checkout. With the name also at Claude Code user
+  scope, only that entry was compared with the upstream. It states no checkout,
+  so it matched, and the local-scope entry was removed along with it.
+  **Behavior change**: such an entry is listed under `conflicts` instead of
+  `planned`, or instead of `manual` for a Cursor project entry (#1918).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.
