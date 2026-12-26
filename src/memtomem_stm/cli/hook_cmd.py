@@ -99,6 +99,7 @@ from typing import TYPE_CHECKING, Any, Iterator, TextIO
 import click
 
 from memtomem_stm.cli._display import _disp
+from memtomem_stm.cli._text_stdout import install_text_stdout
 from memtomem_stm.cli.hook_adapter import (
     CANONICAL_TOOLS,
     READLIKE_SURFACE_TOOLS,
@@ -1077,7 +1078,14 @@ def _runtime_registration_env(overrides: dict[str, str]) -> Iterator[None]:
         yield
 
 
-@click.group(name="hook", invoke_without_command=True)
+class _HookGroup(click.Group):
+    def get_help(self, ctx: click.Context) -> str:
+        # ``--help`` prints this before the callback runs.
+        install_text_stdout()
+        return super().get_help(ctx)
+
+
+@click.group(name="hook", cls=_HookGroup, invoke_without_command=True)
 @click.option(
     "--host",
     "host",
@@ -1189,7 +1197,10 @@ def hook_command(
     # A subcommand (install/uninstall) was invoked — don't run the runtime bridge
     # (and never read stdin). The bare ``mms hook`` invocation, where
     # ``invoked_subcommand`` is None, falls through to the payload path below.
+    # The subcommands print text reports; the bridge keeps its stdout as it is,
+    # because its fallback for an unencodable reply depends on the error (#757).
     if ctx.invoked_subcommand is not None:
+        install_text_stdout()
         return
     # Top-level always-exit-0 barrier (#865). The inner ``except Exception``
     # around ``asyncio.run`` stays for finer-grained degradation, but several
