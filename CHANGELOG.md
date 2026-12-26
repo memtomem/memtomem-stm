@@ -87,7 +87,7 @@ changes inline only. See the deprecation policy in
   read. Where the project entry is not known, every project that has a
   `memtomem-stm` entry must pass the check; one that is right for another
   checkout can stop the prune. `mms prune --all --dry-run` then shows what can
-  be removed (issue #1905).
+  be removed (#1910, issue #1905).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
