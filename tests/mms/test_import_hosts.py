@@ -158,6 +158,37 @@ class TestHelperReexports:
         ran = f"No module named {mod}" in proc.stderr
         assert (ih._python_module_target(argv) == mod) is ran
 
+    @pytest.mark.parametrize(
+        ("command", "args"),
+        [
+            ("mms.exe", []),
+            ("memtomem-stm.exe", []),
+            ("memtomem-stm-proxy.exe", []),
+            ("memtomem.exe", []),
+            ("memtomem-server.exe", []),
+            ("C:/Tools/MMS.EXE", ["daemon", "run"]),
+            ("uvx", ["--from", "x", "memtomem-server.exe"]),
+            ("cmd", ["/c", "MMS.exe"]),
+        ],
+    )
+    def test_starts_own_program_reads_windows_launchers(self, command, args):
+        """The scan keeps these: ``mms host sync`` can remove a registered
+        entry that the scan does not find at its host (#1908)."""
+        assert ih.starts_own_program(RegistryServer(command=command, args=args, prefix="x"))
+        assert not ih._is_self_reference({"command": command, "args": args})
+
+    @pytest.mark.parametrize(
+        ("command", "args"),
+        [
+            ("npx", ["-y", "@mcp/fs"]),
+            ("mms.exe.bak", []),
+            ("my-mms.exe", []),
+            ("npx", ["--x=mms.exe"]),
+        ],
+    )
+    def test_starts_own_program_passes_other_commands(self, command, args):
+        assert not ih.starts_own_program(RegistryServer(command=command, args=args, prefix="x"))
+
     def test_is_self_reference_ignores_non_string_module(self):
         assert not ih._is_self_reference({"command": "python", "args": ["-m", 7]})
 

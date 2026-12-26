@@ -28,6 +28,8 @@ def runner() -> CliRunner:
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Pin HOME so ``~/.mms`` and ``~/.claude.json`` etc. land in tmp."""
+    # Claude Desktop's path on Windows comes from APPDATA, which HOME does not cover.
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     set_home(monkeypatch, tmp_path)
     cwd = tmp_path / "proj"
     cwd.mkdir()
@@ -651,6 +653,139 @@ class TestCrossHostConflict:
         cfg = state.load_registry()
         assert cfg.servers["foo"].command == "first"
         assert "conflicts:       1" in res.output
+
+
+# ---------------------------------------------------------------------------
+# STM and LTM under a Windows launcher name (#1908)
+# ---------------------------------------------------------------------------
+
+
+def _seed_cursor(path, mcps: dict) -> None:
+    path.mkdir(exist_ok=True)
+    (path / "mcp.json").write_text(json.dumps({"mcpServers": mcps}), encoding="utf-8")
+
+
+_NOT_IMPORTED = "names STM or LTM, which are not imported"
+
+
+class TestOwnLaunchers:
+    @pytest.mark.parametrize("mode", ["--plan", "--apply"])
+    def test_only_the_other_server_is_offered(self, runner, sandbox, mode):
+        _seed_claude_code(
+            sandbox,
+            {
+                "stm": {"command": "mms.exe"},
+                "ltm": {"command": "memtomem-server.exe"},
+                "wrapped": {"command": "uvx", "args": ["memtomem-server.exe"]},
+                "other": {"command": "npx"},
+            },
+        )
+
+        res = runner.invoke(import_command, [mode])
+
+        assert res.exit_code == 0, res.output
+        assert "Found 1 MCP definition(s)" in res.output
+        assert "to add (new):    1" in res.output
+        assert "conflicts:       0" in res.output
+        assert "command=npx" in res.output
+        assert ".exe" not in res.output and "wrapped" not in res.output
+        if mode == "--apply":
+            assert set(state.load_registry().servers) == {"other"}
+            assert set(state.load_import_state().entries) == {"other"}
+
+    @pytest.mark.parametrize("hosts", [1, 2])
+    def test_nothing_else_at_the_hosts_writes_nothing(self, runner, sandbox, hosts):
+        _seed_claude_code(sandbox, {"stm": {"command": "mms.exe"}})
+        if hosts == 2:  # identical, so not a conflict, and not a row to backfill
+            _seed_cursor(sandbox["home"] / ".cursor", {"stm": {"command": "mms.exe"}})
+
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert "No MCP definitions found from --from=all." in res.output
+        assert _mms_files() == {}
+
+    def test_nothing_else_at_the_hosts_leaves_an_unkeyed_row(self, runner, sandbox):
+        old = state.RegistryServer(command="npx", prefix="old")
+        state.save_import_state(state.ImportState(entries={"old": _v1_row(old)}))
+        files = _mms_files()
+        _seed_claude_code(sandbox, {"stm": {"command": "mms.exe"}})
+
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert _mms_files() == files
+
+    @pytest.mark.parametrize("third", [False, True], ids=["two-hosts", "three-hosts"])
+    def test_a_later_server_does_not_take_the_name(self, runner, sandbox, third):
+        """Added, it would sit behind the launcher that the next scan finds
+        first under that name."""
+        _seed_claude_code(sandbox, {"x": {"command": "mms.exe"}})
+        _seed_cursor(sandbox["home"] / ".cursor", {"x": {"command": "npx"}})
+        if third:
+            _seed_cursor(sandbox["cwd"] / ".cursor", {"x": {"command": "memtomem-server.exe"}})
+
+        for _run in range(2):
+            res = runner.invoke(import_command, ["--apply"])
+
+            assert res.exit_code == 0, res.output
+            assert "Found 1 MCP definition(s)" in res.output
+            assert "command=npx" in res.output and ".exe" not in res.output
+            assert "to add (new):    0" in res.output
+            assert "conflicts:       1" in res.output
+            assert (
+                "  - x from Cursor (user): the earlier definition from Claude Code (user) "
+                f"{_NOT_IMPORTED}" in res.output.splitlines()
+            )
+            assert _mms_files() == {}
+
+    def test_an_earlier_server_keeps_the_name(self, runner, sandbox):
+        _seed_claude_code(sandbox, {"x": {"command": "npx"}})
+        _seed_cursor(sandbox["home"] / ".cursor", {"x": {"command": "mms.exe"}})
+
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert "already imported from Claude Code (user) this run" in res.output
+        assert state.load_registry().servers["x"].command == "npx"
+        row = state.load_import_state().entries["x"]
+        files = _mms_files()
+
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert "unchanged:       1" in res.output and "conflicts:       1" in res.output
+        assert _mms_files() == files
+
+        state.import_state_path().unlink()
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert "conflicts:       1" in res.output
+        assert "Backfilled 1 sidecar row" in res.output
+        again = state.load_import_state().entries["x"]
+        assert (again.drift_hash, again.source_label) == (row.drift_hash, "Claude Code (user)")
+
+    @pytest.mark.parametrize(
+        "entry",
+        [{"command": "mms.exe"}, {"command": "uvx", "args": ["memtomem-server.exe"]}],
+        ids=["command", "argument"],
+    )
+    def test_one_imported_before_is_still_matched(self, runner, sandbox, entry):
+        server = state.RegistryServer(**entry, prefix="x")
+        state.save_registry(state.RegistryConfig(servers={"x": server}))
+        registry = state.registry_path().read_bytes()
+        _seed_claude_code(sandbox, {"x": entry})
+
+        res = runner.invoke(import_command, ["--apply"])
+
+        assert res.exit_code == 0, res.output
+        assert "unchanged:       1" in res.output
+        assert "Backfilled 1 sidecar row" in res.output
+        row = state.load_import_state().entries["x"]
+        assert row.source_label == "Claude Code (user)"
+        assert row.drift_hash == compute_drift_hash(server, _key())
+        assert state.registry_path().read_bytes() == registry
 
 
 # ---------------------------------------------------------------------------

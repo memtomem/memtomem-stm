@@ -74,6 +74,7 @@ from memtomem_stm.mms.import_hosts import (
     partition_encodable,
     project_local_gate_message,
     refusal_note,
+    starts_own_program,
 )
 from memtomem_stm.mms.secrets import redact_for_plan
 from memtomem_stm.mms.state import RegistryServer
@@ -147,6 +148,12 @@ def _classify_against_registry(
     a *different* shape, the candidate is reported as a conflict and
     skipped (the existing registry entry stays untouched). Identical
     shape → idempotent no-op.
+
+    A name the registry does not hold is not added when its first candidate
+    names STM or LTM (:func:`starts_own_program`): that one, and a later one
+    that does too, is in no bucket. Any other later candidate of the name is a
+    conflict and does not take it, because the next scan would find the
+    skipped one first.
     """
     # Per-import dedup: if the same name appears twice in `candidates`
     # (e.g. claude-code and cursor both define `filesystem`), the first
@@ -159,7 +166,14 @@ def _classify_against_registry(
     for cand in candidates:
         if cand.name in seen_in_batch:
             existing = seen_in_batch[cand.name]
-            if existing.server == cand.server:
+            if cand.name not in registry.servers and starts_own_program(existing.server):
+                if not starts_own_program(cand.server):
+                    reason = (
+                        f"the earlier definition from {existing.source_label} "
+                        "names STM or LTM, which are not imported"
+                    )
+                    conflicts.append((cand, reason))
+            elif existing.server == cand.server:
                 idempotent.append(cand)
             else:
                 conflicts.append((cand, f"already imported from {existing.source_label} this run"))
@@ -168,7 +182,8 @@ def _classify_against_registry(
 
         existing_in_registry = registry.servers.get(cand.name)
         if existing_in_registry is None:
-            new.append(cand)
+            if not starts_own_program(cand.server):
+                new.append(cand)
         elif existing_in_registry == cand.server:
             idempotent.append(cand)
         else:
@@ -256,6 +271,17 @@ def import_command(
         # The field, never the value: this text reaches CI logs (see the helper).
         click.echo(refusal_note(cand, bad_field), err=True)
 
+    registry = state.RegistryConfig()
+    new: list[ImportCandidate] = []
+    conflicts: list[tuple[ImportCandidate, str]] = []
+    idempotent: list[ImportCandidate] = []
+    if candidates:
+        registry = state.load_registry()
+        new, conflicts, idempotent = _classify_against_registry(candidates, registry)
+        # One in no bucket names STM or LTM, and is not offered.
+        offered = {id(cand) for cand in [*new, *(c for c, _ in conflicts), *idempotent]}
+        candidates = [cand for cand in candidates if id(cand) in offered]
+
     if not candidates:
         if gaps:
             # Self-contained: stdout may be read without the notes above.
@@ -269,9 +295,6 @@ def import_command(
                 f"No MCP definitions found from --from={from_host}. Is the host config in place?"
             )
         return
-
-    registry = state.load_registry()
-    new, conflicts, idempotent = _classify_against_registry(candidates, registry)
 
     # ADD candidates that came from project-local files under cwd — an
     # untrusted repo checkout can ship these, so registering them is gated
