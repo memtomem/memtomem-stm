@@ -491,3 +491,57 @@ class TestThroughTheClient:
         )
         assert not result.is_error
         assert spy.await_args.kwargs["server"] == "gh"
+
+
+# ── the tuning window ────────────────────────────────────────────────────
+
+
+class TestTuningWindow:
+    @staticmethod
+    def _ctx_with_store() -> tuple[SimpleNamespace, MagicMock]:
+        ctx = _make_ctx()
+        store = MagicMock()
+        store.get_tool_profiles.return_value = []
+        ctx.request_context.lifespan_context.tracker._metrics_store = store
+        return ctx, store
+
+    @pytest.mark.parametrize("value", [-1, 0, "nan", "-inf"])
+    async def test_no_elapsed_time_is_refused_before_the_store_is_read(self, value):
+        ctx, store = self._ctx_with_store()
+
+        with pytest.raises(ToolError, match="since_hours must be .* greater than 0"):
+            await stm_admin("tuning_recommendations", {"since_hours": value}, ctx=ctx)
+
+        store.get_tool_profiles.assert_not_called()
+
+    @pytest.mark.parametrize("value", [-1, 0, "nan", "-inf"])
+    async def test_refused_without_a_metrics_store_too(self, value):
+        with pytest.raises(ToolError, match="since_hours must be .* greater than 0"):
+            await stm_admin("tuning_recommendations", {"since_hours": value}, ctx=_make_ctx())
+
+    @pytest.mark.parametrize(
+        ("value", "seconds", "window"),
+        [
+            ("inf", float("inf"), "all retained rows"),
+            (0.5, 1800.0, "0.5h window"),
+            (1.5, 5400.0, "1.5h window"),
+            (72, 259200.0, "72h window"),
+        ],
+    )
+    async def test_an_accepted_window_reaches_the_store(self, value, seconds, window):
+        ctx, store = self._ctx_with_store()
+
+        result = await stm_admin("tuning_recommendations", {"since_hours": value}, ctx=ctx)
+
+        store.get_tool_profiles.assert_called_once_with(since_seconds=seconds)
+        assert result.splitlines()[0] == (
+            f"Tuning Recommendations ({window}, 0 calls, 0 tools analyzed)"
+        )
+
+    async def test_help_shows_a_plain_type_and_states_the_rule(self):
+        text = await stm_admin("help", {"action": "tuning_recommendations"}, ctx=_make_ctx())
+
+        assert "since_hours: float = 24.0" in text
+        words = " ".join(text.split())
+        assert "Must be greater than 0" in words
+        assert "all retained rows" in words

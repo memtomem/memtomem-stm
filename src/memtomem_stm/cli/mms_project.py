@@ -21,7 +21,7 @@ import click
 from memtomem_stm.cli._defaults import DEFAULT_PROXY_CONFIG, resolve_cli_config_path
 from memtomem_stm.cli._display import _disp
 from memtomem_stm.cli._mms_errors import CodedFailure, surface_mms_state_errors
-from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.cli._write_lock import with_config_write_lock, with_write_lock
 from memtomem_stm.mms import state
 from memtomem_stm.mms.detect import Project, Source, detect_project
@@ -588,6 +588,7 @@ def route_cmd(
     # ``cli._defaults`` module so runtime resolution and help text stay aligned.
     from memtomem_stm.cli.proxy import (
         _backup_config_snapshot,
+        _config_text,
         _examine_cli_config,
         _load,
         _read_config_text,
@@ -682,6 +683,7 @@ def route_cmd(
                 ),
                 path=str(path),
             )
+        _config_text(path, data)  # before the backup, which a refused save would leave behind
         backup: Path | None = None
         if path.exists():
             # Guarded like the first read in `_load` (#1095).
@@ -694,7 +696,7 @@ def route_cmd(
             payload["backup"] = str(backup)
 
     if as_json:
-        click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(payload, indent=2))
         return
 
     # Everything below prints AFTER the `_save` above, and every value is

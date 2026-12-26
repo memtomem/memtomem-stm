@@ -80,6 +80,22 @@ class ConfigPathRefused(ConfigWriteError):
         self.path = path
 
 
+class ConfigNumberUnwritable(ConfigWriteError):
+    """A proxy-config write refused over a number JSON has no form for (#1887).
+
+    ``reason`` is the raw phrase that names the field and withholds the value.
+    Field names are operator-supplied, so the terminal line is display-escaped
+    whole.
+    """
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.raw_message = (
+            f"cannot serialize {path}: it holds {reason}; the file was not replaced by this write"
+        )
+        click.ClickException.__init__(self, _disp(self.raw_message))
+        self.path = path
+
+
 def stm_config_lock_path() -> Path:
     """Cross-process write lock for the proxy-config domain (#475 PR2).
 
@@ -327,16 +343,15 @@ def _fail(
     if json_envelope and kwargs.get("as_json"):
         import sys as _sys
 
-        from memtomem_stm.utils.json_out import dumps as _json_dumps
+        from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 
         ctx = click.get_current_context(silent=True)
         action = ctx.command.name if ctx and ctx.command.name else f.__name__
         click.echo(f"Error: {shown}", err=True)
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {"action": action, "ok": False, "error": code, "message": message, **fields},
                 indent=2,
-                ensure_ascii=False,
             )
         )
         _sys.exit(1)

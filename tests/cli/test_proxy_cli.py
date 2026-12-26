@@ -15,6 +15,7 @@ home directory is touched.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 import os
@@ -20803,6 +20804,13 @@ class TestSurfacingCommand:
         assert row[header.index("SURFACING") :].startswith("on")
 
 
+def _split_stream_runner() -> CliRunner:
+    """A runner whose ``stdout`` holds no stderr, on Click 8.1 too."""
+    if "mix_stderr" in inspect.signature(CliRunner).parameters:
+        return CliRunner(mix_stderr=False)
+    return CliRunner()
+
+
 class TestTune:
     """`mms tune [--apply]` — preview and apply CompressionTuner overrides (#615).
 
@@ -21061,24 +21069,83 @@ class TestTune:
         assert "Analysed the last" not in result.output
 
     @pytest.mark.parametrize(
-        "flags",
-        [
-            ("--since-hours", "-1"),
-            ("--since-hours", "0"),
-            ("--since-hours", "nan"),
-            # An unbounded window reads every row, so only a filter empties it.
-            ("--since-hours", "inf", "--tool", "missing_tool"),
-        ],
+        "extra", [(), ("--json",), ("--apply", "--yes"), ("--json", "--apply")]
     )
-    def test_a_value_that_is_no_elapsed_time_gets_no_window_line(
-        self, runner, config, tmp_path, flags
+    @pytest.mark.parametrize("value", ["-1", "0", "nan", "-inf"])
+    def test_a_window_that_is_no_elapsed_time_is_refused(
+        self, config, tmp_path, monkeypatch, value, extra
     ):
+        """Exit 2 naming the option, before a store is opened or the config written.
+
+        ``--json --apply`` is a usage error of its own, so the option's name is
+        what shows this check ran.
+        """
+        from memtomem_stm.proxy.metrics_store import MetricsStore
+
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        before = config.read_bytes()
+        opened: list[object] = []
+        monkeypatch.setattr(MetricsStore, "initialize", lambda self: opened.append(self))
+
+        result = _split_stream_runner().invoke(
+            cli, ["tune", "--since-hours", value, *extra, *_cfg_args(config)]
+        )
+
+        assert result.exit_code == 2, result.output
+        assert result.stdout == ""
+        assert "Invalid value for '--since-hours'" in result.stderr
+        assert "greater than 0" in result.stderr
+        assert opened == []
+        assert config.read_bytes() == before
+
+    @pytest.mark.parametrize("seeded", [True, False], ids=["metrics", "no-metrics-db"])
+    def test_an_unbounded_window_is_null_in_json(self, config, tmp_path, seeded):
+        """``Infinity`` is not JSON; null says there is no lower bound."""
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        if seeded:
+            self._seed_metrics(metrics_db)
+            self._age_metrics(metrics_db, 48)
+
+        result = _split_stream_runner().invoke(
+            cli, ["tune", "--json", "--since-hours", "inf", *_cfg_args(config)]
+        )
+
+        assert result.exit_code == 0, result.output
+
+        def refuse(constant: str) -> None:
+            raise AssertionError(f"not JSON: {constant}")
+
+        payload = json.loads(result.stdout, parse_constant=refuse)
+        assert payload["since_hours"] is None
+        assert len(payload["changes"]) == (1 if seeded else 0)
+
+    def test_an_unbounded_window_reads_aged_rows_and_says_so(self, runner, config, tmp_path):
         metrics_db = tmp_path / "metrics.db"
         self._seed_config(config, metrics_db)
         self._seed_metrics(metrics_db)
         self._age_metrics(metrics_db, 48)
 
-        result = runner.invoke(cli, ["tune", *flags, *_cfg_args(config)])
+        result = runner.invoke(cli, ["tune", "--since-hours", "inf", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert "Tuning recommendations (all retained rows): 1 tool(s)" in result.output
+
+    def test_an_unbounded_window_with_nothing_to_tune_gets_no_window_line(
+        self, runner, config, tmp_path
+    ):
+        """It cannot be widened. The seeded rows do recommend, so a filter empties it."""
+        metrics_db = tmp_path / "metrics.db"
+        self._seed_config(config, metrics_db)
+        self._seed_metrics(metrics_db)
+        self._age_metrics(metrics_db, 48)
+
+        result = runner.invoke(
+            cli,
+            ["tune", "--since-hours", "inf", "--tool", "missing_tool", *_cfg_args(config)],
+        )
 
         assert result.exit_code == 0, result.output
         assert result.output.splitlines()[-1] == "No recommendations."

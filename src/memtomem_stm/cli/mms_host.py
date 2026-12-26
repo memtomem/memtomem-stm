@@ -82,7 +82,7 @@ from pathlib import Path
 
 import click
 
-from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.cli._display import _disp
 from memtomem_stm.cli._mms_errors import surface_mms_state_errors
 from memtomem_stm.cli._write_lock import with_write_lock
@@ -537,7 +537,7 @@ def _render_json(rows: list[dict]) -> None:
         "not_inspected": sum(1 for r in rows if r["state"] == "not_inspected"),
     }
     payload = {"entries": rows, "summary": summary}
-    click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+    click.echo(_stdout_json(payload, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -709,7 +709,7 @@ def _render_scan_json(rows: list[dict], gaps: dict[str, str]) -> None:
         # Sources the scan skipped (#1271): their entries are unknown, not absent.
         "not_inspected": _gap_rows(gaps),
     }
-    click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+    click.echo(_stdout_json(payload, indent=2))
 
 
 @host_group.command("scan")
@@ -959,7 +959,7 @@ def _render_sync_json(mode: str, plan_payload: dict, summary: dict, *, aborted: 
         "plan": plan_payload,
         "summary": summary,
     }
-    click.echo(_json_dumps(payload, indent=2, ensure_ascii=False))
+    click.echo(_stdout_json(payload, indent=2))
 
 
 def _render_sync_text(

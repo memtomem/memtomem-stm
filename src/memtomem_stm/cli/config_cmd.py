@@ -26,7 +26,7 @@ from pydantic import ValidationError
 
 from memtomem_stm.cli._defaults import DEFAULT_PROXY_CONFIG, resolve_cli_config_path
 from memtomem_stm.cli._display import _disp
-from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.proxy.config import (
     ProxyConfig,
     _examine_config_spelling,
@@ -163,7 +163,7 @@ def validate_command(config_path: str | None, as_json: bool) -> None:
 
     if as_json:
         click.echo(
-            _json_dumps(
+            _stdout_json(
                 {
                     "config_path": str(resolved),
                     "status": status,
@@ -172,7 +172,6 @@ def validate_command(config_path: str | None, as_json: bool) -> None:
                     "warnings": warnings,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
     else:
