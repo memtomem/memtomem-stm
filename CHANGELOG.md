@@ -146,6 +146,14 @@ changes inline only. See the deprecation policy in
   **Behavior change**: `prune` no longer removes such a registration from a
   client either. One that is already in the proxy config stays there; take it out
   with `mms remove` (#1895).
+- `mms import` and `mms host sync` no longer add STM or its LTM server to the mms
+  registry when the entry names a Windows launcher, such as `mms.exe` or
+  `memtomem-server.exe`, as its command or in its arguments. Only the names
+  without `.exe` were left out. **Behavior change**: when such an entry is the
+  first definition of a name the registry does not hold, it is neither listed by
+  `mms import` nor added by either command, and another server under that name at
+  a later host is reported as a conflict. One that is already registered stays,
+  and `sync` compares it with its host as before (#1908).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.

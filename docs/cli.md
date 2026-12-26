@@ -1744,6 +1744,8 @@ Where each host config lives:
 
 Missing configs are silently treated as "no candidates" so `--from all` works across native Windows, macOS, Linux, and WSL2. A source STM skips for one of the reasons below is different — it may hold servers STM did not see — so `mms import` prints one `Note: <source> not inspected: <reason>.` line on stderr for each such source, ahead of any skipped-entry notes and the result, and when nothing was found it says `No MCP definitions found from --from=<host>; 1 source was not inspected.` (or `<n> sources were`) rather than asking whether the host config is in place. The reasons are the Claude Code ones listed under [Which Claude Code config STM reads](#which-claude-code-config-stm-reads) (a legacy `.config.json` counts there when it exists and also when STM cannot check whether it does, for example after a permission error), the `CODEX_HOME` case in the `codex` row above, a `.mcp.json` that exists but is not a readable JSON object, a Claude Code global config or `.mcp.json` whose `mcpServers` is of another type (JSON `null` included; that one source only — for `Claude Code (project)`, also a `projects` or project entry that is not an object), and a Cursor, Claude Desktop or Codex config that exists but cannot be read. Such a Cursor, Claude Desktop or Codex config counts as unreadable when it is not a regular file, does not parse, is not an object, or holds an `mcpServers` / `mcp_servers` of another type (JSON `null` included); for the Codex user config, also when its `projects`, its entry for the current directory, or that entry's `trust_level` (other than `trusted`, `untrusted` or absent) cannot be read. An unreadable Codex user config skips the project config too, since it is what trusts it. An untrusted `<cwd>/.codex/config.toml` is not read and gets no note.
 
+Entries for STM and for its LTM server are not added: STM would run behind itself, and STM reaches LTM on its own. They are recognized by name only: the command's file name or a whole argument is `mms`, `memtomem-stm`, `memtomem-stm-proxy`, `memtomem` or `memtomem-server`, with or without `.exe`, in any letter case; or the command is a Python interpreter, such as `python`, `python3`, `python3.12` or `pythonw` (`.exe` too), and its `-m` names one of their server modules. `mms import` does not take out one that is already in the registry.
+
 ### Secret classification
 
 The env block of each entry runs through a three-signal classifier; the first signal that matches names the reason:
@@ -1794,6 +1796,10 @@ and says ``Nothing for `<command>` to do.`` when it has none: no entry to add,
 remove, backfill or re-stamp, no sidecar row to re-key or clean up. Entries
 that command skips, such as a changed entry without `--force` or one that
 moved to another host, do not count as changes.
+
+`sync` leaves out the same STM and LTM entries as `mms import` when it adds new
+ones. One with an `.exe` launcher name that is already registered is compared with
+its host like any other.
 
 `sync --apply` shares the same project-local config gate as `mms import`: new
 (ADD-bucket) entries, and — only under `--force` — RESTAMP-bucket entries,
@@ -1862,7 +1868,8 @@ is, and its baseline is neither re-stamped nor
 backfilled from another host; an unkeyed (version 1) baseline is re-keyed from
 its stored digest, as for any kept row. An unregistered name whose first
 definition in discovery order is such an entry is not added, even when a later
-host defines the name cleanly; that later definition is listed as a conflict.
+host defines the name cleanly; that later definition is listed as a conflict,
+unless both name an `.exe` launcher of STM or LTM.
 
 ## MCP Tools (5 default + 2 opt-in + proxied)
 

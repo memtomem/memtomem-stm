@@ -1313,6 +1313,108 @@ class TestSyncApply:
         assert state.load_import_state().entries["shared"].drift_hash == original_hash
 
 
+_LAUNCHERS = pytest.mark.parametrize(
+    "entry",
+    [{"command": "mms.exe"}, {"command": "uvx", "args": ["memtomem-server.exe"]}],
+    ids=["command", "argument"],
+)
+
+
+class TestSyncOwnLaunchers:
+    """STM and LTM under a Windows launcher name: never added, and one that is
+    already registered is still found at its host (#1908)."""
+
+    @_LAUNCHERS
+    @pytest.mark.parametrize("mode", ["--plan", "--apply"])
+    def test_only_the_other_server_is_added(self, runner, sandbox, mode, entry):
+        _seed_claude_code(sandbox, {"own": entry, "other": {"command": "npx"}})
+
+        res = _sync(runner, mode, "--json")
+
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["plan"]["add"] == [{"name": "other", "host": "Claude Code (user)"}]
+        assert payload["plan"]["conflicts"] == []
+        if mode == "--apply":
+            assert set(state.load_registry().servers) == {"other"}
+            assert set(state.load_import_state().entries) == {"other"}
+
+    def test_a_plan_with_nothing_else_has_nothing_to_do(self, runner, sandbox):
+        _seed_claude_code(sandbox, {"own": {"command": "mms.exe"}})
+
+        res = _sync(runner, "--plan")
+
+        assert res.exit_code == 0, res.output
+        assert "Nothing for `mms host sync --apply` to do." in res.output
+
+    def test_a_later_server_does_not_take_the_name(self, runner, sandbox):
+        _seed_claude_code(sandbox, {"x": {"command": "mms.exe"}})
+        _seed_cursor_user(sandbox, {"x": {"command": "npx"}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["add"] == []
+        assert plan["conflicts"] == [
+            {
+                "name": "x",
+                "host": "Cursor (user)",
+                "reason": "the earlier definition from Claude Code (user) "
+                "names STM or LTM, which are not imported",
+            }
+        ]
+        assert state.load_registry().servers == {}
+
+    def test_a_refused_one_keeps_the_refusal_as_the_reason(self, runner, sandbox):
+        _seed_claude_code(sandbox, {"x": {"command": "mms.exe", "env": {"TOK": _LONE}}})
+        _seed_cursor_user(sandbox, {"x": {"command": "npx"}})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        plan = json.loads(res.stdout)["plan"]
+        assert plan["add"] == []
+        assert [c["reason"] for c in plan["conflicts"]] == [
+            "an earlier definition from Claude Code (user) was refused (not valid UTF-8)"
+        ]
+
+    def test_the_project_config_gate_is_for_what_would_be_added(self, runner, sandbox):
+        _seed_dot_mcp_json(sandbox, {"own": {"command": "mms.exe"}})
+        res = _sync(runner, "--apply")
+        assert res.exit_code == 0, res.output
+
+        _seed_dot_mcp_json(sandbox, {"own": {"command": "mms.exe"}, "tool": {"command": "npx"}})
+        res = _sync(runner, "--apply")
+        assert res.exit_code == 2, res.output
+        assert "Refusing to register 1 MCP entry" in res.output
+        assert not state.registry_path().exists()
+
+    @_LAUNCHERS
+    @pytest.mark.parametrize("baseline", [True, False], ids=["baseline", "no-baseline"])
+    def test_one_imported_before_is_not_removed(self, runner, sandbox, entry, baseline):
+        server = state.RegistryServer(**entry, prefix="x")
+        state.save_registry(state.RegistryConfig(servers={"x": server}))
+        if baseline:
+            row = drift.stamp(
+                server,
+                drift.load_or_create_drift_key(),
+                last_imported=state.utc_now_iso(),
+                source_label="Claude Code (user)",
+            )
+            state.save_import_state(state.ImportState(entries={"x": row}))
+        _seed_claude_code(sandbox, {"x": entry})
+
+        res = _sync(runner, "--apply", "--yes", "--json")
+
+        assert res.exit_code == 0, res.output
+        summary = json.loads(res.stdout)["summary"]
+        assert summary["removed"] == 0
+        assert (summary["unchanged"], summary["backfilled"]) == ((1, 0) if baseline else (0, 1))
+        assert state.load_registry().servers == {"x": server}
+        assert state.load_import_state().entries["x"].drift_hash == _keyed_hash(server)
+
+
 class TestSyncConfirmation:
     def test_apply_remove_prompts_in_tty_declines_no_writes(self, runner, sandbox, monkeypatch):
         _seed_claude_code(sandbox, {"a": {"command": "npx"}})
