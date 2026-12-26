@@ -319,13 +319,14 @@ def test_a_fallback_that_keeps_another_original_records_the_removed_one(hosts, m
 
 
 def test_an_interpreter_with_another_name_is_still_recognized(hosts, monkeypatch):
-    """Discovery offers this entry for import: it knows ``python*`` names only."""
+    """The new entry must not be taken for the original, and pruned."""
     monkeypatch.setattr(sys, "executable", str(hosts.root / "stm-interpreter"))
-    command, args, env = proxy_mod._registration_command(hosts.config)
-    hosts.put("project", NAME, {"command": command, "args": args, "env": env})
+    hosts.put("project", NAME, FOREIGN)
     result = _init(hosts, "--client", "json", "--replace-registration", "--allow-project-configs")
     assert result.exit_code == 0, result.output
     assert hosts.names("project") == {NAME: "stm"}
+    assert hosts.backups() == [(NAME, "mcp-json", FOREIGN)]
+    assert hosts.origin()["source"]["pruned"] is True
 
 
 def test_a_failed_backup_is_reported_and_not_recorded_as_pruned(hosts):
@@ -440,6 +441,146 @@ def test_a_kept_entry_is_checked_in_one_read_of_the_claude_config(
     assert [read.unread for read in reads] == [None]
 
 
+# ------------------------------------------------- which entries start STM (#1895)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("mms", True),
+        ("memtomem-stm", True),
+        ("memtomem-stm-proxy", True),
+        ("/opt/bin/mms", True),
+        ("mms.exe", True),
+        ("MMS.EXE", True),
+        ("memtomem-stm.exe", True),
+        ("memtomem-stm-proxy.exe", True),
+        ("python3 -m memtomem_stm", True),
+        ("python.exe -P -m memtomem_stm", True),
+        ("python3 -m memtomem_stm.server", True),
+        ("python3 -m memtomem_stm.__main__", True),
+        ("uv run --directory /x memtomem-stm", True),
+        # LTM
+        ("memtomem", False),
+        ("memtomem-server", False),
+        ("python3 -m memtomem", False),
+        ("python3 -m memtomem.server", False),
+        # a name among another command's arguments
+        ("other-server mms", False),
+        ("uvx memtomem-stm", False),
+        ("uv run python -m memtomem_stm", False),
+        # Older releases wrote this one, and their ``mms`` did not serve (#225).
+        ("uv run --directory /x mms", False),
+        # STM's program doing something else
+        ("mms list", False),
+        ("mms.exe daemon run", False),
+        ("python3 -m memtomem_stm daemon run", False),
+        ("python3 -m memtomem_stm.demo_server", False),
+        ("uv run --directory /x memtomem-stm list", False),
+        # uv stops: ``--help`` is no value for ``--directory``.
+        ("uv run --directory --help memtomem-stm", False),
+        # Python prints and exits
+        ("python3 -V -m memtomem_stm", False),
+        ("python3 --help -m memtomem_stm", False),
+        ("python3", False),
+        # a directory's path, not a program's
+        ("/opt/bin/mms/", False),
+        ("/opt/bin/mms.exe/", False),
+        ("/opt/bin/mms.exe/.", False),
+        ("/opt/bin/python3/ -m memtomem_stm", False),
+    ],
+)
+def test_which_command_lines_start_stm(line, expected):
+    command, *args = line.split()
+    assert proxy_mod._holds_stm({"command": command, "args": args}) is expected
+
+
+def test_uv_without_a_directory_does_not_start_stm():
+    entry = {"command": "uv", "args": ["run", "--directory", "", "memtomem-stm"]}
+    assert not proxy_mod._holds_stm(entry)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, True),
+        ({"type": "stdio"}, True),
+        ({"args": None}, True),
+        # Claude Code starts no process for these.
+        ({"type": None}, False),
+        ({"type": "http"}, False),
+        ({"type": "http", "url": "https://example.invalid/mcp"}, False),
+    ],
+)
+def test_which_entry_shapes_start_stm(change, expected):
+    assert proxy_mod._holds_stm({"command": "mms", **change}) is expected
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"command": "memtomem-server", "args": []},
+        {"command": "python3", "args": ["-V", "-m", "memtomem_stm"]},
+        {"type": None, "command": "mms", "args": []},
+        {"type": None, "command": "mms.exe", "args": []},
+    ],
+    ids=["ltm", "python-exits", "null-type", "null-type-exe"],
+)
+def test_a_kept_entry_that_does_not_start_stm_prunes_nothing(hosts, entry):
+    """Each would pass the config check that follows."""
+    hosts.put("project", NAME, {**entry, "env": {PATH_VAR: str(hosts.config)}})
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "json")
+    assert result.exit_code == 0, result.output
+    assert "Kept existing registration" in result.output
+    assert hosts.names("user") == {"other": "other-server"}
+    assert hosts.backups() == []
+    assert "may not be STM" in result.stderr
+
+
+def test_a_kept_windows_launcher_still_prunes(hosts):
+    hosts.put("project", NAME, {**_stm(hosts.config), "command": "mms.exe"})
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "json")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("project") == {NAME: "mms.exe"}
+    assert hosts.names("user") == {}
+
+
+@pytest.mark.parametrize("flags", [["-P"], []], ids=["safe-path", "before-safe-path"])
+def test_a_kept_interpreter_with_another_name_still_prunes(hosts, monkeypatch, flags):
+    monkeypatch.setattr(sys, "executable", str(hosts.root / "stm-interpreter"))
+    command = os.path.abspath(sys.executable)
+    entry = {**_stm(hosts.config), "command": command, "args": [*flags, "-m", "memtomem_stm"]}
+    hosts.put("project", NAME, entry)
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "json")
+    assert result.exit_code == 0, result.output
+    assert "Kept existing registration" in result.output
+    assert hosts.names("user") == {}
+
+
+@pytest.mark.parametrize("scope", ["user", "project"])
+@pytest.mark.parametrize("launcher", ["windows", "interpreter", "null-type"])
+def test_a_kept_stm_is_not_imported(hosts, monkeypatch, scope, launcher):
+    """STM would start itself as its own upstream."""
+    entry = {**_stm(hosts.config), "command": "mms.exe"}
+    if launcher == "interpreter":
+        monkeypatch.setattr(sys, "executable", str(hosts.root / "stm-interpreter"))
+        command = os.path.abspath(sys.executable)
+        entry |= {"command": command, "args": ["-m", "memtomem_stm"]}
+    hosts.put(scope, NAME, entry)
+    if launcher == "null-type":  # an import would drop the type
+        hosts.put("user", "gateway", {**entry, "type": None})
+    hosts.put("user", "other", OTHER)
+    result = _init(hosts, "--client", "claude", "--allow-project-configs")
+    assert result.exit_code == 0, result.output
+    saved = json.loads(hosts.config.read_text(encoding="utf-8"))["upstream_servers"]
+    assert set(saved) == {"other"}
+    assert hosts.names(scope)[NAME] in ("mms.exe", "stm") and "other" not in hosts.names("user")
+    assert [name for name, _, _ in hosts.backups()] == ["other"]
+
+
 # ------------------------------------- the kept STM reads another proxy config
 
 UNPROVEN = "is not known to read"
@@ -535,10 +676,20 @@ def test_malformed_arguments_are_not_rendered(hosts):
     assert not proxy_mod._reads_proxy_config(entry, hosts.config)
 
 
-@pytest.mark.parametrize("args", [[1], ["memtomem_stm_proxy"]], ids=["number", "names-it"])
-def test_the_note_says_to_correct_the_arguments(hosts, args):
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"args": [1]},
+        {
+            "command": "uv",
+            "args": ["run", "--directory", "/memtomem_stm_proxy", "memtomem-stm"],
+        },
+    ],
+    ids=["number", "names-it"],
+)
+def test_the_note_says_to_correct_the_arguments(hosts, change):
     """The env is right, and a replacement does not change local scope."""
-    hosts.put("local", NAME, {**_stm(hosts.config), "args": args})
+    hosts.put("local", NAME, {**_stm(hosts.config), **change})
     result = _init_beside_other(hosts, "--client", "claude")
     assert "other" in hosts.names("user")
     assert "make its args a list of strings" in result.stderr
@@ -847,16 +998,18 @@ def test_a_skip_beside_an_stm_that_is_registered_removes_nothing(hosts):
     assert SKIPPED in result.stderr
 
 
-def test_a_skip_records_nothing_for_an_imported_stm(hosts, monkeypatch):
-    """Discovery offers this entry, but it is STM's own: nothing replaced it."""
+def test_a_skip_neither_imports_nor_removes_stm(hosts, monkeypatch):
+    """The entry is STM's own, whatever the interpreter's file name."""
     monkeypatch.setattr(sys, "executable", str(hosts.root / "stm-interpreter"))
     command, args, env = proxy_mod._registration_command(hosts.config)
     hosts.put("user", NAME, {"command": command, "args": args, "env": env})
+    hosts.put("user", "other", OTHER)
     result = _init(hosts, "--client", "skip")
     assert result.exit_code == 0, result.output
-    assert hosts.names("user") == {NAME: "stm"}
+    assert hosts.names("user") == {NAME: "stm", "other": "other-server"}
     assert hosts.backups() == []
-    assert [row["pruned"] for row in _origin_rows(hosts.config, NAME)] == [False]
+    saved = json.loads(hosts.config.read_text(encoding="utf-8"))["upstream_servers"]
+    assert set(saved) == {"other"}
 
 
 @pytest.mark.parametrize("early", [False, True], ids=["after-the-save", "before-the-save"])

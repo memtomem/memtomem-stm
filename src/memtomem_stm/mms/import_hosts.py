@@ -72,32 +72,25 @@ _DANGEROUS_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# What starts STM: its console scripts, and the modules a Python can run as it.
+_STM_COMMAND_NAMES: frozenset[str] = frozenset({"mms", "memtomem-stm", "memtomem-stm-proxy"})
+_STM_MODULES: frozenset[str] = frozenset(
+    {"memtomem_stm", "memtomem_stm.__main__", "memtomem_stm.server"}
+)
+
 # Names that should never appear as STM upstream servers or mms-managed MCPs:
 # importing STM itself would proxy STM through STM (recursive), and the LTM
 # companion is reached via a separate mechanism (CLAUDE.md "pipeline" rules).
-_BLOCKED_IMPORT_NAMES: frozenset[str] = frozenset(
-    {
-        "mms",
-        "memtomem-stm",
-        "memtomem-stm-proxy",
-        "memtomem",
-        "memtomem-server",
-    }
-)
+_BLOCKED_IMPORT_NAMES: frozenset[str] = _STM_COMMAND_NAMES | {"memtomem", "memtomem-server"}
 
 # The same two programs started as ``<python> -m <module>`` — the form STM
 # writes for its own registrations and LTM's ``mm init`` writes for LTM. Only
 # modules that start those servers: ``memtomem_stm.demo_server`` is a bundled
 # upstream STM itself registers, so a whole-package match would hide it.
-_BLOCKED_IMPORT_MODULES: frozenset[str] = frozenset(
-    {
-        "memtomem_stm",
-        "memtomem_stm.__main__",
-        "memtomem_stm.server",
-        "memtomem.server",
-        "memtomem.server.__main__",
-    }
-)
+_BLOCKED_IMPORT_MODULES: frozenset[str] = _STM_MODULES | {
+    "memtomem.server",
+    "memtomem.server.__main__",
+}
 
 
 # ``python``, ``python3``, ``python3.12``, ``pythonw``, each with ``.exe``.
