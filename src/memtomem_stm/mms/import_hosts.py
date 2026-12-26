@@ -39,6 +39,7 @@ from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
     claude_project_key,
     read_claude_global_config,
+    refuse_json_constant,
 )
 from memtomem_stm.mms.host_homes import (
     HOST_HOME_UNKNOWN_REASONS,
@@ -156,12 +157,13 @@ _ABSENT_OR_UNDER_A_FILE = (FileNotFoundError, NotADirectoryError)
 
 
 def _read_json_or_gap(
-    path: Path, absent: tuple[type[OSError], ...] = _ABSENT
+    path: Path, absent: tuple[type[OSError], ...] = _ABSENT, *, strict: bool = False
 ) -> tuple[dict[str, Any] | None, bool]:
     """``(data, unread)``: a missing file is ``(None, False)``, inspected and empty.
 
     Anything else that yields no object — an I/O or decode error, invalid
-    JSON, a non-object top level — is ``(None, True)``: not inspected.
+    JSON, a non-object top level — is ``(None, True)``: not inspected. With
+    *strict*, so is a constant that :func:`refuse_json_constant` refuses.
     """
     try:
         # A non-regular file (a FIFO would block the open, #1349) is an
@@ -172,7 +174,7 @@ def _read_json_or_gap(
     except (OSError, ValueError):
         return None, True
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=refuse_json_constant if strict else None)
     except (ValueError, RecursionError):
         return None, True
     return (data, False) if isinstance(data, dict) else (None, True)

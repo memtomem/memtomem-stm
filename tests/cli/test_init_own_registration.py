@@ -424,8 +424,8 @@ def test_a_kept_entry_is_checked_in_one_read_of_the_claude_config(
     read_config = proxy_mod.read_claude_global_config
     reads: list[Any] = []
 
-    def read_then_break() -> Any:
-        reads.append(read_config())
+    def read_then_break(**kwargs: Any) -> Any:
+        reads.append(read_config(**kwargs))
         hosts.claude_json.write_text("{broken", encoding="utf-8")
         return reads[-1]
 
@@ -565,9 +565,9 @@ def test_an_entry_moved_to_mcp_json_during_the_check_is_seen(hosts, monkeypatch)
     moved: list[bool] = []
 
     def move_after(read: Any) -> Any:
-        def run(*args: Any) -> Any:
+        def run(*args: Any, **kwargs: Any) -> Any:
             try:
-                return read(*args)
+                return read(*args, **kwargs)
             finally:  # also when the file is not there yet
                 if not moved:
                     moved.append(hosts.drop("local", NAME))
@@ -716,15 +716,15 @@ def test_a_claude_config_that_cannot_be_placed_does_not_vouch(hosts, monkeypatch
     assert "may not be STM" in result.stderr
 
 
-@pytest.mark.parametrize("breaks", [False, True])
-def test_an_mcp_json_that_breaks_at_the_prune_prompt_removes_nothing(hosts, monkeypatch, breaks):
+@pytest.mark.parametrize("text", [None, "{broken", '{"x": NaN}'])
+def test_an_mcp_json_that_breaks_at_the_prune_prompt_removes_nothing(hosts, monkeypatch, text):
     monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
     monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
     monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
 
     def answer_yes(*_args: Any) -> bool:
-        if breaks:
-            hosts.mcp_json.write_text("{broken", encoding="utf-8")
+        if text is not None:
+            hosts.mcp_json.write_text(text, encoding="utf-8")
         return True
 
     monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", answer_yes)
@@ -732,8 +732,64 @@ def test_an_mcp_json_that_breaks_at_the_prune_prompt_removes_nothing(hosts, monk
     args = ["init", "--no-validate", "--client", "claude", "--config", str(hosts.config)]
     result = CliRunner().invoke(cli, args, input="\n\n\n")
     assert result.exit_code == 0, result.output
-    assert ("other" in hosts.names("desktop")) is breaks
-    assert bool(hosts.backups()) is not breaks
+    assert ("other" in hosts.names("desktop")) is (text is not None)
+    assert bool(hosts.backups()) is (text is None)
+
+
+# ------------------------------------- a constant that is not JSON (#1909)
+
+
+def _add_member(path: Path, value: str) -> None:
+    """Add ``"x": value`` to the object in *path*, as text: ``value`` need not be JSON."""
+    text = path.read_text(encoding="utf-8")
+    path.write_text(f'{text[:-1]}, "x": {value}}}', encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("value", "pruned"),
+    [
+        ("NaN", False),
+        ("Infinity", False),
+        ("-Infinity", False),
+        ('{"env": {"A": [NaN]}}', False),
+        ("1e400", True),
+        ('"NaN"', True),
+    ],
+)
+@pytest.mark.parametrize("client", ["claude", "json"])
+def test_an_mcp_json_with_a_constant_is_unread(hosts, client, value, pruned):
+    """With ``json`` the file holds the only registration; with ``claude`` user scope does too."""
+    if client == "claude":
+        hosts.put("user", NAME, _stm(hosts.config))
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put("desktop", "other", OTHER)
+    _add_member(hosts.mcp_json, value)
+    result = _init(hosts, "--client", client)
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert bool(hosts.backups()) is pruned
+    assert ("could not be read in .mcp.json (project))" in result.stderr) is not pruned
+
+
+@pytest.mark.parametrize(("value", "pruned"), [("NaN", False), ("1e400", True)])
+def test_a_claude_config_with_a_constant_does_not_vouch(hosts, monkeypatch, value, pruned):
+    _kept_in_user_scope(hosts)
+    hosts.put("project", NAME, _stm(hosts.config))
+    _found_by_claude(monkeypatch)
+    _add_member(hosts.claude_json, value)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert ("may not be STM" in result.stderr) is not pruned
+
+
+def test_discovery_still_reads_a_file_with_a_constant(hosts):
+    """Only the kept check is strict: a file that vanished here would do so unannounced."""
+    hosts.put("project", "a", OTHER)
+    hosts.put("user", "b", OTHER)
+    _add_member(hosts.mcp_json, "NaN")
+    _add_member(hosts.claude_json, "NaN")
+    assert {cand.name for cand in proxy_mod._discover_candidates(Path.cwd())} == {"a", "b"}
 
 
 # ------------------------------------------------- which entries start STM (#1895)

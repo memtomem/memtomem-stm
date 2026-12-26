@@ -88,6 +88,14 @@ changes inline only. See the deprecation policy in
   `memtomem-stm` entry must pass the check; one that is right for another
   checkout can stop the prune. `mms prune --all --dry-run` then shows what can
   be removed (#1910, issue #1905).
+- `mms init` no longer takes a kept `memtomem-stm` entry as proof when its file
+  holds a `NaN`, `Infinity` or `-Infinity` literal. Python reads these although
+  they are not JSON, and Claude Code finds no server in such a `.mcp.json`, so
+  the originals could be removed beside a registration that was not used.
+  **Behavior change**: such a `.mcp.json` or Claude Code config counts as not
+  read in this check, and the originals stay. A number such as `1e400` is JSON
+  and does not matter here. Discovery and `mms import` read these files as
+  before (issue #1909).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
