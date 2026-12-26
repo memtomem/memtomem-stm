@@ -159,6 +159,16 @@ changes inline only. See the deprecation policy in
   is not part of this: `mms list` and `mms stats` without `--json` can still
   fail, or lose characters, on a stdout that cannot encode a name, which is
   issue #1901 (#1902, issue #1872).
+- The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
+  response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
+  2.2 or 2.3 installed, the string `"null"` for an optional text parameter was
+  read as no value; with 2.4 it was the literal text.
+  **Behavior change**: with `mcp` 2.2 or 2.3 too,
+  any string sent for such a parameter of an `stm_admin` action,
+  `stm_proxy_describe_tool`, `stm_surfacing_feedback` or
+  `stm_compression_feedback` is now used as it is, including one like `"[1]"`
+  that was refused before. Leave the parameter out, or send JSON `null`, for no
+  value. Proxied tools are not affected (#1833).
 
 ## [0.8.5] — 2026-12-25
 
