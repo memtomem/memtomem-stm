@@ -10146,7 +10146,8 @@ def _render_tune_preview(
     apply_hint: bool,
 ) -> None:
     groups = _tune_groups(changes)
-    click.echo(_hdr(f"Tuning recommendations (last {since_hours:g}h): {len(groups)} tool(s)"))
+    window = f"last {since_hours:g}h" if math.isfinite(since_hours) else "all retained rows"
+    click.echo(_hdr(f"Tuning recommendations ({window}): {len(groups)} tool(s)"))
     for (server, tool), items in groups:
         click.echo(f"  {_disp(server)}/{_disp(tool)}  [{items[0].confidence} confidence]")
         for change in items:
@@ -10161,6 +10162,17 @@ def _render_tune_preview(
             f"{len(changes)} change(s) across {len(groups)} tool(s). "
             "Run with --apply to write them."
         )
+
+
+def _positive_window(ctx: click.Context, param: click.Parameter, value: float) -> float:
+    """Refuse a window that is no elapsed time.
+
+    Not ``click.FloatRange``: ``nan`` passes its bounds check. ``inf`` is kept,
+    as every retained row.
+    """
+    if not value > 0:
+        raise click.BadParameter(f"{value:g} is not a number of hours greater than 0.")
+    return value
 
 
 def _tune_config_not_found(resolved: Path, *, as_json: bool) -> NoReturn:
@@ -10184,7 +10196,8 @@ def _tune_json_payload(
 ) -> dict[str, Any]:
     return {
         "config_path": str(resolved),
-        "since_hours": since_hours,
+        # JSON has no infinity; null says the window has no lower bound.
+        "since_hours": since_hours if math.isfinite(since_hours) else None,
         "tool_filter": tool_filter,
         "changes": [
             {
@@ -10285,7 +10298,9 @@ def _apply_tune_changes(data: dict[str, Any], selected: list[_TuneChange]) -> No
     type=float,
     default=_TUNE_DEFAULT_SINCE_HOURS,
     show_default=True,
-    help="Analysis window over the metrics/feedback stores.",
+    callback=_positive_window,
+    help="Analysis window over the metrics/feedback stores: greater than 0, "
+    "or inf for all retained rows.",
 )
 @click.option("--tool", "tool_filter", default=None, help="Filter to one upstream tool name.")
 @click.option("--json", "as_json", is_flag=True, help="Preview as JSON for scripting.")
@@ -10493,8 +10508,8 @@ def tune(
         # Say what was looked at: the readiness hints count retained calls of
         # any age, so "nothing" here can mean "nothing in this window". Not after
         # a skipped recommendation, which a wider window does not fix, and not
-        # for a value that is no elapsed time.
-        if not skipped and math.isfinite(since_hours) and since_hours > 0:
+        # for an unbounded window, which cannot be widened.
+        if not skipped and math.isfinite(since_hours):
             click.echo(
                 f"Analysed the last {since_hours:g}h; a larger --since-hours widens the window."
             )

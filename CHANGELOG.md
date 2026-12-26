@@ -111,6 +111,15 @@ changes inline only. See the deprecation policy in
   `MCPDeprecationWarning` per proxied tool to its stderr. The handler it
   registers took `**kwargs`, which mcp 3.0 is to refuse; it now takes the
   client's arguments as one dict (#1832).
+- `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
+  refuse a window that is not greater than 0. Zero, a negative number and `nan`
+  describe no window, yet both answered that there was nothing to recommend.
+  **Behavior change**: such a value is a usage error (exit 2) in `mms tune` and
+  a tool error in `stm_admin`. `inf` still reads all retained rows, and both
+  reports now say so in place of `infh`; `mms tune --json` gives `since_hours`
+  as `null` for it, where it printed `Infinity`, which is not JSON. The
+  `stm_admin` report also names a fractional window as given: `0.5` was shown
+  as `0h window` (#1894, issue #1862).
 
 ## [0.8.5] — 2026-12-25
 
