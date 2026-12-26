@@ -25,6 +25,7 @@ from click.testing import CliRunner, Result
 
 from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.proxy import cli
+from memtomem_stm.mms import import_hosts
 from memtomem_stm.mms.claude_config import claude_project_key
 
 from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on, set_home
@@ -439,6 +440,300 @@ def test_a_kept_entry_is_checked_in_one_read_of_the_claude_config(
     assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
     assert ("may not be STM" in result.output) is not pruned
     assert [read.unread for read in reads] == [None]
+
+
+# ------------------------------------------- a scope that was not read (#1905)
+
+
+def _found_by_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``claude mcp get`` finds the name; the fake cannot walk these configs."""
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv[2] == "get", argv
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(proxy_mod, "_run_claude_mcp", run)
+
+
+def _set_claude(hosts: _Hosts, **sections: Any) -> None:
+    doc = json.loads(hosts.claude_json.read_text(encoding="utf-8"))
+    hosts.claude_json.write_text(json.dumps({**doc, **sections}), encoding="utf-8")
+
+
+def _project(entry: dict[str, Any]) -> dict[str, Any]:
+    return {"mcpServers": {NAME: entry}}
+
+
+def _kept_in_user_scope(hosts: _Hosts) -> None:
+    hosts.put("user", NAME, _stm(hosts.config))
+    hosts.put("desktop", "other", OTHER)
+
+
+def _linked_worktree(hosts: _Hosts) -> None:
+    (hosts.root / "project" / ".git").write_text("gitdir: /repo/.git/worktrees/x", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("projects", "pruned"),
+    [
+        ({}, True),
+        ({"/repo": {}, "/b": {"mcpServers": {"x": FOREIGN}}}, True),
+        ({"/repo": "stm"}, True),
+        ({"/repo": "foreign"}, False),
+        ({"/repo": "stm", "/b": "foreign"}, False),
+        ({"/b": "foreign", "/repo": "stm"}, False),
+        ({"/repo": None}, False),
+        ({"/repo": {"mcpServers": []}}, False),
+        (None, False),
+    ],
+    ids=[
+        "no-projects",
+        "name-in-no-project",
+        "stm",
+        "foreign",
+        "stm-then-foreign",
+        "foreign-then-stm",
+        "malformed-slot",
+        "malformed-servers",
+        "malformed-projects",
+    ],
+)
+def test_without_a_project_key_every_project_must_pass(hosts, monkeypatch, projects, pruned):
+    _kept_in_user_scope(hosts)
+    _linked_worktree(hosts)
+    _found_by_claude(monkeypatch)
+    entries = {"stm": _project(_stm(hosts.config)), "foreign": _project(FOREIGN)}
+    if projects is not None:
+        projects = {
+            path: entries[slot] if isinstance(slot, str) else slot
+            for path, slot in projects.items()
+        }
+    _set_claude(hosts, projects=projects)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert ("may not be STM" in result.stderr) is not pruned
+    # The note names the projects that failed, and only those.
+    failed = [
+        path
+        for path, slot in (projects or {}).items()
+        if slot is None or slot == entries["foreign"]
+    ] + (["/repo"] if projects == {"/repo": {"mcpServers": []}} else [])
+    notes = [line for line in result.stderr.splitlines() if "only a problem if used here" in line]
+    assert len(notes) == bool(failed)
+    for path in projects or {}:
+        assert (f"(local scope of {path})" in result.stderr) is (path in failed)
+
+
+def test_another_project_with_another_config_is_not_to_be_edited_blindly(hosts, monkeypatch):
+    """That registration can be right for its own checkout."""
+    _kept_in_user_scope(hosts)
+    _linked_worktree(hosts)
+    _found_by_claude(monkeypatch)
+    _set_claude(hosts, projects={"/re\n\x1bpo": _project(_stm(hosts.old))})
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {"other": "other-server"}
+    assert UNPROVEN in result.stderr
+    line = next(line for line in result.stderr.splitlines() if "local scope of" in line)
+    assert "\x1b" not in result.stderr
+    assert "/re" in line and "po)" in line
+    assert "looked at every project" in line
+    assert "Only if it is used here, set " in line
+    assert "--replace-registration" not in line
+
+
+def test_the_note_tells_an_unreadable_project_from_another_server(hosts, monkeypatch):
+    _kept_in_user_scope(hosts)
+    _linked_worktree(hosts)
+    _found_by_claude(monkeypatch)
+    _set_claude(hosts, projects={"/bad": None, "/repo": _project(FOREIGN)})
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert "(local scope of /bad) (could not be read)" in result.stderr
+    assert "(local scope of /repo)" in result.stderr
+    assert "(local scope of /repo) (could not be read)" not in result.stderr
+
+
+def test_an_entry_moved_to_mcp_json_during_the_check_is_seen(hosts, monkeypatch):
+    """Claude Code's config is read first, so a move out of it is seen twice, not missed."""
+    _kept_in_user_scope(hosts)
+    hosts.put("local", NAME, FOREIGN)
+    kept_entries = proxy_mod._kept_entries
+    read_text = import_hosts.read_regular_text
+    read_config = proxy_mod.read_claude_global_config
+    moved: list[bool] = []
+
+    def move_after(read: Any) -> Any:
+        def run(*args: Any) -> Any:
+            try:
+                return read(*args)
+            finally:  # also when the file is not there yet
+                if not moved:
+                    moved.append(hosts.drop("local", NAME))
+                    hosts.put("project", NAME, FOREIGN)
+
+        return run
+
+    def check(cwd: Path) -> Any:
+        with monkeypatch.context() as patch:
+            patch.setattr(import_hosts, "read_regular_text", move_after(read_text))
+            patch.setattr(proxy_mod, "read_claude_global_config", move_after(read_config))
+            return kept_entries(cwd)
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert moved == [True]
+    assert hosts.names("desktop") == {"other": "other-server"}
+
+
+def test_a_project_that_may_not_be_used_here_does_not_vouch(hosts, monkeypatch):
+    hosts.put("desktop", "other", OTHER)
+    _linked_worktree(hosts)
+    _found_by_claude(monkeypatch)
+    hosts.claude_json.write_text(
+        json.dumps({"projects": {"/repo": _project(_stm(hosts.config))}}), encoding="utf-8"
+    )
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {"other": "other-server"}
+    assert "may not be STM" in result.stderr
+
+
+def test_another_project_does_not_matter_when_the_key_is_known(hosts):
+    _kept_in_user_scope(hosts)
+    (hosts.root / "project" / ".git").mkdir()
+    _set_claude(hosts, projects={"/repo": _project(FOREIGN), "/b": None})
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "pruned"),
+    [
+        (None, True),
+        ("{}", True),
+        ('{"mcpServers": {}}', True),
+        ("{broken", False),
+        ("[]", False),
+        ('{"mcpServers": null}', False),
+    ],
+)
+def test_an_unread_mcp_json_prunes_nothing(hosts, monkeypatch, text, pruned):
+    _kept_in_user_scope(hosts)
+    _found_by_claude(monkeypatch)
+    if text is not None:
+        hosts.mcp_json.write_text(text, encoding="utf-8")
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert ("could not be read in .mcp.json (project))" in result.stderr) is not pruned
+
+
+@pytest.mark.parametrize("section", ["user", "projects", "slot", "servers"])
+def test_a_malformed_section_of_the_claude_config_prunes_nothing(hosts, monkeypatch, section):
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put("desktop", "other", OTHER)
+    _found_by_claude(monkeypatch)
+    key = claude_project_key(hosts.root / "project")
+    doc: dict[str, Any] = {
+        "user": {"mcpServers": None},
+        "projects": {"projects": []},
+        "slot": {"projects": {key: None}},
+        "servers": {"projects": {key: {"mcpServers": []}}},
+    }[section]
+    hosts.claude_json.write_text(json.dumps(doc), encoding="utf-8")
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {"other": "other-server"}
+    where = "Claude Code (user)" if section == "user" else "Claude Code (local scope)"
+    assert f"could not be read in {where})" in result.stderr
+
+
+@pytest.mark.parametrize("client", ["claude", "json"])
+def test_an_mcp_json_that_breaks_after_the_registration_is_named(hosts, monkeypatch, client):
+    hosts.put("user" if client == "claude" else "project", NAME, _stm(hosts.config))
+    hosts.put("desktop", "other", OTHER)
+    kept_entries = proxy_mod._kept_entries
+
+    def check(cwd: Path) -> Any:
+        hosts.mcp_json.write_text("{broken", encoding="utf-8")
+        return kept_entries(cwd)
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", client)
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {"other": "other-server"}
+    assert "could not be read in .mcp.json (project))" in result.stderr
+
+
+@pytest.mark.parametrize("stm", [False, True], ids=["foreign", "stm"])
+def test_a_kept_entry_is_checked_in_one_read_of_mcp_json(hosts, monkeypatch, stm):
+    hosts.put("user", NAME, _stm(hosts.config))
+    hosts.put("project", NAME, _stm(hosts.config) if stm else FOREIGN)
+    hosts.put("desktop", "other", OTHER)
+    kept_entries = proxy_mod._kept_entries
+    read_text = import_hosts.read_regular_text
+    reads: list[Path] = []
+
+    def read_then_break(path: Path) -> Any:
+        got = read_text(path)
+        if path == hosts.mcp_json:
+            reads.append(path)
+            path.write_text("{broken", encoding="utf-8")
+        return got
+
+    def check(cwd: Path) -> Any:
+        with monkeypatch.context() as patch:
+            patch.setattr(import_hosts, "read_regular_text", read_then_break)
+            entries = kept_entries(cwd)
+        hosts.mcp_json.write_text("{}", encoding="utf-8")
+        return entries
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == ({} if stm else {"other": "other-server"})
+    assert reads == [hosts.mcp_json]
+
+
+def test_a_claude_config_that_cannot_be_placed_does_not_vouch(hosts, monkeypatch):
+    """STM in ``.mcp.json`` alone says nothing about the scopes in that file."""
+    hosts.put("project", NAME, _stm(hosts.config))
+    hosts.put("desktop", "other", OTHER)
+    kept_entries = proxy_mod._kept_entries
+
+    def check(cwd: Path) -> Any:
+        monkeypatch.setenv("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://example.test")
+        return kept_entries(cwd)
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("desktop") == {"other": "other-server"}
+    assert "may not be STM" in result.stderr
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_an_mcp_json_that_breaks_at_the_prune_prompt_removes_nothing(hosts, monkeypatch, breaks):
+    monkeypatch.setattr(proxy_mod, "_pick_imports", lambda candidates: [0])
+    monkeypatch.setattr(proxy_mod, "_prompt_language", lambda: "en")
+    monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+
+    def answer_yes(*_args: Any) -> bool:
+        if breaks:
+            hosts.mcp_json.write_text("{broken", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(proxy_mod, "_confirm_prune_prompt", answer_yes)
+    _kept_in_user_scope(hosts)
+    args = ["init", "--no-validate", "--client", "claude", "--config", str(hosts.config)]
+    result = CliRunner().invoke(cli, args, input="\n\n\n")
+    assert result.exit_code == 0, result.output
+    assert ("other" in hosts.names("desktop")) is breaks
+    assert bool(hosts.backups()) is not breaks
 
 
 # ------------------------------------------------- which entries start STM (#1895)
