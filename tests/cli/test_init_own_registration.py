@@ -771,6 +771,23 @@ def test_an_mcp_json_with_a_constant_is_unread(hosts, client, value, pruned):
     assert ("could not be read in .mcp.json (project))" in result.stderr) is not pruned
 
 
+@pytest.mark.parametrize(("value", "pruned"), [("NaN", False), ("1", True)])
+def test_a_constant_in_the_env_of_another_server_counts(hosts, value, pruned):
+    """That server is not imported, so the import's own refusal is not what is seen."""
+    _kept_in_user_scope(hosts)
+    hosts.mcp_json.write_text(
+        '{"mcpServers": {"x": {"command": "x", "env": {"A": %s}}}}' % value, encoding="utf-8"
+    )
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert list(json.loads(hosts.config.read_text(encoding="utf-8"))["upstream_servers"]) == [
+        "other"
+    ]
+    assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
+    assert bool(hosts.backups()) is pruned
+    assert ("could not be read in .mcp.json (project))" in result.stderr) is not pruned
+
+
 @pytest.mark.parametrize(("value", "pruned"), [("NaN", False), ("1e400", True)])
 def test_a_claude_config_with_a_constant_does_not_vouch(hosts, monkeypatch, value, pruned):
     _kept_in_user_scope(hosts)
@@ -784,7 +801,7 @@ def test_a_claude_config_with_a_constant_does_not_vouch(hosts, monkeypatch, valu
 
 
 def test_discovery_still_reads_a_file_with_a_constant(hosts):
-    """Only the kept check is strict: a file that vanished here would do so unannounced."""
+    """Only the kept check is strict: a ``.mcp.json`` would vanish here with nothing said."""
     hosts.put("project", "a", OTHER)
     hosts.put("user", "b", OTHER)
     _add_member(hosts.mcp_json, "NaN")
