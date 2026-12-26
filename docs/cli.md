@@ -1874,7 +1874,9 @@ Pass the action's arguments as `params`, e.g.
 `params={"action": "<name>"}` with `action="help"` returns one action's full
 documentation. When the dispatcher refuses the arguments, the result is a tool
 error with `isError` set; an action's own messages, such as a bad `since`
-timestamp, are still returned as text. An unknown
+timestamp, are still returned as text. A string sent for a text parameter is
+used as it is, so `"tool": "null"` names a tool called `null`; leave the
+parameter out, or send JSON `null`, for no filter. An unknown
 action, an unknown key inside `params`, and an unknown top-level key such as a
 misspelled `param` are all refused rather than ignored. A value of the wrong
 type inside `params` is refused with the parameter name and error type, never
