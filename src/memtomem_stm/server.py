@@ -3087,10 +3087,16 @@ async def stm_tuning_recommendations(
     ``stm_proxy.json`` manually).
 
     Args:
-        since_hours: Analysis window in hours (default 24).
+        since_hours: Analysis window in hours (default 24). Must be greater
+            than 0; "inf" analyses all retained rows.
         tool: Optional filter to show recommendations for a single tool.
     """
     from memtomem_stm.proxy.tuner import CompressionTuner, format_recommendations
+
+    # Checked here, not as a ``Field`` bound: help prints the annotation as
+    # written. ``not >`` also refuses nan.
+    if not since_hours > 0:
+        raise ToolError("since_hours must be a number of hours greater than 0.")
 
     app = _get_ctx(ctx)
     metrics_store = app.tracker._metrics_store
