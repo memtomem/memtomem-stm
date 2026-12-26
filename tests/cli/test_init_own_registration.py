@@ -447,11 +447,21 @@ def test_an_unreadable_claude_config_does_not_vouch_for_a_kept_entry(hosts, monk
         ("python3 -V -m memtomem_stm", False),
         ("python3 --help -m memtomem_stm", False),
         ("python3", False),
+        # a directory's path, not a program's
+        ("/opt/bin/mms/", False),
+        ("/opt/bin/mms.exe/", False),
+        ("/opt/bin/mms.exe/.", False),
+        ("/opt/bin/python3/ -m memtomem_stm", False),
     ],
 )
 def test_which_command_lines_start_stm(line, expected):
     command, *args = line.split()
     assert proxy_mod._holds_stm({"command": command, "args": args}) is expected
+
+
+def test_uv_without_a_directory_does_not_start_stm():
+    entry = {"command": "uv", "args": ["run", "--directory", "", "memtomem-stm"]}
+    assert not proxy_mod._holds_stm(entry)
 
 
 @pytest.mark.parametrize(

@@ -7703,7 +7703,8 @@ def _holds_stm(raw: object) -> bool:
     if entry is None or "command" not in entry:
         return False
     command, args = entry["command"], entry.get("args", [])
-    name = Path(command).name.lower()
+    # Not ``Path(command).name``, which reads ``mms/`` as ``mms``.
+    name = os.path.basename(command).lower()
     if not args:  # a console script serves when it is given no subcommand
         return name.removesuffix(".exe") in _STM_COMMAND_NAMES
     # A registration writes this process's interpreter, whatever its file name.
@@ -7711,11 +7712,11 @@ def _holds_stm(raw: object) -> bool:
         # No other option: some make Python exit before it runs the module.
         module_args = args[1:] if args[0] == "-P" else args
         return len(module_args) == 2 and module_args[0] == "-m" and module_args[1] in _STM_MODULES
-    # What ``register`` wrote in a project before 0.1.40. A directory that starts
-    # with ``-`` is an option to uv, which then stops.
+    # What ``register`` wrote in a project before 0.1.40. uv stops when the
+    # directory is empty, or starts with ``-`` and so reads as an option.
     return (
         len(args) == 4
-        and not args[2].startswith("-")
+        and args[2][:1] not in ("", "-")
         and [command, *args] == hook_launcher(args[2])
     )
 
