@@ -24,6 +24,7 @@ from typing import Any, NoReturn, TypeVar
 import click
 
 from memtomem_stm.cli._display import _disp
+from memtomem_stm.cli._text_stdout import for_stderr
 from memtomem_stm.mms import state
 from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 
@@ -50,7 +51,7 @@ class CodedFailure(click.ClickException):
     def __init__(
         self, code: str, message: str, *, json_message: str | None = None, **fields: Any
     ) -> None:
-        super().__init__(_disp(message))
+        super().__init__(for_stderr(_disp(message)))
         self.code = code
         self.raw_message = message
         self.json_message = message if json_message is None else json_message
@@ -133,7 +134,7 @@ def _exit_with_failure_document(
     one failure document, exit 1."""
     ctx = click.get_current_context(silent=True)
     action = ctx.command.name if ctx and ctx.command.name else fallback_action
-    click.echo(f"Error: {_disp(message if shown is None else shown)}", err=True)
+    click.echo(for_stderr(f"Error: {_disp(message if shown is None else shown)}"), err=True)
     click.echo(
         _stdout_json(
             {"action": action, "ok": False, "error": code, "message": message, **fields},

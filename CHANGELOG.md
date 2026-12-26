@@ -195,10 +195,24 @@ changes inline only. See the deprecation policy in
   another server or file: "copy/paste hint unavailable" is printed in its
   place. Text the encoding carries, such as Korean on cp949, stays as it is,
   except in the JSON preview of `mms gateway mode`, which is ASCII there.
-  Output on stderr is unchanged. On every stdout, the `--to` option that
+  On every stdout, the `--to` option that
   `mms eject` suggests from the prune backup log is withheld in the same way
   when the recorded path holds a control character; it was printed escaped,
   naming another path (issues #1901 and #1872).
+- A command that `mms` prints on stderr to be copied no longer names another
+  file or server when the encoding of stderr cannot carry it. Python escapes
+  what stderr lacks, so on cp1252 a config `문서.json` that does not parse led
+  to `mms config validate --config '\ubb38\uc11c.json'`. **Behavior change**:
+  "copy/paste hint unavailable" is printed in place of such a command, as on
+  stdout. The JSON fragment that a failed `mms eject` prints for a restore by
+  hand is written in ASCII there and parses to the same value; an emoji in it
+  came out as `\U0001f600`, which is not JSON. The rest of the text on stderr,
+  `--json` documents, and output on a stderr that is UTF-8 or claims ASCII do
+  not change, with one exception: on UTF-8 too, the `python3 -m json.tool`
+  command for a broken `.mcp.json` is withheld when the path holds a byte that
+  is not UTF-8. Not covered: under `init --json` and `register --json`, a
+  command in which a value from the config was masked as `<REDACTED>` is still
+  printed, as on UTF-8, and escaped (issue #1915).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was
