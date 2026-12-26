@@ -7890,13 +7890,14 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
         replaceable = _codex_restore_plan(snapshot).command is not None
         return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
     # Each file is read once: a second read could differ from the first (#1896).
+    # Strictly: a client uses no entry of a file it refuses (#1909).
     config: dict[str, Any] = {}
     if client == "claude":
-        claude_read = read_claude_global_config()
+        claude_read = read_claude_global_config(strict=True)
         if claude_read.unread is not None:
             return []
         config = claude_read.data or {}
-    doc, unread = _read_json_or_gap(cwd / ".mcp.json")
+    doc, unread = _read_json_or_gap(cwd / ".mcp.json", strict=True)
     table, malformed = _table_or_gap(doc or {}, "mcpServers")
     # (where, its servers or ``None`` when unread, ``replace_with``)
     scopes: list[tuple[str, dict[str, Any] | None, str | None]] = [
