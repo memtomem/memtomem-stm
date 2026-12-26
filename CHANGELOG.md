@@ -77,6 +77,16 @@ changes inline only. See the deprecation policy in
   entry that the one read finds in user or local scope counts too, and `init`
   leaves the imported originals in place unless it recognizes that entry as STM
   on the config it has just written (#1904, issue #1896).
+- `mms init` no longer removes the originals beside a kept `memtomem-stm` entry
+  when a scope that may hold another server under that name could not be read.
+  An invalid `.mcp.json` was passed over with nothing said, and so was Claude
+  Code's local scope in a linked worktree or a submodule, where STM cannot tell
+  which project entry is used. **Behavior change**: a `.mcp.json`, or an
+  `mcpServers`, `projects` or project entry, that is there but is not a JSON
+  object now leaves the originals in place, and the note names it. Where the
+  project entry is not known, every project that has a `memtomem-stm` entry must
+  pass the check; one that is right for another checkout can stop the prune, and
+  `mms prune` removes the originals then (issue #1905).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
