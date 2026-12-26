@@ -83,6 +83,16 @@ changes inline only. See the deprecation policy in
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
   covered. A run that changes nothing in the file is not affected (#1876).
+- `mms` no longer loses such a number when it rewrites its proxy config, or
+  imports or prunes a client's entry. The config got `Infinity`,
+  `origin.original` got `null`, and the prune backup got `Infinity` right before
+  the client's entry, the only exact copy, was removed. **Behavior change**: a
+  command that would rewrite the proxy config with such a number in it, an
+  `Infinity` or `NaN` that an earlier version wrote included, exits 1 and names
+  the field; correct it by hand or `mms remove` the entry that holds it. `init`
+  and `add --import` exit 1 and write nothing when a picked entry holds one,
+  `prune` reports that entry as not removed, and `eject` refuses to restore one.
+  A number already recorded as `null` cannot be recovered (#1887).
 - `mms init` no longer removes the imported servers' original client entries
   when registration is skipped. `--client skip --prune-originals` removed
   them, which could leave the servers out of every client's reach until STM was
