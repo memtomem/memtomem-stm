@@ -58,7 +58,12 @@ from memtomem_stm.cli._defaults import (
 # and every existing ``from memtomem_stm.cli.proxy import _disp`` working
 # unchanged — which is what makes that move a pure refactor.
 from memtomem_stm.cli._display import _disp, _disp_escapes
-from memtomem_stm.cli._text_stdout import for_stdout, install_text_stdout, note_command
+from memtomem_stm.cli._text_stdout import (
+    for_stderr,
+    for_stdout,
+    install_text_stdout,
+    note_command,
+)
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.utils.json_out import first_nonfinite_path
@@ -328,11 +333,12 @@ def _shell_join(args: list[str]) -> str:
     problem. See ``_HINT_UNSAFE_CHARS`` for the per-shell paste rationale and
     :func:`_disp` for why prose escapes where this refuses.
 
-    A character that only stdout's encoding lacks is not refused here: the
-    result can also go to stderr or into a ``--json`` document. The command is
-    noted instead, and :func:`for_stdout` replaces it where it is printed
-    (#1901). A lone token is not noted. It is an argument for a caller to build
-    with, and on Windows it can be a bare path that prose also holds.
+    A character that only the output's encoding lacks is not refused here: the
+    result can go to stdout, to stderr or into a ``--json`` document. The command
+    is noted instead, and :func:`for_stdout` or :func:`for_stderr` replaces it
+    where it is printed (#1901, #1915). A lone token is not noted. It is an
+    argument for a caller to build with, and on Windows it can be a bare path
+    that prose also holds.
     """
     if any(any(_disp_escapes(ch) for ch in token) for token in args):
         return _HINT_UNRENDERABLE
@@ -508,7 +514,9 @@ def _setup_json_result(action: str):  # noqa: ANN201
                     captured_err = sanitize_secrets(
                         captured_err, _all_config_secret_values(config_data)
                     )
-                click.echo(captured_err, err=True, nl=False)
+                # Sanitized first: replacing a command could cut into a value
+                # that the sanitizer would have matched.
+                click.echo(for_stderr(captured_err), err=True, nl=False)
             click.echo(_stdout_json(payload, indent=2))
             if exit_code:
                 raise SystemExit(exit_code)
@@ -560,7 +568,7 @@ def _config_file_failure(
         err=True,
     )
     validate = _shell_join(["mms", "config", "validate", "--config", str(resolved)])
-    click.echo(f"  Run `{validate}` for details.", err=True)
+    click.echo(for_stderr(f"  Run `{validate}` for details."), err=True)
     if json_action is not None:
         code = "config_unreadable" if unreadable else "config_invalid"
         _json_fail(json_action, code, message, path=str(resolved))
@@ -1387,8 +1395,10 @@ def _registered_name(
             # run after it would keep that one and register nothing.
             remedy += "; if it finds one, run the replacement again"
         raise click.ClickException(
-            f"could not tell whether STM is already registered: `{' '.join(argv)}` {what}, "
-            f"so no registration was added. Run it by hand; {remedy}"
+            for_stderr(
+                f"could not tell whether STM is already registered: `{' '.join(argv)}` {what}, "
+                f"so no registration was added. Run it by hand; {remedy}"
+            )
         )
     return None
 
@@ -1402,10 +1412,13 @@ def _keep_alias_registration(
     ``memtomem-stm`` beside it would start a second gateway.
     """
     if replacing:
+        again = _register_command_hint(client, config_path)
         raise click.ClickException(
-            f"{where} has a server named '{_REGISTRATION_ALIAS}', which "
-            "a replacement does not touch, so it was left as it is and 'memtomem-stm' was not "
-            f"added there. If it is STM, {remove} and run {_register_command_hint(client, config_path)}"
+            for_stderr(
+                f"{where} has a server named '{_REGISTRATION_ALIAS}', which "
+                "a replacement does not touch, so it was left as it is and 'memtomem-stm' was "
+                f"not added there. If it is STM, {remove} and run {again}"
+            )
         )
     # ``--json`` drops stdout and replays stderr; without the notice its
     # ``ok`` would hide that a server of that name stood in the way.
@@ -1417,7 +1430,7 @@ def _keep_alias_registration(
         err=err,
     )
     click.echo(
-        f"    If that server is not STM, {again if err else for_stdout(again)} prints "
+        f"    If that server is not STM, {for_stderr(again) if err else for_stdout(again)} prints "
         "the manual steps.",
         err=err,
     )
@@ -2053,11 +2066,12 @@ def _plan_mcp_json_for_stm(
             loaded = json.loads(raw)
         except json.JSONDecodeError as exc:
             where = f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
+            check = f"python3 -m json.tool {shlex.quote(str(mcp_path))}"
+            note_command(check, _HINT_UNRENDERABLE)
             raise _McpJsonRefusal(
                 f"{shown} is not valid JSON: {where}",
                 f"Failed to parse {mcp_path}: {where}.",
-                f"{_MCP_JSON_ABORTED} Fix the JSON "
-                f"(python3 -m json.tool {shlex.quote(str(mcp_path))}) or rename the "
+                f"{_MCP_JSON_ABORTED} Fix the JSON ({check}) or rename the "
                 "file aside (e.g. .mcp.json.bak) and re-run.",
             ) from exc
         except (ValueError, RecursionError) as exc:
@@ -2217,7 +2231,7 @@ def _write_mcp_json_for_stm(
         first, *rest = exc.lines
         click.echo(f"{_err('Error:')} {first}", err=True)
         for line in rest:
-            click.echo(line, err=True)
+            click.echo(for_stderr(line), err=True)
         raise SystemExit(1) from exc
     if outcome == "written":
         _store_mcp_json(mcp_path, serialized)
@@ -2388,8 +2402,10 @@ def _fall_back_to_mcp_json(
     if failure is not None:
         gone = ", the previous Claude Code registration was already removed" if removed else ""
         raise click.ClickException(
-            f"{reason}{gone}, and this run registered STM nowhere: {failure}. Once that is "
-            f"fixed, run {_register_command_hint('claude', config_path)}"
+            for_stderr(
+                f"{reason}{gone}, and this run registered STM nowhere: {failure}. Once that is "
+                f"fixed, run {_register_command_hint('claude', config_path)}"
+            )
         )
     kept = _report_mcp_json_outcome(mcp_path, outcome, config_path=config_path, replacing=replacing)
     if removed:
@@ -2626,11 +2642,13 @@ def _run_mcp_integration(
                 # advised: beside another server's alias entry, the run after
                 # it would keep that one and register nothing.
                 raise click.ClickException(
-                    "`claude mcp remove` did not report success, so the previous Claude Code "
-                    "registration may still be there, and nothing was added. "
-                    "`claude mcp get memtomem-stm` shows whether it is and in which scope; "
-                    "a replacement changes user scope only. If it is in user scope, or gone, run "
-                    f"{_register_command_hint('claude', config_path, replacing=True)}"
+                    for_stderr(
+                        "`claude mcp remove` did not report success, so the previous Claude Code "
+                        "registration may still be there, and nothing was added. "
+                        "`claude mcp get memtomem-stm` shows whether it is and in which scope; "
+                        "a replacement changes user scope only. If it is in user scope, or gone, "
+                        f"run {_register_command_hint('claude', config_path, replacing=True)}"
+                    )
                 )
 
         # Before the add as well: a first registration's `get`, or a
@@ -2651,10 +2669,12 @@ def _run_mcp_integration(
         if reason not in ("not_installed", "failed"):
             gone = "the previous registration was removed, and " if removed else ""
             raise click.ClickException(
-                f"`claude mcp add` {reason}: {gone}it is not known whether the new one was "
-                "added, so .mcp.json was not written either. Run `claude mcp get memtomem-stm` "
-                "by hand; if it finds no server, run "
-                f"{_register_command_hint('claude', config_path)}"
+                for_stderr(
+                    f"`claude mcp add` {reason}: {gone}it is not known whether the new one was "
+                    "added, so .mcp.json was not written either. Run `claude mcp get "
+                    "memtomem-stm` by hand; if it finds no server, run "
+                    f"{_register_command_hint('claude', config_path)}"
+                )
             )
         reason_msg = (
             "claude CLI not found" if reason == "not_installed" else "claude mcp add failed"
@@ -6916,7 +6936,7 @@ def _echo_plugin_bypass(rows: list[_PluginBypass], *, err: bool) -> None:
     for plugin_id in dict.fromkeys(row.plugin_id for row in rows):
         command = _shell_join(["claude", "plugin", "disable", plugin_id])
         click.echo(
-            f"  or turn the plugin off: {command if err else for_stdout(command)}",
+            f"  or turn the plugin off: {for_stderr(command) if err else for_stdout(command)}",
             err=err,
         )
 
@@ -8075,9 +8095,9 @@ def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) 
                 f"{_EVERY_PROJECT_CHECKED}. This one may be right for its own checkout. "
                 f"Only if it is used here, {edit}"
             )
-        click.echo(f"  {_disp(entry.where)}: {edit}", err=True)
+        click.echo(for_stderr(f"  {_disp(entry.where)}: {edit}"), err=True)
     look = _shell_join(["mms", "prune", "--all", "--config", str(config_path), "--dry-run"])
-    click.echo(f"  Then see what can be removed with: {look}", err=True)
+    click.echo(for_stderr(f"  Then see what can be removed with: {look}"), err=True)
 
 
 def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bool:
@@ -8213,7 +8233,8 @@ def _report_prune_results(
         click.echo("", err=True)
         click.echo("To remove them manually:", err=True)
         for name, src, _ in failed:
-            click.echo(f"  {_source_removal_hint_for(name, src, config_path)}", err=True)
+            step = _source_removal_hint_for(name, src, config_path)
+            click.echo(f"  {for_stderr(step)}", err=True)
     return bool(failed)
 
 
@@ -9735,7 +9756,7 @@ def _echo_originals_left(reason: str, config_path: Path, *, look_first: bool) ->
         then = f"remove them with: {_shell_join(prune_all)}"
     click.echo(
         f"{_warn('Note:')} the imported servers' original client entries were left in "
-        f"place, because {reason}. Once STM is registered, {then}",
+        f"place, because {reason}. Once STM is registered, {for_stderr(then)}",
         err=True,
     )
 
@@ -11445,6 +11466,7 @@ def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str
     """
     try:
         payload_json = json.dumps(payload, ensure_ascii=False)
+        payload_ascii = json.dumps(payload)
     except RecursionError:
         # Rendered on failure rows too, including ones that failed for another
         # reason, so it must not raise (#1282). The value stays where it is.
@@ -11457,10 +11479,12 @@ def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str
     if kind == "claude-project":
         # `&&` is a shell chain operator valid in both cmd.exe and POSIX sh, so it
         # stays a literal between two independently-joined commands — never an argv token.
-        return (
+        chain = (
             f"{_shell_join(['cd', path or '.'])} && "
             f"{_shell_join(['claude', 'mcp', 'add-json', name, payload_json, '-s', 'local'])}"
         )
+        note_command(chain, _HINT_UNRENDERABLE)  # as one, not half of it
+        return chain
     spec = _SOURCE_BY_KIND.get(kind)
     if spec is not None and not spec.managed:
         # Same wrong-file class as the writer backstop (#955): the branch below
@@ -11482,25 +11506,35 @@ def _eject_manual_hint(name: str, kind: str, path: str | None, payload: dict[str
             if kind == "cursor-project" and path
             else _UNMANAGED_SOURCE_FILES.get(kind, f"the {spec.label} config")
         )
-        name_json = json.dumps(name, ensure_ascii=False)
         return (
             f"# Edit {_disp(str(where))} and add under mcpServers: "
-            f"{_disp(name_json)}: {_disp(payload_json)}"
+            f"{_server_json_fragment(name, payload_json, payload_ascii)}"
         )
     target = path if kind == "mcp-json" else str(_desktop_config_path())
-    # Both JSON halves need ``_disp`` on top of ``json.dumps``:
-    # ``ensure_ascii=False`` escapes only what JSON requires — the C0 subset —
-    # so every other member of ``_disp_escapes``'s set survives raw inside
-    # string values. Applying ``_disp`` after encoding is safe and
-    # order-dependent —
-    # ``\uXXXX`` is itself a JSON string escape and ``_disp`` never touches
-    # backslashes, so ``json.dumps``'s own escapes pass through unchanged and
-    # the fragment still parses back to the identical name and payload.
-    name_json = json.dumps(name, ensure_ascii=False)
     return (
         f"# Edit {_disp(str(target))} and add under mcpServers: "
-        f"{_disp(name_json)}: {_disp(payload_json)}"
+        f"{_server_json_fragment(name, payload_json, payload_ascii)}"
     )
+
+
+def _server_json_fragment(name: str, payload_json: str, payload_ascii: str) -> str:
+    """``"name": {payload}`` to paste under ``mcpServers``.
+
+    Both JSON halves need ``_disp`` on top of ``json.dumps``:
+    ``ensure_ascii=False`` escapes only what JSON requires — the C0 subset — so
+    every other member of ``_disp_escapes``'s set survives raw inside string
+    values. Applying ``_disp`` after encoding is safe and order-dependent —
+    ``\\uXXXX`` is itself a JSON string escape and ``_disp`` never touches
+    backslashes, so ``json.dumps``'s own escapes pass through unchanged and the
+    fragment still parses back to the identical name and payload.
+
+    An encoding that lacks a character gets the all-ASCII spelling of the same
+    value: stderr's own escapes, ``\\xe9`` and ``\\U0001f600``, are not JSON (#1915).
+    """
+
+    fragment = f"{_disp(json.dumps(name, ensure_ascii=False))}: {_disp(payload_json)}"
+    note_command(fragment, f"{_disp(json.dumps(name))}: {_disp(payload_ascii)}")
+    return fragment
 
 
 @dataclass
@@ -12340,11 +12374,8 @@ def eject(
         )
         for plan, _err_msg in failed:
             if plan.payload is not None:
-                click.echo(
-                    "  "
-                    + _eject_failure_hint(plan.name, plan.kind, plan.path, plan.payload, resolved),
-                    err=True,
-                )
+                step = _eject_failure_hint(plan.name, plan.kind, plan.path, plan.payload, resolved)
+                click.echo(f"  {for_stderr(step)}", err=True)
 
     if config_changed and not servers:
         # In --json mode the note goes to stderr so stdout stays pure JSON.
