@@ -21316,6 +21316,27 @@ class TestTune:
         argv = shlex.split(line.split(marker, 1)[1])
         assert argv == ["cp", "--", str(backups[0]), str(config)]
 
+    def test_restore_hint_is_refused_on_a_stdout_that_lacks_a_character(self, tmp_path):
+        """Escaped, `cp` would name other files (#1901)."""
+        from memtomem_stm.cli.proxy import _HINT_UNRENDERABLE
+
+        lines = {}
+        for charset in ("utf-8", "cp1252"):
+            cfg_dir = tmp_path / f"문서-{charset}"
+            cfg_dir.mkdir()
+            config = cfg_dir / "stm_proxy.json"
+            self._seed_config(config, cfg_dir / "metrics.db")
+            self._seed_metrics(cfg_dir / "metrics.db")
+            result = CliRunner(charset=charset).invoke(
+                cli, ["tune", "--apply", "--yes", *_cfg_args(config)]
+            )
+            assert result.exit_code == 0, result.exception
+            out = result.stdout_bytes.decode(charset)
+            lines[charset] = next(ln for ln in out.splitlines() if "restore with: " in ln)
+
+        assert "restore with: cp -- " in lines["utf-8"]
+        assert lines["cp1252"].endswith(f"restore with: {_HINT_UNRENDERABLE}")
+
     def test_restore_hint_uses_cmd_quoting_on_windows(self, runner, tmp_path, monkeypatch):
         """On win32 `_shell_join` renders the whitespace-bearing backup/config
         paths with `cmd.exe`-valid double quotes, not POSIX single quotes (#745).

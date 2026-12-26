@@ -58,6 +58,7 @@ from memtomem_stm.cli._defaults import (
 # and every existing ``from memtomem_stm.cli.proxy import _disp`` working
 # unchanged — which is what makes that move a pure refactor.
 from memtomem_stm.cli._display import _disp, _disp_escapes
+from memtomem_stm.cli._text_stdout import for_stdout, install_text_stdout, note_command
 from memtomem_stm.utils.json_out import dumps as _json_dumps
 from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 from memtomem_stm.utils.json_out import first_nonfinite_path
@@ -326,12 +327,22 @@ def _shell_join(args: list[str]) -> str:
     (#754); quoting preserves such a character faithfully, which is exactly the
     problem. See ``_HINT_UNSAFE_CHARS`` for the per-shell paste rationale and
     :func:`_disp` for why prose escapes where this refuses.
+
+    A character that only stdout's encoding lacks is not refused here: the
+    result can also go to stderr or into a ``--json`` document. The command is
+    noted instead, and :func:`for_stdout` replaces it where it is printed
+    (#1901). A lone token is not noted. It is an argument for a caller to build
+    with, and on Windows it can be a bare path that prose also holds.
     """
     if any(any(_disp_escapes(ch) for ch in token) for token in args):
         return _HINT_UNRENDERABLE
     if sys.platform == "win32":
-        return " ".join(_cmd_quote(a) for a in args)
-    return shlex.join(args)
+        command = " ".join(_cmd_quote(a) for a in args)
+    else:
+        command = shlex.join(args)
+    if len(args) > 1:
+        note_command(command, _HINT_UNRENDERABLE)
+    return command
 
 
 _SETUP_RESOLVED_CLIENT: ContextVar[str | None] = ContextVar("setup_resolved_client", default=None)
@@ -1399,13 +1410,14 @@ def _keep_alias_registration(
     # ``--json`` drops stdout and replays stderr; without the notice its
     # ``ok`` would hide that a server of that name stood in the way.
     err = _SETUP_JSON_MODE.get()
+    again = _register_command_hint("skip", config_path)
     click.echo(
         f"  {_ok('Kept existing registration')}: {where} already has a server named "
         f"'{_REGISTRATION_ALIAS}', so 'memtomem-stm' was not added there.",
         err=err,
     )
     click.echo(
-        f"    If that server is not STM, {_register_command_hint('skip', config_path)} prints "
+        f"    If that server is not STM, {again if err else for_stdout(again)} prints "
         "the manual steps.",
         err=err,
     )
@@ -1696,7 +1708,7 @@ def _echo_kept_registration(mcp_path: Path) -> None:
             f"  {_warn('Security:')} this entry starts memtomem-stm with the project "
             "directory on Python's import path. Refresh it:"
         )
-        click.echo(f"    {_disp(refresh)}")
+        click.echo(f"    {for_stdout(_disp(refresh))}")
 
 
 def _stat_unless_absent(path: Path) -> os.stat_result | None:
@@ -2246,14 +2258,14 @@ def _emit_skip_hints(config_path: Path = _DEFAULT_CONFIG) -> None:
     for key, value in server_env.items():
         claude_cmd.extend(["-e", f"{key}={value}"])
     claude_cmd.extend(["--", server_cmd, *server_args])
-    click.echo(f"    {_shell_join(claude_cmd)}")
+    click.echo(f"    {for_stdout(_shell_join(claude_cmd))}")
     click.echo("")
     click.echo(f"  {_hdr('Codex (CLI):')}")
     codex_cmd = ["codex", "mcp", "add", "memtomem-stm"]
     for key, value in server_env.items():
         codex_cmd.extend(["--env", f"{key}={value}"])
     codex_cmd.extend(["--", server_cmd, *server_args])
-    click.echo(f"    {_shell_join(codex_cmd)}")
+    click.echo(f"    {for_stdout(_shell_join(codex_cmd))}")
     click.echo("")
     click.echo(f"  {_hdr('Claude Desktop / JSON MCP config:')}")
     # Every value goes through ``json.dumps``, which supplies its own
@@ -2273,7 +2285,7 @@ def _emit_skip_hints(config_path: Path = _DEFAULT_CONFIG) -> None:
     # With the config: a bare ``mms register`` can pick another one, and the
     # originals of this one could then be pruned with nothing serving them.
     again = _register_command_hint(None, config_path)
-    click.echo(f"  Or run {_hdr(again)} later to re-run this wizard.")
+    click.echo(f"  Or run {_hdr(for_stdout(again))} later to re-run this wizard.")
 
 
 def _prompt_mcp_choice() -> int:
@@ -2731,6 +2743,11 @@ class _LazyGroup(click.Group):
         harden_exec_search()
         return super().main(*args, **kwargs)
 
+    def get_help(self, ctx: click.Context) -> str:
+        # ``--help`` prints this before the group's callback runs.
+        install_text_stdout()
+        return super().get_help(ctx)
+
     def list_commands(self, ctx: click.Context) -> list[str]:
         return sorted(set(super().list_commands(ctx)) | set(_LAZY_SUBCOMMANDS))
 
@@ -2798,6 +2815,9 @@ def cli(ctx: click.Context) -> None:
     the MCP server command interchangeably (#260).
     """
     if ctx.invoked_subcommand is not None:
+        # ``mms hook`` decides for itself: a host reads what it writes.
+        if ctx.invoked_subcommand != "hook":
+            install_text_stdout()
         return
     if _stdin_is_tty():
         click.echo(ctx.get_help())
@@ -3392,7 +3412,7 @@ def gateway_mode(
         "bundle_path": str(target_bundle),
     }
     if overlay is not None:
-        click.echo(_json_dumps(preview, indent=2, ensure_ascii=False))
+        click.echo(_stdout_json(preview, indent=2))
         click.echo("Preview only. Re-run with --apply to write the config.")
         overridden = [
             name
@@ -6894,8 +6914,9 @@ def _echo_plugin_bypass(rows: list[_PluginBypass], *, err: bool) -> None:
         err=err,
     )
     for plugin_id in dict.fromkeys(row.plugin_id for row in rows):
+        command = _shell_join(["claude", "plugin", "disable", plugin_id])
         click.echo(
-            f"  or turn the plugin off: {_shell_join(['claude', 'plugin', 'disable', plugin_id])}",
+            f"  or turn the plugin off: {command if err else for_stdout(command)}",
             err=err,
         )
 
@@ -7214,7 +7235,7 @@ def _print_source_removal_hints(
     click.echo("      and direct calls bypass STM's compression, caching, and LTM surfacing.")
     click.echo("      To route through STM only, remove the direct registrations:")
     for line in lines:
-        click.echo(f"        {line}")
+        click.echo(f"        {for_stdout(line)}")
 
 
 # ── Source-client prune (#226) ─────────────────────────────────────────────
@@ -9031,24 +9052,36 @@ def _add_from_clients(
         config_args = ["--config", str(resolved)]
         info("Register with the client you use, then restart that client:")
         for client in ("claude", "codex"):
-            info("  " + _shell_join(["mms", "register", "--client", client, *config_args]))
+            info(
+                for_stdout(
+                    "  " + _shell_join(["mms", "register", "--client", client, *config_args])
+                )
+            )
         info(
             f"Ask the client: Use a read-only {_disp(entry['prefix'])}__ tool through STM "
             "for one lookup. Ask me for any required input, then report the tool name and one fact."
         )
         info("Verify that the MCP call count for " + _disp(name) + " increases:")
-        info("  " + _shell_join(["mms", "stats", "--week", "--source", "mcp", *config_args]))
+        info(
+            for_stdout(
+                "  " + _shell_join(["mms", "stats", "--week", "--source", "mcp", *config_args])
+            )
+        )
         if pruned:
             info(
                 "Preview restoring the pruned registration: "
-                + _shell_join(["mms", "eject", "--dry-run", *config_args, "--", name])
+                + for_stdout(_shell_join(["mms", "eject", "--dry-run", *config_args, "--", name]))
             )
             info(
                 "Undo after checking the preview: "
-                + _shell_join(["mms", "eject", *config_args, "--", name])
+                + for_stdout(_shell_join(["mms", "eject", *config_args, "--", name]))
             )
         else:
-            info("Undo this import: " + _shell_join(["mms", "remove", *config_args, "--", name]))
+            info(
+                for_stdout(
+                    "Undo this import: " + _shell_join(["mms", "remove", *config_args, "--", name])
+                )
+            )
     emit(
         imported_rows,
         skipped,
@@ -9314,7 +9347,8 @@ def init(
                 config_path=resolved,
                 replace_registration=replace_registration,
             )
-            click.echo(f"Next: {_shell_join(['mms', 'doctor', '--config', str(resolved)])}")
+            doctor_command = _shell_join(["mms", "doctor", "--config", str(resolved)])
+            click.echo(f"Next: {for_stdout(doctor_command)}")
             return
         click.echo(f"{_err('Error:')} config already exists at {resolved}.", err=True)
         click.echo("  Use `mms add` to register another server.", err=True)
@@ -9621,9 +9655,9 @@ def init(
     if not is_default:
         click.echo("")
         click.echo(f"  {_hdr('Manage this config:')}")
-        click.echo(f"    {_shell_join(['mms', 'list', '--config', str(resolved)])}")
-        click.echo(f"    {_shell_join(['mms', 'health', '--config', str(resolved)])}")
-        click.echo(f"    {_shell_join(['mms', 'add', '--import', '--config', str(resolved)])}")
+        for subcommand in (["list"], ["health"], ["add", "--import"]):
+            line = _shell_join(["mms", *subcommand, "--config", str(resolved)])
+            click.echo(f"    {for_stdout(line)}")
         click.echo(
             "    New client registrations carry this config path via "
             "MEMTOMEM_STM_PROXY__CONFIG_PATH."
@@ -9912,7 +9946,7 @@ def remove(name: str, config_path: str | None, yes: bool, as_json: bool = False)
             # carries ANSI codes (click only strips them on echo, not dumps).
             warnings.append(click.unstyle(hint))
         else:
-            click.echo(hint)
+            click.echo(for_stdout(hint))
 
     if not yes:
         if as_json:
@@ -10645,7 +10679,7 @@ def tune(
     click.echo(f"{_ok('Applied')} {len(selected)} override(s) to {tool_count} tool(s).")
     click.echo(
         "  A running proxy hot-reloads the config; restore with: "
-        f"{_shell_join(['cp', '--', str(backup), str(resolved)])}"
+        f"{for_stdout(_shell_join(['cp', '--', str(backup), str(resolved)]))}"
     )
 
 
@@ -11483,6 +11517,8 @@ class _EjectPlan:
     warnings: list[str] | None = None
     pruned_duplicates: list[str] | None = None
     error: str | None = None
+    # The pasteable option inside ``error``, which the text report must not escape.
+    retry_option: str | None = None
 
 
 def _latest_backup_row(name: str) -> dict[str, Any] | None:
@@ -11557,6 +11593,7 @@ def _resolve_eject_plan(
                 src = row.get("source") or {}
                 hint = src.get("kind", "?") if isinstance(src, dict) else "?"
                 recorded_path = src.get("path") if isinstance(src, dict) else None
+                retry_option: str | None = None
                 if (
                     hint in {"claude-project", "mcp-json"}
                     and isinstance(recorded_path, str)
@@ -11565,7 +11602,9 @@ def _resolve_eject_plan(
                     target_value = f"{hint}:{recorded_path}"
                     # Render a copy-paste-safe shell argument. This is POSIX/
                     # PowerShell-oriented quoting, not cmd.exe syntax.
-                    retry_target = f"`--to {shlex.quote(target_value)}`"
+                    retry_option = f"--to {shlex.quote(target_value)}"
+                    note_command(retry_option, _HINT_UNRENDERABLE)
+                    retry_target = f"`{retry_option}`"
                 elif (spec := _SOURCE_BY_KIND.get(hint)) is not None and spec.managed:
                     retry_target = f"`--to {hint}`"
                 else:
@@ -11577,6 +11616,7 @@ def _resolve_eject_plan(
                         f"for '{name}' (kind={hint}, pruned_at={row.get('pruned_at')}); "
                         f"verify it is current, then re-run with {retry_target}"
                     ),
+                    retry_option=retry_option,
                 )
             return _EjectPlan(
                 name=name,
@@ -12083,8 +12123,16 @@ def eject(
                 # Escaped here rather than where the message is built: every
                 # branch that sets ``error`` folds in a config value — a
                 # name, an origin path, a ``kind`` and ``pruned_at`` read
-                # back from the prune backup log (#755).
-                click.echo(f"  {_disp(plan.name)}: {_bad('cannot eject')} — {_disp(plan.error)}")
+                # back from the prune backup log (#755). The retry option is
+                # refused instead, as ``_shell_join`` does: escaped, it is
+                # another path.
+                error = plan.error
+                option = plan.retry_option
+                if option is not None and any(_disp_escapes(ch) for ch in option):
+                    error = error.replace(option, _HINT_UNRENDERABLE)
+                click.echo(
+                    f"  {_disp(plan.name)}: {_bad('cannot eject')} — {for_stdout(_disp(error))}"
+                )
                 continue
             spec = _SOURCE_BY_KIND[plan.kind]
             where = f"{spec.label}" + (f" [{_disp(plan.path)}]" if plan.path else "")
@@ -12998,7 +13046,9 @@ def _daemon_command(sub: str, *, hook_command: bool, config_file: Path | None = 
     value = _shell_join([str(config_file)])
     if value == _HINT_UNRENDERABLE:
         return f"# {_config_path_by_hand(names, command)}"
-    return "env " + " ".join(f"{name}={value}" for name in names) + f" {command}"
+    command = "env " + " ".join(f"{name}={value}" for name in names) + f" {command}"
+    note_command(command, _HINT_UNRENDERABLE)
+    return command
 
 
 def _config_path_spellings(environ: Mapping[str, str] | None = None) -> list[str]:
@@ -14089,7 +14139,7 @@ def _format_surfacing_bootstrap(status: dict[str, Any]) -> list[str]:
         else:
             err = ltm_server.get("error") or "unknown error"
             label = "NOT READY" if ltm_server.get("daemon_reachable") else "UNREACHABLE"
-            lines.append(f"  ltm server: {_bad(label)} — {_disp(str(err))}")
+            lines.append(f"  ltm server: {_bad(label)} — {for_stdout(_disp(str(err)))}")
     return lines
 
 
@@ -15103,6 +15153,9 @@ def doctor(
     # command. ``_shell_join`` on a one-item list yields the correctly-quoted
     # token for the native shell (cmd.exe vs POSIX).
     cfg_arg = f"--config {_shell_join([str(resolved)])}"
+    # Not without the option: the rest of the template would then run as it is,
+    # on the default config.
+    note_command(cfg_arg, f"--config {_HINT_UNRENDERABLE}")
 
     checks: list[dict[str, Any]] = []
 
@@ -16354,9 +16407,9 @@ def doctor(
             # rather than reading it off a terminal (#755). ``next_action``
             # is exempt — every one is a literal template or goes through
             # ``_shell_join``, which refuses these characters outright.
-            click.echo(f"  {styled}  {_disp(c['label']):<18} {_disp(c['detail'])}")
+            click.echo(f"  {styled}  {_disp(c['label']):<18} {for_stdout(_disp(c['detail']))}")
             if c["next_action"]:
-                click.echo(f"        next: {c['next_action']}")
+                click.echo(f"        next: {for_stdout(c['next_action'])}")
         click.echo(f"Summary: {counts['FAIL']} FAIL, {counts['WARN']} WARN, {counts['PASS']} PASS")
 
     if counts["FAIL"]:

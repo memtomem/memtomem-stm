@@ -175,9 +175,22 @@ changes inline only. See the deprecation policy in
   carry, such as Korean on a cp949 redirect, which was written as it is
   before. On a UTF-8 stdout the bytes are unchanged; `PYTHONUTF8=1` makes
   stdout UTF-8 unless `PYTHONIOENCODING` names another encoding. Text output
-  is not part of this: `mms list` and `mms stats` without `--json` can still
-  fail, or lose characters, on a stdout that cannot encode a name, which is
-  issue #1901 (#1902, issue #1872).
+  has its own entry below (#1902, issue #1872).
+- A text report no longer ends in `UnicodeEncodeError` on a stdout that cannot
+  encode part of it. `mms list`, `mms stats` and `mms health` exited 1 part of
+  the way through when a server was named `문서` and stdout was cp1252. On
+  cp949, which has no em dash, `mms health`, `mms doctor --help` and others
+  did so whatever the names were. **Behavior change**: on a stdout that is
+  not UTF-8, a character its encoding lacks is written as `\uXXXX`, also under
+  a lossy handler (`PYTHONIOENCODING=cp1252:replace`), which printed `??`. A
+  command printed to be copied is not escaped, because it would then name
+  another server or file: "copy/paste hint unavailable" is printed in its
+  place. Text the encoding carries, such as Korean on cp949, stays as it is,
+  except in the JSON preview of `mms gateway mode`, which is ASCII there.
+  Output on stderr is unchanged. On every stdout, the `--to` option that
+  `mms eject` suggests from the prune backup log is withheld in the same way
+  when the recorded path holds a control character; it was printed escaped,
+  naming another path (issues #1901 and #1872).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was
