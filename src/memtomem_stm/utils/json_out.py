@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import re
 import sys
+from collections.abc import Iterator
 from typing import Any
 
 # Every character in this range is, in a Python ``str``, a *lone* surrogate:
@@ -145,6 +147,38 @@ def dumps_for_stdout(
         allow_nan=allow_nan,
         ensure_ascii=not stdout_is_utf8(),
     )
+
+
+def first_nonfinite_path(value: object) -> tuple[str | int, ...] | None:
+    """Where in parsed JSON the first ``inf`` or ``nan`` is, or ``None``.
+
+    The keys and indexes that lead to it, in document order: the value itself
+    is ``()``. ``json.loads`` reads ``1e400`` as ``inf`` and accepts the
+    literals ``NaN`` and ``Infinity``, and none of them has a JSON form to be
+    written back as. Iterative, so a deeply nested value cannot exhaust the
+    stack.
+    """
+    path: list[str | int] = []
+    levels: list[Iterator[tuple[str | int, object]]] = []
+    while True:
+        if isinstance(value, float) and not math.isfinite(value):
+            return tuple(path)
+        if isinstance(value, dict):
+            levels.append(iter(value.items()))
+        elif isinstance(value, list):
+            levels.append(iter(enumerate(value)))
+        else:
+            levels.append(iter(()))
+        path.append("")  # this level's slot, set by the step below
+        while levels:
+            step = next(levels[-1], None)
+            if step is not None:
+                path[-1], value = step
+                break
+            levels.pop()
+            path.pop()
+        else:
+            return None
 
 
 def escape_lone_surrogates(text: str) -> str:

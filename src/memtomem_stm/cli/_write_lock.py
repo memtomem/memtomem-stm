@@ -80,6 +80,22 @@ class ConfigPathRefused(ConfigWriteError):
         self.path = path
 
 
+class ConfigNumberUnwritable(ConfigWriteError):
+    """A proxy-config write refused over a number JSON has no form for (#1887).
+
+    ``reason`` is the raw phrase that names the field and withholds the value.
+    Field names are operator-supplied, so the terminal line is display-escaped
+    whole.
+    """
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.raw_message = (
+            f"cannot serialize {path}: it holds {reason}; the file was not replaced by this write"
+        )
+        click.ClickException.__init__(self, _disp(self.raw_message))
+        self.path = path
+
+
 def stm_config_lock_path() -> Path:
     """Cross-process write lock for the proxy-config domain (#475 PR2).
 

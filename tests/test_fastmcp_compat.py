@@ -347,7 +347,7 @@ async def test_real_fastmcp_advertises_output_schema_and_meta() -> None:
     schema = {"type": "object", "properties": {"answer": {"type": "integer"}}}
     meta = {"origin": "upstream"}
 
-    async def handler(**kwargs: object) -> CallToolResult:
+    async def handler(proxied_arguments: dict[str, object]) -> CallToolResult:
         raise NotImplementedError
 
     icons = [Icon(src="https://example.test/tool.svg", mime_type="image/svg+xml")]
@@ -406,8 +406,9 @@ async def test_proxy_tool_round_trips_over_the_wire() -> None:
     while an SDK release quietly stops consulting them — the schema surgery
     would then be a no-op that no attribute-level assertion notices. Driving
     a real client through an in-memory transport is the only shape that
-    catches it: it pins the advertised schemas AND that arbitrary kwargs
-    (which the signature-derived model would reject) reach the handler.
+    catches it: it pins the advertised schemas AND that arbitrary
+    arguments (which the signature-derived model would reject) reach the
+    handler, in one dict.
 
     Uses ``mcp.client._memory``, a private module — deliberately, and no
     worse than the SDK internals the shim itself rides on.
@@ -427,8 +428,8 @@ async def test_proxy_tool_round_trips_over_the_wire() -> None:
     output_schema = {"type": "object", "properties": {"answer": {"type": "integer"}}}
     seen: dict[str, object] = {}
 
-    async def handler(**kwargs: object) -> CallToolResult:
-        seen.update(kwargs)
+    async def handler(proxied_arguments: dict[str, object]) -> CallToolResult:
+        seen.update(proxied_arguments)
         # Structured content is required of a tool that advertises an output
         # schema — the mcp 2.0 *client* validates that pairing on receipt.
         return CallToolResult(
@@ -471,6 +472,73 @@ async def test_proxy_tool_round_trips_over_the_wire() -> None:
 
     assert result.is_error is not True
     assert result.structured_content == {"answer": 42}
-    # The signature-derived model would have collapsed these into a single
-    # ``kwargs`` field (or rejected them outright).
+    # The signature-derived model would have rejected these: its one required
+    # field is ``proxied_arguments``.
     assert seen == {"query": "hello", "opts": {"nested": [1, 2]}}
+
+
+def test_proxy_handler_parameters_can_all_be_passed_by_name() -> None:
+    """The SDK calls a tool handler by keyword, and mcp 2.4 warns about one
+    whose signature has ``**kwargs``, ``*args`` or a positional-only parameter
+    (3.0 is to refuse it, #1832).
+
+    The signature is checked rather than the warning: an SDK older than 2.4
+    does not warn, so a test for the warning would pass there either way.
+    """
+    import inspect
+    from unittest.mock import MagicMock
+
+    from memtomem_stm.server import _make_proxy_handler
+
+    handler = _make_proxy_handler(MagicMock(), "srv", "tool")
+    by_name = {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    parameters = inspect.signature(handler).parameters.values()
+    assert [str(p) for p in parameters if p.kind not in by_name] == []
+
+
+async def test_proxy_handler_forwards_exactly_what_the_client_sent() -> None:
+    """The arguments reach ``ProxyManager.call_tool`` unchanged, also those
+    named like something the shim or the handler uses."""
+    from unittest.mock import AsyncMock, MagicMock, call
+
+    from mcp import ClientSession
+    from mcp.client._memory import InMemoryTransport
+    from mcp.server.mcpserver import MCPServer
+
+    from memtomem_stm.proxy._fastmcp_compat import register_proxy_tool
+    from memtomem_stm.proxy.manager import ProxyToolInfo
+    from memtomem_stm.server import _make_proxy_handler
+
+    manager = MagicMock()
+    manager.call_tool = AsyncMock(return_value="ok")
+    server = MCPServer("forwarding-test")
+    register_proxy_tool(
+        server,
+        _make_proxy_handler(manager, "srv", "tool"),
+        ProxyToolInfo(
+            prefixed_name="srv__tool",
+            description="desc",
+            input_schema={"type": "object"},
+            server="srv",
+            original_name="tool",
+        ),
+    )
+    sent = {
+        "query": "hello",
+        "opts": {"nested": [1, 2]},
+        "arguments": {"x": 1},
+        "kwargs": "k",
+        "proxied_arguments": {"y": 2},
+    }
+
+    async with InMemoryTransport(server) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            for arguments in (sent, {}):
+                result = await session.call_tool("srv__tool", arguments)
+                assert result.is_error is not True
+
+    assert manager.call_tool.await_args_list == [
+        call("srv", "tool", sent),
+        call("srv", "tool", {}),
+    ]

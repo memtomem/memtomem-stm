@@ -314,9 +314,9 @@ def _make_proxy_handler(pm: ProxyManager, server_name: str, tool_name: str):  # 
     # returned envelope passes through ``convert_result`` and the
     # lowlevel handler verbatim — preserving structuredContent,
     # result-level _meta, isError, and content order end to end.
-    async def proxy_tool(**kwargs: object) -> CallToolResult:
+    async def proxy_tool(proxied_arguments: dict[str, object]) -> CallToolResult:
         try:
-            result = await pm.call_tool(server_name, tool_name, dict(kwargs))
+            result = await pm.call_tool(server_name, tool_name, proxied_arguments)
         except Exception as exc:
             raise ToolError(pm.safe_upstream_error(server_name, exc)) from None
         return to_call_tool_result(result)
@@ -3087,10 +3087,16 @@ async def stm_tuning_recommendations(
     ``stm_proxy.json`` manually).
 
     Args:
-        since_hours: Analysis window in hours (default 24).
+        since_hours: Analysis window in hours (default 24). Must be greater
+            than 0; "inf" analyses all retained rows.
         tool: Optional filter to show recommendations for a single tool.
     """
     from memtomem_stm.proxy.tuner import CompressionTuner, format_recommendations
+
+    # Checked here, not as a ``Field`` bound: help prints the annotation as
+    # written. ``not >`` also refuses nan.
+    if not since_hours > 0:
+        raise ToolError("since_hours must be a number of hours greater than 0.")
 
     app = _get_ctx(ctx)
     metrics_store = app.tracker._metrics_store
