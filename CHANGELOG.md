@@ -90,6 +90,16 @@ changes inline only. See the deprecation policy in
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
   covered. A run that changes nothing in the file is not affected (#1876).
+- `mms` no longer loses such a number when it rewrites its proxy config, or
+  imports or prunes a client's entry. The config got `Infinity`,
+  `origin.original` got `null`, and the prune backup got `Infinity` right before
+  the client's entry, the only exact copy, was removed. **Behavior change**: a
+  command that would rewrite the proxy config with such a number in it, an
+  `Infinity` or `NaN` that an earlier version wrote included, exits 1 and names
+  the field; correct it by hand or `mms remove` the entry that holds it. `init`
+  and `add --import` exit 1 and write nothing when a picked entry holds one,
+  `prune` reports that entry as not removed, and `eject` refuses to restore one.
+  A number already recorded as `null` cannot be recovered (#1887).
 - `mms init` no longer removes the imported servers' original client entries
   when registration is skipped. `--client skip --prune-originals` removed
   them, which could leave the servers out of every client's reach until STM was
@@ -108,6 +118,15 @@ changes inline only. See the deprecation policy in
   `MCPDeprecationWarning` per proxied tool to its stderr. The handler it
   registers took `**kwargs`, which mcp 3.0 is to refuse; it now takes the
   client's arguments as one dict (#1832).
+- `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
+  refuse a window that is not greater than 0. Zero, a negative number and `nan`
+  describe no window, yet both answered that there was nothing to recommend.
+  **Behavior change**: such a value is a usage error (exit 2) in `mms tune` and
+  a tool error in `stm_admin`. `inf` still reads all retained rows, and both
+  reports now say so in place of `infh`; `mms tune --json` gives `since_hours`
+  as `null` for it, where it printed `Infinity`, which is not JSON. The
+  `stm_admin` report also names a fractional window as given: `0.5` was shown
+  as `0h window` (#1894, issue #1862).
 
 ## [0.8.5] — 2026-12-25
 
