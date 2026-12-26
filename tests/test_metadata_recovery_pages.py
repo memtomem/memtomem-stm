@@ -12,7 +12,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from memtomem_stm.proxy.config import ToolOverrideConfig
-from memtomem_stm.server import stm_proxy_describe_tool
+from memtomem_stm.server import _keep_text_literal, stm_proxy_describe_tool
 from test_describe_tool import _manager, _read_all, _register
 from test_tool_metadata import _fake_tool
 
@@ -25,6 +25,7 @@ async def _client(manager):
 
     server = MCPServer("metadata-pages-test", lifespan=lifespan)
     server.tool()(stm_proxy_describe_tool)
+    assert _keep_text_literal(server) is True
     async with InMemoryTransport(server) as streams:
         async with ClientSession(*streams) as session:
             await session.initialize()
@@ -287,3 +288,17 @@ def test_removal_and_reregistration_does_not_revive_old_tokens():
     _register(manager)
     with pytest.raises(ToolError, match="changed; restart"):
         manager.describe_tool("test__t", offset=1, generation=first["generation"])
+
+
+async def test_the_string_null_is_a_generation_not_an_omitted_one():
+    """mcp 2.3 decoded it to ``None``, so the check was skipped (#1833)."""
+    manager = _manager([_fake_tool("t", "body")])
+    _register(manager)
+    async with _client(manager) as session:
+        omitted = await session.call_tool("stm_proxy_describe_tool", {"name": "test__t"})
+        named = await session.call_tool(
+            "stm_proxy_describe_tool", {"name": "test__t", "generation": "null"}
+        )
+    assert not omitted.is_error
+    assert named.is_error
+    assert "Tool metadata changed" in named.content[0].text

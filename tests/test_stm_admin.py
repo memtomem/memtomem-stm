@@ -5,12 +5,16 @@ change for a caller is how arguments are validated: the individual tools went
 through the SDK's ``func_metadata`` argument model, so the dispatcher reuses
 that model rather than re-validating per field. The parity class below runs
 the same inputs through both and compares.
+
+One exception is deliberate: a string sent to a ``str | None`` parameter is
+always that string, where mcp before 2.4 decodes it as JSON (#1833).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -251,17 +255,48 @@ class TestDispatchReachesTheAction:
         engine.clear_cache.assert_not_called()
         assert "5" in result and "srv/t" in result
 
-    async def test_unfiltered_cache_clear_flushes_both_caches(self):
+    @pytest.mark.parametrize("params", [None, {}], ids=["no-params", "empty-params"])
+    async def test_unfiltered_cache_clear_flushes_both_caches(self, params):
         pm, cache = _pm_with_cache(cleared=7)
         engine = MagicMock()
         engine.clear_cache.return_value = 3
         ctx = _make_ctx(proxy_manager=pm, surfacing_engine=engine)
 
-        result = await stm_admin("proxy_cache_clear", ctx=ctx)
+        result = await stm_admin("proxy_cache_clear", params, ctx=ctx)
 
         cache.clear.assert_called_once_with()
         engine.clear_cache.assert_called_once_with()
         assert "response-cache" in result and "surfacing-cache" in result
+
+    @pytest.mark.parametrize(
+        ("params", "reply"),
+        [
+            ({"tool": "null"}, "Cleared 0 cache entries for tool 'null'."),
+            ({"server": "null"}, "Cleared 0 cache entries for server 'null'."),
+        ],
+    )
+    async def test_the_string_null_is_a_name_not_a_clear_all(self, params, reply):
+        """mcp 2.3 decoded it to ``None``, which cleared both caches (#1833)."""
+        pm, cache = _pm_with_cache(cleared=0)
+        engine = MagicMock()
+        ctx = _make_ctx(proxy_manager=pm, surfacing_engine=engine)
+
+        result = await stm_admin("proxy_cache_clear", params, ctx=ctx)
+
+        cache.clear.assert_called_once_with(server=params.get("server"), tool=params.get("tool"))
+        engine.clear_cache.assert_not_called()
+        assert result == reply
+
+    async def test_json_null_is_an_absent_filter(self):
+        pm, cache = _pm_with_cache(cleared=7)
+        engine = MagicMock()
+        engine.clear_cache.return_value = 3
+        ctx = _make_ctx(proxy_manager=pm, surfacing_engine=engine)
+
+        await stm_admin("proxy_cache_clear", {"server": None, "tool": None}, ctx=ctx)
+
+        cache.clear.assert_called_once_with()
+        engine.clear_cache.assert_called_once_with()
 
     @pytest.mark.parametrize(
         ("params", "reply"),
@@ -304,7 +339,7 @@ class TestDispatchReachesTheAction:
 # ── validation parity with the SDK ───────────────────────────────────────
 
 
-async def _parity_probe(
+async def stm_parity_probe(
     tool: str | None = None,
     limit: int = 10,
     ctx: object = None,
@@ -313,11 +348,6 @@ async def _parity_probe(
 
 
 _PARITY_CASES = [
-    # What the SDK makes of ``"null"`` or ``"[]"`` sent to a ``str | None``
-    # parameter depends on its version (mcp 2.3 decodes them, 2.4 leaves them
-    # as text), so these two ids say what is sent, not what comes of it.
-    pytest.param({"tool": "null"}, id="json-null-string-for-text"),
-    pytest.param({"tool": "[]"}, id="json-array-string-for-text"),
     pytest.param({"tool": "mem_search"}, id="plain-string"),
     pytest.param({"limit": "10"}, id="numeric-string-coerces"),
     pytest.param({"limit": "ten"}, id="non-numeric-string-is-rejected"),
@@ -328,12 +358,12 @@ _PARITY_CASES = [
 
 def _sdk_outcome(arguments: dict) -> tuple[str, object]:
     """What the SDK does for a directly registered tool with this signature."""
-    meta = func_metadata(_parity_probe, skip_names=["ctx"])
+    meta = func_metadata(stm_parity_probe, skip_names=["ctx"])
     try:
         validated = meta.validate_arguments(arguments)
     except ValidationError as exc:
         return "error", sorted((tuple(e["loc"]), e["type"]) for e in exc.errors())
-    return "ok", json.loads(asyncio.run(meta.call_fn(_parity_probe, True, validated)))
+    return "ok", json.loads(asyncio.run(meta.call_fn(stm_parity_probe, True, validated)))
 
 
 class TestValidationParity:
@@ -341,13 +371,8 @@ class TestValidationParity:
     def probe_action(self, monkeypatch):
         from memtomem_stm import server
 
-        monkeypatch.setitem(
-            server._OBSERVABILITY_ACTIONS,
-            "parity_probe",
-            server._ObsAction(
-                fn=_parity_probe, meta=func_metadata(_parity_probe, skip_names=["ctx"])
-            ),
-        )
+        monkeypatch.setattr(server, "_OBSERVABILITY_ACTIONS", dict(server._OBSERVABILITY_ACTIONS))
+        server._obs_action(stm_parity_probe)
 
     @pytest.mark.parametrize("arguments", _PARITY_CASES)
     async def test_dispatcher_matches_the_sdk(self, probe_action, arguments):
@@ -364,6 +389,12 @@ class TestValidationParity:
             for loc, err_type in expected:  # type: ignore[union-attr]
                 assert f"{'.'.join(map(str, loc))} ({err_type})" in message
 
+    @pytest.mark.parametrize("text", ["null", "[]", "{}", '"x"', "true", "5"])
+    async def test_a_string_for_optional_text_is_that_string(self, probe_action, text):
+        """Not compared with the SDK: mcp 2.3 decodes the first three."""
+        result = await stm_admin("parity_probe", {"tool": text})
+        assert json.loads(result) == {"tool": text, "limit": 10}
+
     def test_the_cases_distinguish_sdk_parsing_from_plain_field_validation(self):
         """Positive control: the parity cases are not all ones a naive validator
         would also get right. The SDK decodes ``"null"`` sent to ``limit``, a
@@ -375,6 +406,121 @@ class TestValidationParity:
             TypeAdapter(int).validate_python("null")
         assert [error["type"] for error in plain.value.errors()] == ["int_parsing"]
         assert _sdk_outcome({"limit": "null"}) == ("error", [(("limit",), "int_type")])
+
+
+# ── optional text parameters are literal on every SDK (#1833) ────────────
+
+
+def _optional_text_parameters() -> dict[tuple[str, str], object]:
+    """Every live ``str | None`` parameter → the metadata that parses it."""
+    from memtomem_stm import server
+
+    metas = {name: entry.meta for name, entry in server._OBSERVABILITY_ACTIONS.items()}
+    for name in server._STM_UTILITY_TOOL_NAMES:
+        if (tool := server.mcp._tool_manager._tools.get(name)) is not None:
+            metas[name] = tool.fn_metadata
+    return {
+        (name, param): meta
+        for name, meta in metas.items()
+        for param, info in meta.arg_model.model_fields.items()
+        if info.annotation == (str | None)
+    }
+
+
+class _RefusesMetadata:
+    """A registered tool whose ``fn_metadata`` can be read but not assigned."""
+
+    def __init__(self, meta: object) -> None:
+        object.__setattr__(self, "fn_metadata", meta)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise ValueError(f"{name} is not a field")
+
+
+class TestOptionalTextIsLiteral:
+    def test_every_optional_text_parameter_keeps_the_string(self):
+        found = _optional_text_parameters()
+        assert set(found) >= {
+            ("proxy_cache_clear", "server"),
+            ("proxy_cache_clear", "tool"),
+            ("surfacing_stats", "tool"),
+            ("surfacing_stats", "since"),
+            ("compression_stats", "tool"),
+            ("progressive_stats", "tool"),
+            ("tuning_recommendations", "tool"),
+            ("stm_proxy_describe_tool", "generation"),
+            ("stm_surfacing_feedback", "rating"),
+            ("stm_surfacing_feedback", "memory_id"),
+            ("stm_compression_feedback", "trace_id"),
+        }
+        changed = {
+            (key, text): parsed
+            for key, meta in found.items()
+            for text in ("null", "[1]", "{}")
+            if (parsed := meta.pre_parse_json({key[1]: text})[key[1]]) != text
+        }
+        assert changed == {}
+
+    def test_json_in_a_parameter_that_is_not_text_is_still_decoded(self):
+        from memtomem_stm import server
+
+        meta = server.mcp._tool_manager._tools["stm_surfacing_feedback"].fn_metadata
+        assert meta.pre_parse_json({"ratings": "[]", "rating": "[]"}) == {
+            "ratings": [],
+            "rating": "[]",
+        }
+
+    def test_a_tool_that_refuses_the_swap_is_named_and_the_rest_are_swapped(self, caplog):
+        from memtomem_stm import server
+
+        def tool() -> SimpleNamespace:
+            return SimpleNamespace(fn_metadata=func_metadata(stm_parity_probe, skip_names=["ctx"]))
+
+        first, last = tool(), tool()
+        fake = MagicMock()
+        fake._tool_manager._tools = {
+            "stm_proxy_describe_tool": first,
+            "stm_surfacing_feedback": _RefusesMetadata(tool().fn_metadata),
+            "stm_compression_feedback": last,
+        }
+
+        with caplog.at_level(logging.WARNING, logger=server.logger.name):
+            assert server._keep_text_literal(fake) is False
+
+        (record,) = caplog.records
+        assert "stm_surfacing_feedback" in record.getMessage()
+        for swapped in (first, last):
+            # The type too: on mcp 2.4 the metadata that was never swapped
+            # gives the same answer.
+            assert isinstance(swapped.fn_metadata, server._LiteralTextMetadata)
+            assert swapped.fn_metadata.pre_parse_json({"tool": "null"}) == {"tool": "null"}
+
+    @pytest.mark.parametrize(
+        "fake",
+        [SimpleNamespace(), SimpleNamespace(_tool_manager=SimpleNamespace(_tools=()))],
+        ids=["registry-gone", "registry-not-a-mapping"],
+    )
+    def test_a_changed_registry_is_a_warning_not_a_crash(self, fake, caplog):
+        from memtomem_stm import server
+
+        with caplog.at_level(logging.WARNING, logger=server.logger.name):
+            assert server._keep_text_literal(fake) is False
+        assert caplog.records
+
+    def test_only_optional_text_is_matched(self):
+        """A pair holding text and ``None`` has the same type arguments."""
+        from memtomem_stm import server
+
+        def fn(
+            text: str | None = None,
+            pair: tuple[str, None] | None = None,
+            bare_pair: tuple[str, None] = ("", None),
+            number: int | None = None,
+            plain: str = "",
+        ) -> str:
+            return ""
+
+        assert server._optional_text_fields(func_metadata(fn)) == ["text"]
 
 
 # ── advertised cost ──────────────────────────────────────────────────────
@@ -439,6 +585,8 @@ async def _call_through_client(
     server.tool()(stm_admin)
     if forbid_unknown:
         assert server_module._forbid_unknown_admin_arguments(server) is True
+    # The order the module registers in: this must not undo the guard above.
+    assert server_module._keep_text_literal(server) is True
 
     from unittest.mock import patch
 
@@ -491,6 +639,13 @@ class TestThroughTheClient:
         )
         assert not result.is_error
         assert spy.await_args.kwargs["server"] == "gh"
+
+    async def test_the_string_null_reaches_the_action(self):
+        (result, _schema), spy = await _call_through_client(
+            {"action": "proxy_cache_clear", "params": {"tool": "null"}}
+        )
+        assert not result.is_error
+        assert spy.await_args.kwargs["tool"] == "null"
 
 
 # ── the tuning window ────────────────────────────────────────────────────

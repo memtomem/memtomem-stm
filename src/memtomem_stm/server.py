@@ -1023,6 +1023,40 @@ def _should_advertise_obs_tools() -> bool:
     ).strip().lower() not in ("false", "0", "no")
 
 
+class _LiteralTextMetadata(FuncMetadata):
+    """The SDK's metadata, with a string sent to a ``str | None`` parameter kept.
+
+    Before 2.4, mcp decodes such a string as JSON: ``"null"`` became ``None``,
+    so ``proxy_cache_clear`` with ``tool="null"`` cleared the whole response
+    cache and the surfacing cache (#1833).
+    mcp 2.4 leaves it as text, which makes this override a no-op there; delete
+    it when the ``mcp`` floor reaches 2.4.
+    """
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        parsed = super().pre_parse_json(data)
+        for name in _optional_text_fields(self):
+            if isinstance(data.get(name), str):
+                parsed[name] = data[name]
+        return parsed
+
+
+def _optional_text_fields(meta: FuncMetadata) -> list[str]:
+    """Names of the parameters annotated exactly ``str | None``."""
+    return [
+        name
+        for name, info in meta.arg_model.model_fields.items()
+        if info.annotation == (str | None)
+    ]
+
+
+def _literal_text(meta: FuncMetadata) -> FuncMetadata:
+    """*meta* as a ``_LiteralTextMetadata``, or itself when no parameter needs it."""
+    if not _optional_text_fields(meta):
+        return meta
+    return _LiteralTextMetadata(**{name: getattr(meta, name) for name in FuncMetadata.model_fields})
+
+
 @dataclass(frozen=True)
 class _ObsAction:
     """One ``stm_admin`` action: the function and the SDK's argument model for it."""
@@ -1044,17 +1078,16 @@ def _obs_action(fn):
     advertised only as that. The functions stay importable and directly callable.
 
     The argument model comes from the SDK's own ``func_metadata`` — the same
-    validation the individual tools had — so a dispatched call coerces exactly
-    as an individually registered MCP tool would on the installed SDK
-    (JSON-string pre-parse, pydantic coercion). A per-parameter
-    ``TypeAdapter`` differs wherever the SDK pre-parses, and where it does
-    depends on the SDK: mcp 2.3 turns ``"null"`` for a ``str | None``
-    parameter into ``None``, so ``tool="null"`` applies no filter, while
-    mcp 2.4 leaves such a parameter as text, so the same call filters on the
-    literal name "null".
+    validation the individual tools had — so a dispatched call coerces as an
+    individually registered MCP tool would on the installed SDK (JSON-string
+    pre-parse, pydantic coercion), where a per-parameter ``TypeAdapter`` would
+    differ wherever the SDK pre-parses. ``_literal_text`` makes the one
+    exception: a string sent to a ``str | None`` parameter stays that string
+    on every SDK, so ``tool="null"`` filters on the name "null".
     """
     name = fn.__name__.removeprefix("stm_")
-    _OBSERVABILITY_ACTIONS[name] = _ObsAction(fn=fn, meta=func_metadata(fn, skip_names=["ctx"]))
+    meta = _literal_text(func_metadata(fn, skip_names=["ctx"]))
+    _OBSERVABILITY_ACTIONS[name] = _ObsAction(fn=fn, meta=meta)
     return fn
 
 
@@ -3293,6 +3326,45 @@ def _forbid_unknown_admin_arguments(server: MCPServer) -> bool:
 if _should_advertise_obs_tools():
     mcp.tool()(stm_admin)
     _forbid_unknown_admin_arguments(mcp)
+
+
+def _keep_text_literal(server: MCPServer) -> bool:
+    """Give STM's own registered tools the ``str | None`` rule of the actions.
+
+    Swaps the metadata of each utility tool that has such a parameter; see
+    ``_LiteralTextMetadata``. Proxied tools are not STM's to interpret and are
+    left alone. Runs at import, so a refused swap must not raise: that tool
+    keeps the installed SDK's parsing, a warning names it, and the rest are
+    still swapped. Returns whether every swap worked.
+    """
+    try:
+        tools = server._tool_manager._tools
+    except AttributeError:
+        logger.warning(
+            "Cannot keep text arguments literal — MCPServer internal API changed. "
+            "STM's own tools parse them as the installed MCP SDK does."
+        )
+        return False
+    complete = True
+    for name in _STM_UTILITY_TOOL_NAMES:
+        try:
+            tool = tools.get(name)
+            if tool is None:
+                continue
+            literal = _literal_text(tool.fn_metadata)
+            if literal is not tool.fn_metadata:
+                tool.fn_metadata = literal
+        except (AttributeError, TypeError, ValueError):
+            complete = False
+            logger.warning(
+                "Cannot keep text arguments of %s literal — MCPServer internal API "
+                "changed. It parses them as the installed MCP SDK does.",
+                name,
+            )
+    return complete
+
+
+_keep_text_literal(mcp)
 
 
 _ALWAYS_LOAD_META_KEY = "anthropic/alwaysLoad"
