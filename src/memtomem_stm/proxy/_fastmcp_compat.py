@@ -2,9 +2,9 @@
 
 The SDK's ``MCPServer`` (``FastMCP`` before mcp 2.0 — hence this module's
 name) infers tool parameter schemas from the handler's function signature.
-Proxy handlers use **kwargs, which produces an incorrect schema (single
-"kwargs" param). This module overrides both the schema AND the validation
-model so that:
+A proxy handler takes everything the client sent as one dict parameter,
+``proxied_arguments``, which produces an incorrect schema (that single
+param). This module overrides both the schema AND the validation model so that:
   - Claude sees the upstream tool's actual parameter names
   - SDK validation passes any arguments through to the handler
   - Tool annotations (read_only_hint, destructive_hint) are preserved
@@ -116,7 +116,12 @@ def to_call_tool_result(result: str | list | CallToolResult) -> CallToolResult:
 
 
 class _ProxyPassthroughArgs(ArgModelBase):
-    """Pydantic model that accepts and forwards any fields."""
+    """Pydantic model that accepts any fields and forwards them as one dict.
+
+    The SDK calls the handler with this dump as keyword arguments. The client's
+    fields go one level down, under the handler's one parameter: mcp 2.4 warns
+    about a handler that takes ``**kwargs`` and 3.0 is to refuse it (#1832).
+    """
 
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
@@ -124,7 +129,7 @@ class _ProxyPassthroughArgs(ArgModelBase):
         result = super().model_dump_one_level()
         if self.__pydantic_extra__:
             result.update(self.__pydantic_extra__)
-        return result
+        return {"proxied_arguments": result}
 
 
 class _ProxyFuncMetadata(FuncMetadata):
@@ -180,6 +185,11 @@ def register_proxy_tool(
     info: Any,  # ProxyToolInfo
 ) -> bool:
     """Register a proxy tool with the upstream's schema, annotations and display metadata.
+
+    *handler* takes one parameter, ``proxied_arguments``: a dict of everything
+    the client sent. The name is one an upstream tool is unlikely to use: if an
+    SDK refuses the ``fn_metadata`` override below, the signature-derived model
+    stays, and a client argument of that name would be taken for the dict.
 
     Returns whether this call took ownership of the name; the caller removes
     exactly the names that returned True at teardown (#891). False when
