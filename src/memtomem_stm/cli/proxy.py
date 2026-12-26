@@ -77,6 +77,7 @@ from memtomem_stm.cli.host_runtime import (
 )
 from memtomem_stm.mms.claude_config import (
     CLAUDE_CONFIG_UNKNOWN_REASONS,
+    ClaudeConfigRead,
     ClaudeConfigUnknown,
     claude_config_candidates,
     claude_global_config,
@@ -6278,11 +6279,15 @@ def _stm_identity_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
 _EJECT_TARGETS_HELP = "claude-user | claude-project[:PATH] | mcp-json[:PATH] | claude-desktop"
 
 
-def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
+def _discovered_sources(
+    cwd: Path, claude_read: ClaudeConfigRead | None = None
+) -> list[_DiscoveredSource]:
     """The server table of each known MCP-client config, in discovery order.
 
     Prints nothing. A config that is missing or cannot be read has
-    no table here; the two are not told apart.
+    no table here; the two are not told apart. A caller that has checked its own
+    read of Claude Code's global config passes it as *claude_read*: a second
+    read could fail where the first did not (#1896).
     """
     sources: list[_DiscoveredSource] = []
 
@@ -6304,7 +6309,8 @@ def _discovered_sources(cwd: Path) -> list[_DiscoveredSource]:
     #    user scope, plus the ``projects`` slot Claude Code uses for cwd. A
     #    file STM cannot place is skipped, never guessed (#1271); callers say
     #    so through ``_echo_claude_config_gap``.
-    claude_read = read_claude_global_config()
+    if claude_read is None:
+        claude_read = read_claude_global_config()
     cc = claude_read.data
     claude_json = claude_read.path
     if cc and claude_json is not None:
@@ -7829,9 +7835,11 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
         replaceable = _codex_restore_plan(snapshot).command is not None
         return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
     kinds = {"mcp-json"}
+    claude_read = None
     if client == "claude":
         kinds |= _CLAUDE_GLOBAL_CONFIG_KINDS
-        if read_claude_global_config().unread is not None:
+        claude_read = read_claude_global_config()
+        if claude_read.unread is not None:
             return []
     replace_with = {"mcp-json": "json", "claude-user": "claude"}
     # The discovery label for that slot, "Claude Code (project)", reads as .mcp.json.
@@ -7842,7 +7850,7 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
             source.servers[name],
             replace_with.get(source.spec.kind),
         )
-        for source in _discovered_sources(cwd)
+        for source in _discovered_sources(cwd, claude_read)
         if source.spec.kind in kinds and name in source.servers
     ]
 
