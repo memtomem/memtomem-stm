@@ -83,10 +83,11 @@ changes inline only. See the deprecation policy in
   Code's local scope in a linked worktree or a submodule, where STM cannot tell
   which project entry is used. **Behavior change**: a `.mcp.json`, or an
   `mcpServers`, `projects` or project entry, that is there but is not a JSON
-  object now leaves the originals in place, and the note names it. Where the
-  project entry is not known, every project that has a `memtomem-stm` entry must
-  pass the check; one that is right for another checkout can stop the prune, and
-  `mms prune` removes the originals then (issue #1905).
+  object now leaves the originals in place, and the note says which scope could
+  not be read. Where the project entry is not known, every project that has a
+  `memtomem-stm` entry must pass the check; one that is right for another
+  checkout can stop the prune, and `mms prune` removes the originals then
+  (issue #1905).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:

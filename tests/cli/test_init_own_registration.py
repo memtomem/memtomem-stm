@@ -25,6 +25,7 @@ from click.testing import CliRunner, Result
 
 from memtomem_stm.cli import proxy as proxy_mod
 from memtomem_stm.cli.proxy import cli
+from memtomem_stm.mms import import_hosts
 from memtomem_stm.mms.claude_config import claude_project_key
 
 from helpers import DECODER_EXHAUSTED_MARKER, exhaust_decoder_on, set_home
@@ -512,6 +513,16 @@ def test_without_a_project_key_every_project_must_pass(hosts, monkeypatch, proje
     assert result.exit_code == 0, result.output
     assert hosts.names("desktop") == ({} if pruned else {"other": "other-server"})
     assert ("may not be STM" in result.stderr) is not pruned
+    # The note names the projects that failed, and only those.
+    failed = [
+        path
+        for path, slot in (projects or {}).items()
+        if slot is None or slot == entries["foreign"]
+    ] + (["/repo"] if projects == {"/repo": {"mcpServers": []}} else [])
+    notes = [line for line in result.stderr.splitlines() if "only a problem if used here" in line]
+    assert len(notes) == bool(failed)
+    for path in projects or {}:
+        assert (f"(local scope of {path})" in result.stderr) is (path in failed)
 
 
 def test_another_project_with_another_config_is_not_to_be_edited_blindly(hosts, monkeypatch):
@@ -527,6 +538,7 @@ def test_another_project_with_another_config_is_not_to_be_edited_blindly(hosts, 
     line = next(line for line in result.stderr.splitlines() if "local scope of" in line)
     assert "\x1b" not in result.stderr
     assert "/re" in line and "po)" in line
+    assert "looked at every project" in line
     assert "Only if it is used here, set " in line
     assert "--replace-registration" not in line
 
@@ -618,18 +630,19 @@ def test_a_kept_entry_is_checked_in_one_read_of_mcp_json(hosts, monkeypatch, stm
     hosts.put("project", NAME, _stm(hosts.config) if stm else FOREIGN)
     hosts.put("desktop", "other", OTHER)
     kept_entries = proxy_mod._kept_entries
-    read_json = proxy_mod._read_json_or_gap
+    read_text = import_hosts.read_regular_text
     reads: list[Path] = []
 
     def read_then_break(path: Path) -> Any:
-        reads.append(path)
-        got = read_json(path)
-        path.write_text("{broken", encoding="utf-8")
+        got = read_text(path)
+        if path == hosts.mcp_json:
+            reads.append(path)
+            path.write_text("{broken", encoding="utf-8")
         return got
 
     def check(cwd: Path) -> Any:
         with monkeypatch.context() as patch:
-            patch.setattr(proxy_mod, "_read_json_or_gap", read_then_break)
+            patch.setattr(import_hosts, "read_regular_text", read_then_break)
             entries = kept_entries(cwd)
         hosts.mcp_json.write_text("{}", encoding="utf-8")
         return entries

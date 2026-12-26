@@ -8002,6 +8002,10 @@ def _reads_proxy_config(raw: object, config_path: Path, *, ambient: bool = True)
         return False
 
 
+# Discovery has said that project servers were not read; this check looked at them.
+_EVERY_PROJECT_CHECKED = "STM cannot tell which project entry Claude Code uses here, so this check looked at every project"
+
+
 def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) -> None:
     """Say why nothing was pruned beside these kept entries, and how to go on (#1886)."""
     click.echo(
@@ -8044,8 +8048,8 @@ def _echo_kept_with_other_config(unproven: list[_KeptEntry], config_path: Path) 
             edit = f"run {command}, or {edit}"
         if entry.other_project:
             edit = (
-                "STM cannot tell whether Claude Code uses this project's entry here, and it may "
-                f"be right for that project. Only if it is used here, {edit}"
+                f"{_EVERY_PROJECT_CHECKED}. This one may be right for its own checkout. "
+                f"Only if it is used here, {edit}"
             )
         click.echo(f"  {_disp(entry.where)}: {edit}", err=True)
     look = _shell_join(["mms", "prune", "--all", "--config", str(config_path), "--dry-run"])
@@ -8063,10 +8067,18 @@ def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bo
     kept_alias = kept == _REGISTRATION_ALIAS
     if kept_alias or not _kept_entry_is_stm(entries):
         reason = f"the server named '{kept}' may not be STM"
-        unread = [_disp(entry.where) for entry in entries if entry.raw is None]
+        failed = [entry for entry in entries if not _holds_stm(entry.raw)]
+        unread = [_disp(e.where) for e in failed if e.raw is None and not e.other_project]
         if unread:
             reason += f" (what is under that name could not be read in {', '.join(unread)})"
         _echo_originals_left(reason, config_path, look_first=not kept_alias)
+        others = [_disp(entry.where) for entry in failed if entry.other_project]
+        if others:
+            click.echo(
+                f"  {_EVERY_PROJECT_CHECKED}. Not recognized as STM, and only a problem if used "
+                f"here: {', '.join(others)}",
+                err=True,
+            )
         return False
     unproven = [entry for entry in entries if not _reads_proxy_config(entry.raw, config_path)]
     if unproven:
