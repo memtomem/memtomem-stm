@@ -25,7 +25,7 @@ import click
 
 from memtomem_stm.cli._display import _disp
 from memtomem_stm.mms import state
-from memtomem_stm.utils.json_out import dumps as _json_dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -135,10 +135,9 @@ def _exit_with_failure_document(
     action = ctx.command.name if ctx and ctx.command.name else fallback_action
     click.echo(f"Error: {_disp(message if shown is None else shown)}", err=True)
     click.echo(
-        _json_dumps(
+        _stdout_json(
             {"action": action, "ok": False, "error": code, "message": message, **fields},
             indent=2,
-            ensure_ascii=False,
         )
     )
     sys.exit(1)

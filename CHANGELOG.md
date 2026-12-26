@@ -127,6 +127,21 @@ changes inline only. See the deprecation policy in
   as `null` for it, where it printed `Infinity`, which is not JSON. The
   `stm_admin` report also names a fractional window as given: `0.5` was shown
   as `0h window` (#1894, issue #1862).
+- A `--json` document is written with ASCII characters only on a stdout that
+  is not UTF-8. Most commands wrote it with names readable whatever stdout
+  was, so on one that could not encode a server or tool name such as `문서` (a
+  redirect on Windows is often cp1252) the write raised `UnicodeEncodeError`:
+  exit 1 and no document, also from `mms add --json` after it had saved the
+  change. Under a lossy handler (`PYTHONIOENCODING=cp1252:replace`) the name
+  came out as `??`. **Behavior change**: on a stdout whose encoding is not
+  UTF-8, the non-ASCII characters of a `--json` document are `\uXXXX` escapes,
+  and it parses to the same value. That includes text the encoding could
+  carry, such as Korean on a cp949 redirect, which was written as it is
+  before. On a UTF-8 stdout the bytes are unchanged; `PYTHONUTF8=1` makes
+  stdout UTF-8 unless `PYTHONIOENCODING` names another encoding. Text output
+  is not part of this: `mms list` and `mms stats` without `--json` can still
+  fail, or lose characters, on a stdout that cannot encode a name, which is
+  issue #1901 (#1902, issue #1872).
 
 ## [0.8.5] — 2026-12-25
 

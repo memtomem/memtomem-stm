@@ -142,7 +142,7 @@ def replay_command(
         atomic_write_text(target / "summary.md", summary, mode=0o600)
 
     if as_json:
-        click.echo(report.to_json(), nl=False)
+        click.echo(report.to_stdout_json(), nl=False)
     else:
         click.echo(summary, nl=False)
     if report.data["status"] == "invalid":
@@ -555,7 +555,7 @@ def feedback_command(
             "log": str(telemetry_path),
         }
         if as_json:
-            click.echo(json_out.dumps(result, sort_keys=True, ensure_ascii=False))
+            click.echo(json_out.dumps_for_stdout(result, sort_keys=True))
             return
         click.echo(f"Labelled selection {_disp(resolved_id)}")
         for field in ("user_corrected", "operator_override"):
@@ -673,7 +673,7 @@ def _feedback_failure(
         text_message = text_message.format(**{k: _disp(str(v)) for k, v in values.items()})
     if as_json:
         click.echo(
-            json_out.dumps(
+            json_out.dumps_for_stdout(
                 {
                     "action": "selection-feedback",
                     "ok": False,
@@ -682,7 +682,6 @@ def _feedback_failure(
                     **(extra or {}),
                 },
                 sort_keys=True,
-                ensure_ascii=False,
             )
         )
         raise click.exceptions.Exit(exit_code)

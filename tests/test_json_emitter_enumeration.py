@@ -240,3 +240,85 @@ def test_every_allowlist_entry_states_a_reason(path: str) -> None:
     — it would let the next site in on the strength of a number alone."""
     _, reason = ALLOWLIST[path]
     assert len(reason) > 40, path
+
+
+# path relative to src/memtomem_stm → (count, why it is not a stdout document)
+ECHOED_IN_PLACE: dict[str, tuple[int, str]] = {
+    "cli/proxy.py": (
+        1,
+        "``mms gateway mode`` prints a JSON preview of the fields ``--apply`` "
+        "would write, followed by sentences. It has no ``--json``: the output "
+        "is a text report, and those are not written in ASCII (#1872).",
+    ),
+}
+
+
+def _readable_dumps_in_echo(tree: ast.Module) -> list[int]:
+    """Lines of ``click.echo(...)`` calls holding a ``dumps`` call, stdlib or
+    routed, that passes ``ensure_ascii=False``.
+
+    A tripwire for one spelling, not an inventory. A document serialized in
+    one statement and echoed in another is not seen, and neither is one
+    serialized in another module: that is how ``mms selection replay --json``
+    was missed, which echoed ``SelectionEvaluationReport.to_json()``.
+    """
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "echo"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "click"
+        ):
+            continue
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            name = sub.func.attr if isinstance(sub.func, ast.Attribute) else None
+            if isinstance(sub.func, ast.Name):
+                name = sub.func.id
+            if name is None or "dumps" not in name:
+                continue
+            if any(
+                kw.arg == "ensure_ascii"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in sub.keywords
+            ):
+                lines.append(node.lineno)
+    return sorted(lines)
+
+
+def test_the_echo_tripwire_sees_the_spellings_in_use() -> None:
+    src = (
+        "import click, json\n"  # 1
+        "from memtomem_stm.utils import json_out\n"  # 2
+        "from memtomem_stm.utils.json_out import dumps as _json_dumps\n"  # 3
+        "from memtomem_stm.utils.json_out import dumps_for_stdout as _stdout_json\n"  # 4
+        "click.echo(_json_dumps({}, indent=2, ensure_ascii=False))\n"  # 5  <- seen
+        "click.echo(json_out.dumps({}, ensure_ascii=False))\n"  # 6  <- seen
+        "click.echo(json.dumps({}, ensure_ascii=False))\n"  # 7  <- seen
+        "click.echo(_stdout_json({}, indent=2))\n"  # 8  <- the stdout serializer
+        "click.echo(json.dumps({}))\n"  # 9  <- ASCII by default
+        "text = _json_dumps({}, ensure_ascii=False)\n"  # 10 <- not in an echo
+        "click.echo(text)\n"  # 11 <- not seen: this is the limit
+    )
+    assert _readable_dumps_in_echo(ast.parse(src)) == [5, 6, 7]
+
+
+def test_no_echo_serializes_a_readable_document_in_place() -> None:
+    """A ``--json`` document goes to a stdout that may not be UTF-8, where
+    readable JSON raises ``UnicodeEncodeError`` or is rewritten by a lossy
+    error handler (#1872). ``utils.json_out.dumps_for_stdout`` picks the form
+    from stdout; a ``dumps(..., ensure_ascii=False)`` written straight into
+    ``click.echo`` does not."""
+    found = {
+        path.relative_to(SRC).as_posix(): lines
+        for path in sorted(SRC.rglob("*.py"))
+        if (lines := _readable_dumps_in_echo(ast.parse(path.read_text(encoding="utf-8"))))
+    }
+    counts = {path: len(lines) for path, lines in found.items()}
+    assert counts == {path: count for path, (count, _) in ECHOED_IN_PLACE.items()}, (
+        f"readable JSON echoed in place, use dumps_for_stdout: {found}"
+    )

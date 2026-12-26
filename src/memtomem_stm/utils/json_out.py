@@ -10,6 +10,8 @@ The boundary policy has three distinct shapes (#761, #783):
 
 - :func:`dumps` for an emitter — a value we are *serializing now*, where the
   escape belongs in the emitted text and a consumer decodes it back.
+  :func:`dumps_for_stdout` is the same for a ``--json`` document echoed to
+  stdout, whose encoding the caller's environment chose (#1872).
 - :func:`escape_lone_surrogates` / :func:`scrub_lone_surrogates` for an
   *ingest* point — content arriving from an upstream server, the daemon wire
   or Core, where the surrogate is escaped once on the way in so that every
@@ -23,9 +25,11 @@ The boundary policy has three distinct shapes (#761, #783):
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import re
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -97,6 +101,52 @@ def dumps(payload: Any, **kwargs: Any) -> str:
     matches nothing and the dumped text is returned unchanged.
     """
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", json.dumps(payload, **kwargs))
+
+
+def stdout_is_utf8() -> bool:
+    """Whether ``sys.stdout`` reports a UTF-8 encoding, under any of its names.
+
+    ``False`` for a missing stdout, a stream with no string ``encoding`` and a
+    name Python does not know: no answer is treated as "not UTF-8".
+    """
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not isinstance(encoding, str):
+        return False
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except (LookupError, ValueError):
+        return False
+
+
+def dumps_for_stdout(
+    payload: Any, *, indent: int | None = None, sort_keys: bool = False, allow_nan: bool = True
+) -> str:
+    """:func:`dumps` for a document ``click.echo`` writes to stdout (#1872).
+
+    Readable (``ensure_ascii=False``) when stdout is UTF-8, ASCII otherwise.
+    Stdout is not ours to choose: redirected on Windows it can be cp1252, where
+    a name such as ``문서`` raises ``UnicodeEncodeError`` at the write, after a
+    mutating command has already saved its change. Under a lossy error handler
+    (``PYTHONIOENCODING=cp1252:replace``) nothing raises and the name comes out
+    as ``??``. The ASCII form parses to the same value on both.
+
+    The test is the encoding's name, not a trial encode. UTF-8 takes every
+    character but a lone surrogate, which :func:`dumps` escapes; whether some
+    other encoding takes a given document depends on more than an encode that
+    does not raise (``shift_jis`` writes ``¥`` as a backslash). So text such an
+    encoding could carry, Korean on cp949, is escaped as well.
+
+    Only the formatting arguments the emitters pass are accepted. With
+    ``**kwargs`` a caller could pass ``ensure_ascii`` back in, or a separator
+    that is not ASCII.
+    """
+    return dumps(
+        payload,
+        indent=indent,
+        sort_keys=sort_keys,
+        allow_nan=allow_nan,
+        ensure_ascii=not stdout_is_utf8(),
+    )
 
 
 def first_nonfinite_path(value: object) -> tuple[str | int, ...] | None:

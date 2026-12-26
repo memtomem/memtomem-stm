@@ -14,7 +14,7 @@ import click
 from memtomem_stm.cli._display import _disp
 from memtomem_stm.proxy.config import ProxyConfig
 from memtomem_stm.proxy.metrics_store import _cache_cell, _finite, _rollup_coverage
-from memtomem_stm.utils.json_out import dumps
+from memtomem_stm.utils.json_out import dumps_for_stdout
 from memtomem_stm.utils.redact import exception_summary
 
 
@@ -156,7 +156,7 @@ def show_week(
     report = weekly_report(cfg, tool, source, datetime.now(UTC).date())
     report.update(config_status=status, tool_filter=tool, source_filter=source)
     if as_json:
-        click.echo(dumps(report, ensure_ascii=False, indent=2))
+        click.echo(dumps_for_stdout(report, indent=2))
         return
     click.echo(f"Recorded activity, {report['start_utc']} through {report['through_utc']} (UTC)")
     if status == "invalid":
