@@ -59,7 +59,7 @@ class TestHelperReexports:
         path = tmp_path / "deep.json"
         path.write_text("[]", encoding="utf-8")
 
-        def too_deep(_text):
+        def too_deep(_text, **_kwargs):
             raise RecursionError("decoder recursion limit")
 
         monkeypatch.setattr(ih.json, "loads", too_deep)
