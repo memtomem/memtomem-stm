@@ -82,6 +82,9 @@ from memtomem_stm.mms.claude_config import (
 )
 from memtomem_stm.mms.import_hosts import (
     _DANGEROUS_ENV_KEYS,
+    _PYTHON_COMMAND_RE,
+    _STM_COMMAND_NAMES,
+    _STM_MODULES,
     _desktop_config_path,
     _is_self_reference,
     _mcp_servers,
@@ -6393,6 +6396,10 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
             entry = _normalize_client_entry(raw)
             if entry is None or _is_self_reference(entry):
                 continue
+            # The launchers that rule does not know, such as ``mms.exe``:
+            # imported, STM would start itself as its own upstream (#1895).
+            if _holds_stm(entry):
+                continue
             if spec.kind == "cursor-project" and entry.get("transport") == "stdio":
                 # Cursor launches project-scoped stdio servers from the
                 # checkout that owns ``.cursor/mcp.json``. Once imported, STM
@@ -7681,18 +7688,36 @@ def _handle_source_prune(
 
 
 def _holds_stm(raw: object) -> bool:
-    """Whether a host entry starts STM, as far as discovery can tell.
+    """Whether a host entry's command line is one that starts STM's server (#1895).
 
-    The launcher this process registers counts too: discovery does not know it
-    when the interpreter's file name is not a ``python*`` one.
+    Not :func:`_is_self_reference`: that one keeps entries out of an import, so
+    it also matches LTM and a name among another command's arguments. Here a
+    wrong yes removes the originals with STM registered nowhere, so the whole
+    line must be one STM is known to be started with. Whether it can run is not
+    checked.
     """
-    from memtomem_stm.utils.exec_env import safe_module_argv
-
-    entry = _normalize_client_entry(raw) if isinstance(raw, dict) else None
-    if entry is None:
+    # Claude Code starts no process for an entry whose ``type`` is null.
+    if not isinstance(raw, dict) or raw.get("type", "stdio") != "stdio":
         return False
-    own = [os.path.abspath(sys.executable), *safe_module_argv("memtomem_stm")[1:]]
-    return _is_self_reference(entry) or [entry.get("command"), *entry.get("args", [])] == own
+    entry = _normalize_client_entry(raw)
+    if entry is None or "command" not in entry:
+        return False
+    command, args = entry["command"], entry.get("args", [])
+    name = Path(command).name.lower()
+    if not args:  # a console script serves when it is given no subcommand
+        return name.removesuffix(".exe") in _STM_COMMAND_NAMES
+    # A registration writes this process's interpreter, whatever its file name.
+    if _PYTHON_COMMAND_RE.fullmatch(name) or command == os.path.abspath(sys.executable):
+        # No other option: some make Python exit before it runs the module.
+        module_args = args[1:] if args[0] == "-P" else args
+        return len(module_args) == 2 and module_args[0] == "-m" and module_args[1] in _STM_MODULES
+    # What ``register`` wrote in a project before 0.1.40. A directory that starts
+    # with ``-`` is an option to uv, which then stops.
+    return (
+        len(args) == 4
+        and not args[2].startswith("-")
+        and [command, *args] == hook_launcher(args[2])
+    )
 
 
 # The variable that carries the whole ``proxy`` block as one JSON payload.

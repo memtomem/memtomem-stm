@@ -101,6 +101,23 @@ changes inline only. See the deprecation policy in
   `MCPDeprecationWarning` per proxied tool to its stderr. The handler it
   registers took `**kwargs`, which mcp 3.0 is to refuse; it now takes the
   client's arguments as one dict (#1832).
+- `mms init --prune-originals` no longer removes the imported originals beside a
+  kept `memtomem-stm` entry, in Claude Code or `.mcp.json`, that starts something
+  other than STM's server: an LTM server such as `memtomem-server`, another
+  command with `mms` among its arguments, `mms` with a subcommand, or an entry
+  whose `type` is not `stdio`. **Behavior change**: such an entry counted as STM.
+  Now only STM's own launchers do, with their whole command line; see
+  [`register`](docs/cli.md#register). `mms.exe`, `memtomem-stm.exe` and
+  `memtomem-stm-proxy.exe` are newly among them, so the originals beside one can
+  be pruned. A wrapper such as `uvx memtomem-stm` no longer is, so they stay and
+  a note is printed (#1895).
+- `init` and `add --import` no longer offer STM's own registration for import
+  when it starts `mms.exe`, `memtomem-stm.exe` or `memtomem-stm-proxy.exe`, or
+  runs STM with the interpreter `mms` itself runs on under a file name that is
+  not `python*`. Imported, STM started itself as its own upstream.
+  **Behavior change**: `prune` no longer removes such a registration from a
+  client either. One that is already in the proxy config stays there; take it out
+  with `mms remove` (#1895).
 
 ## [0.8.5] — 2026-12-25
 
