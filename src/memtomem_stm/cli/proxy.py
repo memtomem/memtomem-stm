@@ -10860,9 +10860,10 @@ def prune(
             )
             click.echo(
                 "  These names are either not STM upstreams, not in any source "
-                "client, registered there as a different server (command, "
-                "arguments, URL, `env`, `headers` or checkout), or an entry for "
-                "STM or its LTM server, which is not pruned.",
+                "client, registered there as a different server (transport, "
+                "command, arguments, URL, `env`, `headers` or checkout), "
+                "registered with a part of that which cannot be read, or an "
+                "entry for STM or its LTM server, which is not pruned.",
                 err=True,
             )
             if as_json:

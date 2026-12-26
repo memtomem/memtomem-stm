@@ -1468,6 +1468,10 @@ def test_add_import_leaves_out_ltm_by_its_exe_launcher(hosts):
     result = _run(hosts, "add", "--import", "--all")
     assert result.exit_code == 0, result.output
     assert _upstreams(hosts) == {"other": "other-server"}
+    # Imported before, and selected again by the same script.
+    _save_upstreams(hosts, ltm=LTM_EXE, other=OTHER)
+    assert _run(hosts, "add", "--import", "--select", "other").exit_code == 0
+    assert _run(hosts, "add", "--import", "--select", "ltm").exit_code == 1
 
 
 def test_prune_leaves_an_imported_ltm_original(hosts):

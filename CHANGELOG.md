@@ -159,7 +159,8 @@ changes inline only. See the deprecation policy in
   as a whole argument. Only the names without `.exe`, and STM's own launchers
   with no arguments, were left out. **Behavior change**: such an entry is now
   treated like a plain `memtomem-server` everywhere this discovery is used.
-  `add --import --select` and `prune` do not find it by name, and `prune` no
+  `add --import --select` and `prune` do not find it by name, so a script that
+  selects one imported before now exits 1 instead of skipping it, and `prune` no
   longer removes the original of one imported before; `mms remove` takes that one
   out of the proxy config. Another server under the same name in a later client
   config is offered in its place, so `--select NAME --prune` can import that one
