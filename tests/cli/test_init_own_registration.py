@@ -543,6 +543,51 @@ def test_another_project_with_another_config_is_not_to_be_edited_blindly(hosts, 
     assert "--replace-registration" not in line
 
 
+def test_the_note_tells_an_unreadable_project_from_another_server(hosts, monkeypatch):
+    _kept_in_user_scope(hosts)
+    _linked_worktree(hosts)
+    _found_by_claude(monkeypatch)
+    _set_claude(hosts, projects={"/bad": None, "/repo": _project(FOREIGN)})
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert "(local scope of /bad) (could not be read)" in result.stderr
+    assert "(local scope of /repo)" in result.stderr
+    assert "(local scope of /repo) (could not be read)" not in result.stderr
+
+
+def test_an_entry_moved_to_mcp_json_during_the_check_is_seen(hosts, monkeypatch):
+    """Claude Code's config is read first, so a move out of it is seen twice, not missed."""
+    _kept_in_user_scope(hosts)
+    hosts.put("local", NAME, FOREIGN)
+    kept_entries = proxy_mod._kept_entries
+    read_text = import_hosts.read_regular_text
+    read_config = proxy_mod.read_claude_global_config
+    moved: list[bool] = []
+
+    def move_after(read: Any) -> Any:
+        def run(*args: Any) -> Any:
+            try:
+                return read(*args)
+            finally:  # also when the file is not there yet
+                if not moved:
+                    moved.append(hosts.drop("local", NAME))
+                    hosts.put("project", NAME, FOREIGN)
+
+        return run
+
+    def check(cwd: Path) -> Any:
+        with monkeypatch.context() as patch:
+            patch.setattr(import_hosts, "read_regular_text", move_after(read_text))
+            patch.setattr(proxy_mod, "read_claude_global_config", move_after(read_config))
+            return kept_entries(cwd)
+
+    monkeypatch.setattr(proxy_mod, "_kept_entries", check)
+    result = _init(hosts, "--client", "claude")
+    assert result.exit_code == 0, result.output
+    assert moved == [True]
+    assert hosts.names("desktop") == {"other": "other-server"}
+
+
 def test_a_project_that_may_not_be_used_here_does_not_vouch(hosts, monkeypatch):
     hosts.put("desktop", "other", OTHER)
     _linked_worktree(hosts)

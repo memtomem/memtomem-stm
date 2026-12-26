@@ -7865,6 +7865,12 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
         replaceable = _codex_restore_plan(snapshot).command is not None
         return [_KeptEntry("Codex", transport, "codex" if replaceable else None)]
     # Each file is read once: a second read could differ from the first (#1896).
+    config: dict[str, Any] = {}
+    if client == "claude":
+        claude_read = read_claude_global_config()
+        if claude_read.unread is not None:
+            return []
+        config = claude_read.data or {}
     doc, unread = _read_json_or_gap(cwd / ".mcp.json")
     table, malformed = _table_or_gap(doc or {}, "mcpServers")
     # (where, its servers or ``None`` when unread, ``replace_with``)
@@ -7873,10 +7879,6 @@ def _kept_entries(cwd: Path) -> list[_KeptEntry]:
     ]
     other_projects: list[tuple[str, dict[str, Any] | None]] = []
     if client == "claude":
-        claude_read = read_claude_global_config()
-        if claude_read.unread is not None:
-            return []
-        config = claude_read.data or {}
         table, malformed = _table_or_gap(config, "mcpServers")
         scopes.append(("Claude Code (user)", None if malformed else table, "claude"))
         projects, malformed = _table_or_gap(config, "projects")
@@ -8072,7 +8074,11 @@ def _may_prune_beside_kept(kept: str | None, cwd: Path, config_path: Path) -> bo
         if unread:
             reason += f" (what is under that name could not be read in {', '.join(unread)})"
         _echo_originals_left(reason, config_path, look_first=not kept_alias)
-        others = [_disp(entry.where) for entry in failed if entry.other_project]
+        others = [
+            _disp(entry.where) + (" (could not be read)" if entry.raw is None else "")
+            for entry in failed
+            if entry.other_project
+        ]
         if others:
             click.echo(
                 f"  {_EVERY_PROJECT_CHECKED}. Not recognized as STM, and only a problem if used "
