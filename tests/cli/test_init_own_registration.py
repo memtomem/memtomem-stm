@@ -1594,3 +1594,115 @@ def test_a_replaced_ltm_entry_is_not_backed_up(hosts, command):
     assert result.exit_code == 0, result.output
     assert hosts.names("project") == {NAME: "stm"}
     assert [name for name, _, _ in hosts.backups()] == ["other"]
+
+
+# ------------------------------------- prune beside another checkout's upstream
+
+RUN: dict[str, Any] = {"type": "stdio", "command": "./run.sh", "args": []}
+USER_ROW = {"name": "x", "source": "Claude Code (user)"}
+LOCAL_ROW = {"name": "x", "source": "Claude Code (project)"}
+
+
+def _save_x(hosts: _Hosts, checkout: str | None, stated_by: str = "cwd") -> None:
+    """An upstream ``x`` that runs ``./run.sh`` in *checkout*, a directory here."""
+    entry: dict[str, Any] = {"prefix": "x", "transport": "stdio", "command": "./run.sh"}
+    if checkout is not None:
+        path = str((hosts.root / checkout).resolve())
+        if stated_by == "cwd":
+            entry["cwd"] = path
+        else:
+            entry["origin"] = {"source": {"kind": "claude-project", "path": path}}
+    hosts.config.write_text(json.dumps({"upstream_servers": {"x": entry}}), encoding="utf-8")
+
+
+def _prune_plan(hosts: _Hosts) -> dict[str, Any]:
+    result = _run(hosts, "prune", "--all", "--dry-run", "--json")
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("stated_by", ["cwd", "origin"])
+def test_prune_leaves_this_checkouts_entry_out_of_another_checkouts_plan(hosts, stated_by):
+    """The user entry matches any checkout, and must not vouch for the local one (#1918)."""
+    hosts.put("user", "x", RUN)
+    hosts.put("local", "x", RUN)
+    _save_x(hosts, "elsewhere", stated_by)
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [USER_ROW]
+    assert plan["conflicts"] == [LOCAL_ROW]
+
+
+def test_prune_gives_no_manual_step_for_this_checkouts_cursor_entry(hosts):
+    hosts.put("user", "x", RUN)
+    cursor = hosts.root / "project" / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    cursor.write_text(json.dumps({"mcpServers": {"x": RUN}}), encoding="utf-8")
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [USER_ROW]
+    assert plan["manual"] == []
+    assert plan["conflicts"] == [{"name": "x", "source": "Cursor (project)"}]
+
+
+def test_prune_keeps_this_checkouts_entry(hosts):
+    hosts.put("user", "x", RUN)
+    hosts.put("local", "x", RUN)
+    _save_x(hosts, "elsewhere")
+    doc = json.loads(hosts.config.read_text(encoding="utf-8"))
+    local = {"kind": "claude-project", "path": str((hosts.root / "project").resolve())}
+    doc["upstream_servers"]["x"]["origin"] = {
+        "source": {"kind": "claude-user"},
+        "duplicates": [local],
+    }
+    hosts.config.write_text(json.dumps(doc), encoding="utf-8")
+    result = _run(hosts, "prune", "x", "--yes")
+    assert result.exit_code == 0, result.output
+    assert "another 'x' in Claude Code (project) is a different server" in result.output
+    assert hosts.names("user") == {}
+    assert hosts.names("local") == {"x": "./run.sh"}
+    assert hosts.backups() == [("x", "claude-user", RUN)]
+    origin = json.loads(hosts.config.read_text(encoding="utf-8"))["upstream_servers"]["x"]["origin"]
+    assert origin["source"]["pruned"] is True
+    assert not origin["duplicates"][0].get("pruned")
+
+
+@pytest.mark.parametrize("checkout", ["project", None])
+def test_prune_still_takes_every_entry_that_matches_the_upstream(hosts, checkout):
+    """The upstream is of this checkout, or states none and so matches any."""
+    hosts.put("user", "x", RUN)
+    hosts.put("local", "x", RUN)
+    _save_x(hosts, checkout)
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [USER_ROW, LOCAL_ROW]
+    assert plan["conflicts"] == []
+
+
+def test_prune_still_takes_a_later_entry_that_states_no_checkout(hosts):
+    hosts.put("user", "x", RUN)
+    hosts.put("desktop", "x", RUN)
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [USER_ROW, {"name": "x", "source": "Claude Desktop"}]
+    assert plan["conflicts"] == []
+
+
+def test_prune_leaves_out_only_the_entry_that_differs(hosts):
+    for scope in ("user", "local", "desktop"):
+        hosts.put(scope, "x", RUN)
+    _save_x(hosts, "elsewhere")
+    result = _run(hosts, "prune", "--all", "--yes", "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["pruned"] == [USER_ROW, {"name": "x", "source": "Claude Desktop"}]
+    assert payload["conflicts"] == [LOCAL_ROW]
+    assert hosts.names("user") == hosts.names("desktop") == {}
+    assert hosts.names("local") == {"x": "./run.sh"}
+
+
+def test_prune_skips_the_name_when_the_first_entry_is_of_this_checkout(hosts):
+    """``.mcp.json`` is read before user scope."""
+    hosts.put("project", "x", RUN)
+    hosts.put("user", "x", RUN)
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == plan["conflicts"] == []

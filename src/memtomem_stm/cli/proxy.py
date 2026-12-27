@@ -8263,7 +8263,12 @@ def _find_dual_registered(
     An entry with no extractable signature (missing command / URL) is a
     degraded match: we still include it on a name hit rather than silently
     dropping it, since refusing to prune would surprise users who onboarded
-    via ``init`` and never edited the entry. The returned shape matches
+    via ``init`` and never edited the entry.
+
+    Each duplicate discovery recorded is compared with the upstream as well. A
+    first registration that states no checkout matches any, so it can hold a
+    duplicate of this checkout while the upstream runs in another; that one is
+    returned as a conflict (#1918). The returned shape matches
     :func:`_discover_candidates` so callers can pass the result directly to
     :func:`_prune_imported_candidates` / the ``_handle_source_prune`` machinery.
     """
@@ -8290,6 +8295,21 @@ def _find_dual_registered(
             continue
         if _same_server(stm_identity, _candidate_identity_entry(cand, cwd)) is False:
             continue
+        # Discovery compared the duplicates with ``cand``, not with the upstream.
+        others = [
+            dup
+            for dup in cand.duplicates
+            if _same_server(stm_identity, _candidate_identity_entry(dup, cwd)) is False
+        ]
+        if others:
+            cand = replace(
+                cand,
+                duplicates=tuple(dup for dup in cand.duplicates if dup not in others),
+                conflicts=(
+                    *cand.conflicts,
+                    *(_ConflictRecord(dup.source, dup.source_ref) for dup in others),
+                ),
+            )
         dual.append(cand)
     return dual
 
@@ -10783,7 +10803,9 @@ def prune(
 
     Cursor registrations are found but never removed: nothing here writes a
     Cursor config, so each one is reported separately as a manual-only row and
-    excluded from the execution plan (#955).
+    excluded from the execution plan (#955). A Cursor entry that is a different
+    server under the name of one found to match gets no manual row; it is
+    reported as a conflict.
     """
     config_path = resolve_cli_config_path(config_path).path
     if names and all_servers:
