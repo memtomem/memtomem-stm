@@ -1686,6 +1686,19 @@ def test_prune_still_takes_a_later_entry_that_states_no_checkout(hosts):
     assert plan["conflicts"] == []
 
 
+def test_prune_leaves_out_only_the_entry_that_differs(hosts):
+    for scope in ("user", "local", "desktop"):
+        hosts.put(scope, "x", RUN)
+    _save_x(hosts, "elsewhere")
+    result = _run(hosts, "prune", "--all", "--yes", "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["pruned"] == [USER_ROW, {"name": "x", "source": "Claude Desktop"}]
+    assert payload["conflicts"] == [LOCAL_ROW]
+    assert hosts.names("user") == hosts.names("desktop") == {}
+    assert hosts.names("local") == {"x": "./run.sh"}
+
+
 def test_prune_skips_the_name_when_the_first_entry_is_of_this_checkout(hosts):
     """``.mcp.json`` is read before user scope."""
     hosts.put("project", "x", RUN)
