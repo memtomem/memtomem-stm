@@ -3683,10 +3683,14 @@ def _tune_window_clause() -> str:
 
 
 def _tune_config(runtime: _RuntimeProxyRead) -> ProxyConfig | None:
-    """The config ``mms tune`` would analyse, or ``None`` when that load fails.
+    """The config the readiness hint may count from, or ``None``.
 
-    ``runtime.config`` under an error or a file fallback is what a server
-    would run with, not what ``mms tune`` reads: it refuses such a file.
+    It is the load ``mms tune`` makes of the file with the environment
+    applied. ``runtime.config`` under an error or a file fallback is what a
+    server would run with, not that load: ``mms tune`` refuses such a file.
+    ``None`` is wider than that refusal in one case: ``runtime`` has no
+    config either when a ``MEMTOMEM_STM_*`` setting outside the proxy block
+    keeps the server from starting, and ``mms tune`` does not read those.
     """
     if runtime.file_fallback or runtime.error is not None:
         return None
@@ -15839,14 +15843,15 @@ def doctor(
             tuning = _tuning_readiness(runtime)
             ready_tools = tuning["tools"]
             if _tune_config(runtime) is None:
-                # Not "no metrics recorded": nothing was read. The config
-                # schema check above carries the failure and its next step.
+                # Not "no metrics recorded", and not "no database": nothing
+                # was read, and ``mms tune`` may still have one to read. The
+                # config schema check above carries the failure and its next
+                # step.
                 check(
                     "tuning",
                     "compression tuning",
                     "PASS",
-                    "not checked: the configuration does not load, so there is no "
-                    "metrics database to count",
+                    "not checked: the runtime configuration is unavailable",
                 )
             elif tuning["ready"]:
                 check(

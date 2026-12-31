@@ -18310,15 +18310,24 @@ class TestDoctor:
         row = self._check_by_id(result, "tuning")
         assert row["detail"].startswith("1 tool(s) have at least 5 retained samples")
 
-    def test_tuning_row_says_not_checked_when_the_config_does_not_load(
-        self, runner, config, tmp_path, monkeypatch
+    @pytest.mark.parametrize(
+        "variable, value",
+        [
+            ("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", "0"),
+            # Outside the proxy block: the server does not start, though
+            # ``mms tune`` would still read the database.
+            ("MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS", "nope"),
+        ],
+    )
+    def test_tuning_row_says_not_checked_without_a_runtime_config(
+        self, runner, config, tmp_path, monkeypatch, variable, value
     ):
         """With samples in the database the row said none were recorded yet."""
         self._stub_probe(monkeypatch)
         self._healthy_config(config)
         full = TestStatus._metrics_db(tmp_path / "full.db", 6)
         monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__DB_PATH", str(full))
-        monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", "0")
+        monkeypatch.setenv(variable, value)
 
         result = runner.invoke(cli, ["doctor", "--json", *_cfg_args(config)])
 
@@ -18326,8 +18335,7 @@ class TestDoctor:
         row = self._check_by_id(result, "tuning")
         assert (row["status"], row["detail"]) == (
             "PASS",
-            "not checked: the configuration does not load, so there is no metrics "
-            "database to count",
+            "not checked: the runtime configuration is unavailable",
         )
 
     def test_description_budget_warns_from_probe_lengths(self, runner, config, monkeypatch):

@@ -57,8 +57,9 @@ changes inline only. See the deprecation policy in
   **Behavior change**:
   the count follows environment overrides, and nothing is counted when the
   config does not load with them applied or the server would not start under
-  the environment. In that case the `mms doctor` row says it was not checked,
-  where it said no metrics were recorded yet (issue #1863).
+  the environment. In that case the `mms doctor` row says it was not checked;
+  from the file alone it could report readiness, or that no metrics were
+  recorded yet (issue #1863).
 - `mms init` no longer removes the STM registration it has just made, or advises
   removing it, when an imported server was itself named `memtomem-stm` and
   `--replace-registration` or the Replace prompt replaced it. The replaced
