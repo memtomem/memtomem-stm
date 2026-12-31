@@ -2271,7 +2271,9 @@ class TestAtomicSave:
         desktop_path.chmod(0o644)
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop_path)
 
-        assert proxy_mod._desktop_json_remove_entry("memtomem-stm") == (True, None)
+        removed = proxy_mod._desktop_json_remove_entry("memtomem-stm", {"command": "mms"})
+
+        assert removed == (True, None)
         assert json.loads(desktop_path.read_text(encoding="utf-8")) == {"mcpServers": {}}
         assert (desktop_path.stat().st_mode & 0o777) == 0o644
 
@@ -2287,7 +2289,7 @@ class TestAtomicSave:
         desktop_path.write_bytes(prefix + b"\xff}}")
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop_path)
 
-        ok, err = proxy_mod._desktop_json_remove_entry("memtomem-stm")
+        ok, err = proxy_mod._desktop_json_remove_entry("memtomem-stm", {"command": "mms"})
 
         assert (ok, err) == (
             False,
@@ -2319,7 +2321,7 @@ class TestAtomicSave:
 
         monkeypatch.setattr(proxy_mod.json, "loads", loads)
 
-        result = proxy_mod._desktop_json_remove_entry("demo")
+        result = proxy_mod._desktop_json_remove_entry("demo", {"command": "x"})
 
         assert result == (False, f"{desktop_path} is nested too deeply to parse")
         assert desktop_path.read_bytes() == before
@@ -2344,7 +2346,7 @@ class TestAtomicSave:
 
         monkeypatch.setattr(proxy_mod, "_json_dumps", fail_encode)
 
-        result = proxy_mod._desktop_json_remove_entry("demo")
+        result = proxy_mod._desktop_json_remove_entry("demo", {"command": "x"})
 
         assert result == (False, f"{desktop_path} is nested too deeply to rewrite")
         assert desktop_path.read_bytes() == before
@@ -2362,7 +2364,7 @@ class TestAtomicSave:
         desktop_path.write_text(raw, encoding="utf-8")
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop_path)
 
-        ok, err = proxy_mod._desktop_json_remove_entry("demo")
+        ok, err = proxy_mod._desktop_json_remove_entry("demo", {"command": "x"})
 
         if ok:
             assert json.loads(desktop_path.read_text(encoding="utf-8"))["mcpServers"] == {}
@@ -2391,7 +2393,7 @@ class TestAtomicSave:
         monkeypatch.setattr(Path, "stat", fake_stat)
 
         if writer == "remove":
-            result = proxy_mod._desktop_json_remove_entry("demo")
+            result = proxy_mod._desktop_json_remove_entry("demo", {"command": "old"})
             expected: dict = {}
         else:
             result = proxy_mod._json_config_set_entry(
@@ -2412,7 +2414,8 @@ class TestAtomicSave:
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: path)
 
         if writer == "remove":
-            assert proxy_mod._desktop_json_remove_entry("demo") == (False, f"{path} not found")
+            removed = proxy_mod._desktop_json_remove_entry("demo", {"command": "x"})
+            assert removed == (False, f"{path} not found")
             assert not path.exists()
         else:
             ok = proxy_mod._json_config_set_entry(
@@ -9297,7 +9300,7 @@ class TestUnmanagedSources:
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop)
         before = desktop.read_bytes()
 
-        ok, err = proxy_mod._prune_from_source("cursor-tool", label)
+        ok, err = proxy_mod._prune_from_source("cursor-tool", label, {"command": "node"})
 
         assert ok is False
         assert err is not None and "by hand" in err
@@ -9314,7 +9317,77 @@ class TestUnmanagedSources:
         )
         monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop)
 
-        ok, err = proxy_mod._prune_from_source("cursor-tool", "Claude Desktop")
+        ok, err = proxy_mod._prune_from_source(
+            "cursor-tool", "Claude Desktop", {"command": "node"}
+        )
+
+        assert (ok, err) == (True, None)
+        assert json.loads(desktop.read_text(encoding="utf-8"))["mcpServers"] == {}
+
+    @pytest.mark.parametrize(
+        "now",
+        [
+            {"command": "/bin/other", "timeout": 99},
+            {"command": "node", "disabled": True},
+            {"command": "node"},
+            "node",
+            None,
+        ],
+    )
+    def test_the_desktop_writer_leaves_an_entry_that_changed(self, tmp_path, monkeypatch, now):
+        """The entry was backed up as read, and one edited since, for example
+        while the prompt was open, was deleted in its place (#1900)."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        desktop = tmp_path / "claude_desktop_config.json"
+        desktop.write_text(json.dumps({"mcpServers": {"cursor-tool": now}}), encoding="utf-8")
+        monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop)
+        before = desktop.read_bytes()
+
+        ok, err = proxy_mod._prune_from_source(
+            "cursor-tool", "Claude Desktop", {"command": "node", "disabled": 1}
+        )
+
+        assert (ok, err) == (
+            False,
+            f"'cursor-tool' in {desktop} changed after STM read it, so it was left in place",
+        )
+        assert desktop.read_bytes() == before
+
+    def test_the_desktop_writer_refuses_an_entry_too_deep_to_compare(self, tmp_path, monkeypatch):
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        desktop = tmp_path / "claude_desktop_config.json"
+        desktop.write_text(
+            json.dumps({"mcpServers": {"cursor-tool": {"command": "node"}}}), encoding="utf-8"
+        )
+        monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop)
+        before = desktop.read_bytes()
+
+        def too_deep(_left, _right):
+            raise RecursionError("private-canary")
+
+        monkeypatch.setattr(proxy_mod, "json_equal", too_deep)
+
+        result = proxy_mod._prune_from_source("cursor-tool", "Claude Desktop", {"command": "node"})
+
+        assert result == (False, f"'cursor-tool' in {desktop} is nested too deeply to compare")
+        assert desktop.read_bytes() == before
+
+    def test_the_desktop_writer_removes_an_entry_written_another_way(self, tmp_path, monkeypatch):
+        """Positive control for the comparison: key order and ``1`` for
+        ``1.0`` are the same JSON value."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        desktop = tmp_path / "claude_desktop_config.json"
+        desktop.write_text(
+            '{"mcpServers": {"cursor-tool": {"timeout": 1, "command": "node"}}}', encoding="utf-8"
+        )
+        monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop)
+
+        ok, err = proxy_mod._prune_from_source(
+            "cursor-tool", "Claude Desktop", {"command": "node", "timeout": 1.0}
+        )
 
         assert (ok, err) == (True, None)
         assert json.loads(desktop.read_text(encoding="utf-8"))["mcpServers"] == {}
@@ -9416,7 +9489,7 @@ class TestUnmanagedSources:
 
         monkeypatch.setattr(proxy_mod, "_claude_mcp_remove", fail_if_called)
 
-        ok, err = proxy_mod._prune_from_source("ghost-tool", "Ghost")
+        ok, err = proxy_mod._prune_from_source("ghost-tool", "Ghost", {"command": "x"})
 
         assert ok is False
         assert err is not None and "by hand" in err
@@ -13039,7 +13112,7 @@ class TestPruneBackupLog:
         self._seed_config(config, {"crashy": {"prefix": "cr", **cand.entry}})
         self._stub_candidates(monkeypatch, [cand])
 
-        def boom(name, source):
+        def boom(name, source, expected):
             raise RuntimeError("simulated crash between backup append and host delete")
 
         monkeypatch.setattr(proxy_mod, "_prune_from_source", boom)
@@ -13053,6 +13126,50 @@ class TestPruneBackupLog:
         # ...and the host entry survived untouched.
         host = json.loads(desktop_path.read_text(encoding="utf-8"))
         assert host["mcpServers"]["crashy"] == desktop_entry
+
+    def test_a_desktop_entry_edited_during_the_prompt_is_not_deleted(
+        self, runner, config, tmp_path, monkeypatch, _hermetic_home
+    ):
+        """The entry was backed up as read, then deleted by name, so an edit
+        made while the prompt was open was lost with a backup row for the
+        older entry, and the run reported success (#1900)."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        desktop_path = tmp_path / "claude_desktop_config.json"
+        read_entry = {"command": "/bin/echo", "timeout": 30}
+        edited_entry = {"command": "/bin/other", "timeout": 99}
+        desktop_path.write_text(json.dumps({"mcpServers": {"srv": read_entry}}), encoding="utf-8")
+        monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop_path)
+        cand = _cand(
+            "srv",
+            "Claude Desktop",
+            entry={"transport": "stdio", "command": "/bin/echo"},
+            raw=dict(read_entry),
+            source_ref={"kind": "claude-desktop"},
+        )
+        self._seed_config(config, {"srv": {"prefix": "srv", **cand.entry}})
+        self._stub_candidates(monkeypatch, [cand])
+        monkeypatch.setattr(proxy_mod, "_should_use_tui", lambda: True)
+
+        def edit_then_confirm(*_args, **_kwargs):
+            desktop_path.write_text(
+                json.dumps({"mcpServers": {"srv": edited_entry}}), encoding="utf-8"
+            )
+            return True
+
+        monkeypatch.setattr(proxy_mod.click, "confirm", edit_then_confirm)
+
+        result = runner.invoke(cli, ["prune", "srv", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        assert "changed after STM read it, so it was left in place" in result.output
+        host = json.loads(desktop_path.read_text(encoding="utf-8"))
+        assert host["mcpServers"] == {"srv": edited_entry}
+        # The row appended before the delete stays, as after a crash there.
+        log = _read_backup_log(_hermetic_home)
+        assert [(r["name"], r["original"]) for r in log["entries"]] == [("srv", read_entry)]
+        saved = json.loads(config.read_text(encoding="utf-8"))
+        assert "origin" not in saved["upstream_servers"]["srv"]
 
     def test_failed_delete_leaves_stale_row_and_pruned_false(
         self, runner, config, monkeypatch, fake_claude, _hermetic_home
