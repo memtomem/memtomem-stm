@@ -6038,13 +6038,14 @@ class _DiscoveredSource:
 class _ConflictRecord:
     """A source claiming a discovered name for a **different** server (#981).
 
-    Label and structured source only, by construction. A conflict is never
-    imported, backed up, pruned or ejected, so there is nothing to restore
-    from — and the entry belongs to a server the operator is not acting on,
-    whose command line, ``env`` and ``headers`` can carry their credentials.
-    The house rule for those is eject's: name the field, never echo the value
-    (#981 codex R1). Typing that as the absence of a ``raw`` field is what
-    keeps the next reporting helper from reaching for one.
+    Label, structured source and where the entry is stored, by construction;
+    nothing of the entry itself. A conflict is never imported, backed up,
+    pruned or ejected, so there is nothing to restore from — and the entry
+    belongs to a server the operator is not acting on, whose command line,
+    ``env`` and ``headers`` can carry their credentials. The house rule for
+    those is eject's: name the field, never echo the value (#981 codex R1).
+    Typing that as the absence of a ``raw`` field is what keeps the next
+    reporting helper from reaching for one.
     """
 
     source: str
@@ -6449,8 +6450,10 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
     ``duplicates`` as a record of its own so provenance and the prune backup
     log can address every source. A same-name entry that is a **different**
     server joins ``conflicts`` instead. No prune execution, backup or
-    provenance consumer reads that list — only the reporting helpers do — so
-    the entry is named to the operator and otherwise left alone.
+    provenance consumer reads that list. The reporting helpers do, and
+    :func:`_find_dual_registered` reads where each conflict is stored, to
+    leave out a registration stored in the same place (#1922). So the entry
+    is named to the operator and otherwise left alone.
     """
     sources = _discovered_sources(cwd)
     seen: dict[str, _DiscoveredCandidate] = {}
@@ -6603,7 +6606,7 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
                 if same is True:
                     seen[name] = replace(seen[name], duplicates=(*seen[name].duplicates, candidate))
                 else:
-                    # Label and structured source only. A conflict is never
+                    # Label, structured source and locator only. A conflict is never
                     # backed up, pruned or ejected, so there is nothing to
                     # restore from — and this entry belongs to a server the
                     # operator is not acting on, whose command line and env can
@@ -8348,8 +8351,10 @@ def _find_dual_registered(
         # link to another, or ``~/.cursor/mcp.json`` from ``$HOME``. Read
         # through one it can match the upstream, and through the other be a
         # different server. It is then left alone, like any entry that is a
-        # different server: the registration is dropped and the conflict row
-        # is the one thing said about it (#1922).
+        # different server: the registration is dropped. While another
+        # registration of the name is left, the conflict row is the one thing
+        # said about the entry; with none left the name is skipped, and no
+        # row is printed for it (#1922).
         held = [conflict.locator for conflict in cand.conflicts if conflict.locator]
         if held:
             kept = [

@@ -1771,6 +1771,8 @@ def test_prune_goes_on_with_a_later_registration_when_the_first_is_left_alone(ho
     assert [(row["name"], row["source"]) for row in plan["manual"]] == [("x", "Cursor (user)")]
     assert plan["conflicts"] == [CURSOR_ROW]
     result = _run(hosts, "prune", "--all", "--yes")
+    assert result.exit_code == 0, result.output
+    assert "x  [stdio] ./run.sh  — Cursor (user)  (manual)" in result.output
     assert hosts.names("desktop") == {"x": "./run.sh"}
     assert hosts.backups() == []
     assert "Claude Desktop" not in result.output

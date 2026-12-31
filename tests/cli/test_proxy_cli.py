@@ -4586,7 +4586,7 @@ class TestInitDiscoverySources:
             {"kind": "claude-user"},
             {"kind": "claude-desktop"},
         ]
-        # Label and structured source only. Neither the verbatim ``raw`` nor
+        # Label, structured source and locator only. Neither the verbatim ``raw`` nor
         # the normalized ``entry`` is kept: nothing backs up or ejects a
         # conflict, and both carry the other server's command line and env.
         # The type is asserted before its fields are: a `_DiscoveredCandidate`
