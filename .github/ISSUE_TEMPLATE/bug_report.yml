@@ -46,9 +46,9 @@ body:
       label: Steps to reproduce
       description: Minimal steps that show the bug. Include the exact commands or tool calls.
       placeholder: |
-        1. `mms init`
+        1. `mms init --client claude`
         2. `mms add fetch --command uvx --args mcp-server-fetch --prefix fetch`
-        3. Call `fetch__fetch` from Claude Code
+        3. Restart Claude Code and call `fetch__fetch`
         4. Observe the error
     validations:
       required: true
