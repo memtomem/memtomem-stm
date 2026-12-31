@@ -1,0 +1,139 @@
+name: Bug report
+description: Report unexpected behavior in memtomem-stm (the `mms` CLI, the proxy, compression, caching, surfacing, hooks)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a report. A few notes before you start:
+
+        - **Have a question or want to discuss an idea?** Please use [Discussions](https://github.com/memtomem/memtomem-stm/discussions) instead.
+        - **Found a security issue?** Please follow [SECURITY.md](https://github.com/memtomem/memtomem-stm/blob/main/SECURITY.md) — do not open a public issue.
+        - **Search first.** A quick check of [open](https://github.com/memtomem/memtomem-stm/issues) and [closed](https://github.com/memtomem/memtomem-stm/issues?q=is%3Aissue+is%3Aclosed) issues often turns up the same bug or a related fix.
+        - **Redact secrets.** Remove tokens, keys and private URLs from config and output before you paste them.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One or two sentences on what went wrong.
+      placeholder: "`mms doctor` reports the upstream as connected, but its tools are missing from the client."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      description: Which part of memtomem-stm is involved? Pick the closest match.
+      options:
+        - Setup (`mms init`, `add`, `import`, `register`)
+        - Client configs (`mms prune`, `eject`, `host`, `project`)
+        - Proxy (tool calls through STM)
+        - Compression
+        - Response cache
+        - Memory surfacing (LTM)
+        - Hooks (`mms hook`)
+        - Diagnostics (`mms doctor`, `status`, `stats`, `tune`)
+        - Install / upgrade
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps that show the bug. Include the exact commands or tool calls.
+      placeholder: |
+        1. `mms init`
+        2. `mms add fetch --command uvx --args mcp-server-fetch --prefix fetch`
+        3. Call `fetch__fetch` from Claude Code
+        4. Observe the error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error messages, stack traces, or the output of `mms doctor`. Use a code block for long output.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: memtomem-stm version
+      description: Output of `mms --version` (or `uv run mms --version` in a dev checkout).
+      placeholder: "x.y.z"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install method
+      options:
+        - uv tool install
+        - uvx
+        - pipx
+        - pip
+        - From source (editable / dev)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      description: Output of `python --version`.
+      placeholder: "3.12.7"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - WSL
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mcp_client
+    attributes:
+      label: MCP client (if applicable)
+      description: Which agent or client was talking to STM? Skip if the bug is CLI-only.
+      options:
+        - Not applicable (CLI only)
+        - Claude Code
+        - Claude Desktop
+        - Cursor
+        - Codex CLI
+        - Gemini CLI
+        - Other
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: |
+        Anything else worth knowing — the upstream MCP server and its version, relevant config (`stm_proxy.json` or `mms list --json`, with secrets redacted), recent upgrades.
+    validations:
+      required: false

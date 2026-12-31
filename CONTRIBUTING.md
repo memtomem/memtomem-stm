@@ -1,6 +1,8 @@
 # Contributing to memtomem-stm
 
 Thank you for your interest in contributing to memtomem-stm!
+Everyone taking part is expected to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Your first contribution
 
@@ -418,7 +420,8 @@ For questions about the CLA, contact contact@dapada.co.kr.
 
 ## Reporting Issues
 
-Open an issue at https://github.com/memtomem/memtomem-stm/issues with:
+Open an issue at https://github.com/memtomem/memtomem-stm/issues. The bug
+report form asks for:
 - Steps to reproduce
 - Expected vs actual behavior
 - Environment (OS, Python version, memtomem-stm version, upstream MCP server versions)
