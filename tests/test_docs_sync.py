@@ -850,6 +850,32 @@ def test_compression_md_llm_section_documents_timeout_fallback() -> None:
         )
 
 
+def test_tuner_docs_name_the_fields_it_recommends() -> None:
+    """Three places said the tuner recommends ``retention_floor``; it never did.
+
+    The fields are read from the ``TuningAction(field=...)`` calls, so a new
+    one fails here until the tool help and ``docs/compression.md`` name it.
+    """
+    from memtomem_stm.server import stm_tuning_recommendations
+
+    tree = ast.parse(_read("src/memtomem_stm/proxy/tuner.py"))
+    fields: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "TuningAction":
+            (field,) = [kw.value for kw in node.keywords if kw.arg == "field"]
+            assert isinstance(field, ast.Constant), ast.dump(field)
+            fields.add(field.value)
+
+    assert fields == {"max_result_chars", "compression"}
+    assert (
+        "does not recommend `retention_floor`: each of its recommendations names "
+        "`max_result_chars` or `compression`."
+    ) in _read("docs/compression.md")
+    doc = stm_tuning_recommendations.__doc__ or ""
+    assert "``max_result_chars`` and ``compression``" in doc
+    assert "retention_floor" not in doc
+
+
 def test_cli_md_commands_index_matches_click_group() -> None:
     """The Commands index in docs/cli.md must match the ``mms`` click group:
     the exact command-name set (both directions) and, per command, a

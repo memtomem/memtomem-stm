@@ -7608,7 +7608,7 @@ class ProxyManager:
             if tc.retention_floor is not None or min_retention > 0:
                 n = len(cleaned)
                 if tc.retention_floor is not None:
-                    # Per-tool override from config (set by operator or auto-tuner).
+                    # Per-tool override from config.
                     dynamic = tc.retention_floor
                 elif n < 1000:
                     dynamic = max(min_retention, 0.9)
