@@ -9357,7 +9357,9 @@ class TestUnmanagedSources:
 
         assert (ok, err) == (
             False,
-            f"'cursor-tool' in {desktop} changed after STM read it, so it was left in place",
+            f"'cursor-tool' in {desktop} changed after STM read it, so it was left in place; "
+            "the backup holds the entry as first read, so keep a copy of this one "
+            "if you remove it by hand",
         )
         assert desktop.read_bytes() == before
 
@@ -9378,7 +9380,11 @@ class TestUnmanagedSources:
 
         result = proxy_mod._prune_from_source("cursor-tool", "Claude Desktop", {"command": "node"})
 
-        assert result == (False, f"'cursor-tool' in {desktop} is nested too deeply to compare")
+        assert result == (
+            False,
+            f"'cursor-tool' in {desktop} is nested too deeply to compare, so it was left in "
+            "place; keep a copy of it if you remove it by hand",
+        )
         assert desktop.read_bytes() == before
 
     def test_the_desktop_writer_removes_an_entry_written_another_way(self, tmp_path, monkeypatch):
@@ -13170,6 +13176,12 @@ class TestPruneBackupLog:
 
         assert result.exit_code == 1, result.output
         assert "changed after STM read it, so it was left in place" in result.output
+        # The manual step printed under the failure removes the edited entry,
+        # which the backup row does not hold, so the failure says so first.
+        caution = "keep a copy of this one if you remove it by hand"
+        manual = "To remove them manually:"
+        assert caution in result.output and manual in result.output
+        assert result.output.index(caution) < result.output.index(manual)
         host = json.loads(desktop_path.read_text(encoding="utf-8"))
         assert host["mcpServers"] == {"srv": edited_entry}
         # The row appended before the delete stays, as after a crash there.
@@ -13177,6 +13189,41 @@ class TestPruneBackupLog:
         assert [(r["name"], r["original"]) for r in log["entries"]] == [("srv", read_entry)]
         saved = json.loads(config.read_text(encoding="utf-8"))
         assert "origin" not in saved["upstream_servers"]["srv"]
+
+    def test_the_json_failure_of_a_changed_desktop_entry_carries_the_caution(
+        self, runner, config, tmp_path, monkeypatch, _hermetic_home
+    ):
+        """``--json`` pairs the failure with the manual removal step as its
+        ``hint``, so the ``error`` beside it has to say the entry that step
+        removes has no backup."""
+        from memtomem_stm.cli import proxy as proxy_mod
+
+        desktop_path = tmp_path / "claude_desktop_config.json"
+        read_entry = {"command": "/bin/echo", "timeout": 30}
+        edited_entry = {"command": "/bin/other", "timeout": 99}
+        desktop_path.write_text(
+            json.dumps({"mcpServers": {"srv": edited_entry}}), encoding="utf-8"
+        )
+        monkeypatch.setattr(proxy_mod, "_desktop_config_path", lambda: desktop_path)
+        cand = _cand(
+            "srv",
+            "Claude Desktop",
+            entry={"transport": "stdio", "command": "/bin/echo"},
+            raw=dict(read_entry),
+            source_ref={"kind": "claude-desktop"},
+        )
+        self._seed_config(config, {"srv": {"prefix": "srv", **cand.entry}})
+        self._stub_candidates(monkeypatch, [cand])
+
+        result = runner.invoke(cli, ["prune", "srv", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        (row,) = json.loads(result.stdout)["failed"]
+        assert row["name"] == "srv"
+        assert "keep a copy of this one if you remove it by hand" in row["error"]
+        assert row["hint"] == f"# Edit {desktop_path} and remove 'srv' under mcpServers."
+        host = json.loads(desktop_path.read_text(encoding="utf-8"))
+        assert host["mcpServers"] == {"srv": edited_entry}
 
     def test_failed_delete_leaves_stale_row_and_pruned_false(
         self, runner, config, monkeypatch, fake_claude, _hermetic_home

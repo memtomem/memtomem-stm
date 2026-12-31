@@ -7358,11 +7358,19 @@ def _desktop_json_remove_entry(name: str, expected: Any) -> tuple[bool, str | No
     try:
         unchanged = json_equal(servers[name], expected)
     except RecursionError:
-        return (False, f"'{name}' in {path} is nested too deeply to compare")
-    if not unchanged:
         return (
             False,
-            f"'{name}' in {path} changed after STM read it, so it was left in place",
+            f"'{name}' in {path} is nested too deeply to compare, so it was left in place; "
+            "keep a copy of it if you remove it by hand",
+        )
+    if not unchanged:
+        # The report prints the manual removal step under this message, and
+        # that step deletes the entry as it is now, which no row holds.
+        return (
+            False,
+            f"'{name}' in {path} changed after STM read it, so it was left in place; "
+            "the backup holds the entry as first read, so keep a copy of this one "
+            "if you remove it by hand",
         )
     del servers[name]
     # Serialized before the write, as the restore writer does: the depth the

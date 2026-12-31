@@ -49,7 +49,9 @@ changes inline only. See the deprecation policy in
   older one, and the run reported success. **Behavior change**: such an entry
   is left in place and reported as failed, so `mms prune` exits 1; a new run
   reads the entry as it is now. The backup row appended before the check
-  stays. An edit made after that second read is still not detected, and
+  stays, and the failure says it holds the entry as first read: the manual
+  removal step printed with it would remove the newer one. An edit made after
+  that second read is still not detected, and
   entries removed through `claude mcp remove` are not compared (issue #1900).
 - `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
   `--url` when passed empty, as it does when they carry a value. The check read
