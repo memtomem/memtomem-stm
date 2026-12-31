@@ -1644,6 +1644,164 @@ def test_prune_gives_no_manual_step_for_this_checkouts_cursor_entry(hosts):
     assert plan["conflicts"] == [{"name": "x", "source": "Cursor (project)"}]
 
 
+DESKTOP_ROW = {"name": "x", "source": "Claude Desktop"}
+CURSOR_ROW = {"name": "x", "source": "Cursor (project)"}
+
+
+def _link_cursor_project_to_desktop(hosts: _Hosts) -> None:
+    """This checkout's Cursor config is a link to Claude Desktop's, which holds ``x``."""
+    hosts.put("desktop", "x", RUN)
+    cursor = hosts.root / "project" / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    try:
+        cursor.symlink_to(hosts.desktop)
+    except OSError:
+        pytest.skip("cannot create a symlink here")
+
+
+def test_prune_leaves_an_entry_alone_that_this_checkout_reads_as_another_server(hosts):
+    """One stored entry, read through two sources. Through Claude Desktop it
+    matched the upstream and was removed, while the note said the Cursor one
+    would not be touched (#1922)."""
+    _link_cursor_project_to_desktop(hosts)
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert (plan["planned"], plan["manual"], plan["conflicts"]) == ([], [], [])
+    result = _run(hosts, "prune", "--all", "--yes")
+    assert result.exit_code == 0, result.output
+    assert "No dual-registered upstreams found." in result.output
+    assert hosts.names("desktop") == {"x": "./run.sh"}
+    assert hosts.backups() == []
+    named = _run(hosts, "prune", "x", "--yes")
+    assert named.exit_code == 1
+    assert "not dual-registered: x" in named.output
+
+
+def test_prune_still_takes_another_registration_of_the_shared_entrys_name(hosts):
+    """Only the registration stored where the conflict is stored is dropped."""
+    hosts.put("user", "x", RUN)
+    _link_cursor_project_to_desktop(hosts)
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [USER_ROW]
+    assert plan["conflicts"] == [CURSOR_ROW]
+    result = _run(hosts, "prune", "--all", "--yes")
+    assert result.exit_code == 0, result.output
+    assert hosts.names("user") == {}
+    assert hosts.names("desktop") == {"x": "./run.sh"}
+    assert [(name, kind) for name, kind, _ in hosts.backups()] == [("x", "claude-user")]
+
+
+def test_prune_leaves_alone_an_entry_linked_under_another_case(hosts):
+    """Where names fold case, a link to ``DESKTOP.JSON`` reads ``desktop.json``
+    and resolves to another string, so the two paths are compared as files."""
+    hosts.put("desktop", "x", RUN)
+    variant = hosts.desktop.with_name(hosts.desktop.name.upper())
+    if not variant.exists():
+        pytest.skip("file names do not fold case here")
+    cursor = hosts.root / "project" / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    try:
+        cursor.symlink_to(variant)
+    except OSError:
+        pytest.skip("cannot create a symlink here")
+    if str(cursor.resolve()) == str(hosts.desktop.resolve()):
+        pytest.skip("resolving a path restores its stored case here")
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert (plan["planned"], plan["manual"], plan["conflicts"]) == ([], [], [])
+    assert _run(hosts, "prune", "--all", "--yes").exit_code == 0
+    assert hosts.names("desktop") == {"x": "./run.sh"}
+    assert hosts.backups() == []
+
+
+def test_prune_leaves_alone_an_entry_read_through_a_hard_link(hosts):
+    """Two names of one file resolve to two strings on every platform. A hard
+    link is read as one stored entry, which declines a removal."""
+    hosts.put("desktop", "x", RUN)
+    cursor = hosts.root / "project" / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    try:
+        os.link(hosts.desktop, cursor)
+    except OSError:
+        pytest.skip("cannot create a hard link here")
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert (plan["planned"], plan["manual"], plan["conflicts"]) == ([], [], [])
+    assert _run(hosts, "prune", "--all", "--yes").exit_code == 0
+    assert hosts.names("desktop") == {"x": "./run.sh"}
+    assert hosts.backups() == []
+
+
+@pytest.mark.parametrize(
+    ("verdict", "one_table"),
+    [(("yes", None), True), (("unknown", "PermissionError"), True), (("no", None), False)],
+)
+def test_two_locators_are_one_table_unless_the_files_are_known_to_differ(
+    monkeypatch, verdict, one_table
+):
+    """A file that cannot be compared is not removed from on a guess."""
+    asked: list[tuple[Path, Path]] = []
+
+    def alias(first: Path, second: Path) -> tuple[str, str | None]:
+        asked.append((first, second))
+        return verdict
+
+    monkeypatch.setattr(proxy_mod, "_proxy_config_alias", alias)
+    a, b = os.path.abspath("a.json"), os.path.abspath("b.json")
+    assert proxy_mod._one_stored_table((a, "mcpServers"), (b, "mcpServers")) is one_table
+    assert asked == [(Path(a), Path(b))]
+    # Another slot of the same file is another table, and no file is compared.
+    assert not proxy_mod._one_stored_table((a, "mcpServers"), (a, "projects", "p", "mcpServers"))
+    assert not proxy_mod._one_stored_table((a, "mcpServers"), ())
+    assert proxy_mod._one_stored_table((a, "mcpServers"), (a, "mcpServers"))
+    assert len(asked) == 1
+
+
+def test_prune_goes_on_with_a_later_registration_when_the_first_is_left_alone(hosts):
+    """The Claude Desktop entry is the first registration and is left alone.
+    The entry in ``~/.cursor/mcp.json`` is stored elsewhere and keeps its step."""
+    _link_cursor_project_to_desktop(hosts)
+    user_cursor = hosts.root / "home" / ".cursor" / "mcp.json"
+    user_cursor.parent.mkdir()
+    user_cursor.write_text(json.dumps({"mcpServers": {"x": RUN}}), encoding="utf-8")
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == []
+    assert [(row["name"], row["source"]) for row in plan["manual"]] == [("x", "Cursor (user)")]
+    assert plan["conflicts"] == [CURSOR_ROW]
+    result = _run(hosts, "prune", "--all", "--yes")
+    assert hosts.names("desktop") == {"x": "./run.sh"}
+    assert hosts.backups() == []
+    assert "Claude Desktop" not in result.output
+
+
+def test_prune_still_takes_the_desktop_entry_beside_a_separate_cursor_file(hosts):
+    """Positive control: two stored entries are two entries, as before."""
+    hosts.put("desktop", "x", RUN)
+    cursor = hosts.root / "project" / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    cursor.write_text(json.dumps({"mcpServers": {"x": RUN}}), encoding="utf-8")
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert plan["planned"] == [DESKTOP_ROW]
+    assert plan["conflicts"] == [CURSOR_ROW]
+
+
+def test_prune_gives_no_manual_step_for_a_cursor_entry_read_twice_from_home(hosts, monkeypatch):
+    """From ``$HOME``, ``~/.cursor/mcp.json`` is the Cursor user source and
+    the Cursor project source. The output gave the step to remove ``x`` from
+    it and also said that ``x`` there is a different server (#1922)."""
+    home = hosts.root / "home"
+    cursor = home / ".cursor" / "mcp.json"
+    cursor.parent.mkdir()
+    cursor.write_text(json.dumps({"mcpServers": {"x": RUN}}), encoding="utf-8")
+    monkeypatch.chdir(home)
+    _save_x(hosts, "elsewhere")
+    plan = _prune_plan(hosts)
+    assert (plan["planned"], plan["manual"], plan["conflicts"]) == ([], [], [])
+
+
 def test_prune_keeps_this_checkouts_entry(hosts):
     hosts.put("user", "x", RUN)
     hosts.put("local", "x", RUN)

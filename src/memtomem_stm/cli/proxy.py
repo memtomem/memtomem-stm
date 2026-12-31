@@ -6049,6 +6049,10 @@ class _ConflictRecord:
 
     source: str
     source_ref: dict[str, Any]
+    # ``_DiscoveredSource.locator`` of the table the entry was read from, so a
+    # registration read from the same place can be told from another entry
+    # (#1922). Empty when the record was not built by the scan.
+    locator: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -6092,6 +6096,9 @@ class _DiscoveredCandidate:
     source_ref: dict[str, Any]
     duplicates: tuple[_DiscoveredCandidate, ...] = ()
     conflicts: tuple[_ConflictRecord, ...] = ()
+    # Where the entry is stored: ``_DiscoveredSource.locator``. Two sources can
+    # read one stored entry (#1922). Empty when not built by the scan.
+    locator: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.raw, dict):
@@ -6155,6 +6162,7 @@ class _DiscoveredCandidate:
         raw: dict[str, Any],
         entry: dict[str, Any],
         source_ref: dict[str, Any],
+        locator: tuple[str, ...] = (),
     ) -> _DiscoveredCandidate:
         """Build a candidate from one scanned host entry, deriving identity.
 
@@ -6182,6 +6190,7 @@ class _DiscoveredCandidate:
             raw=copy.deepcopy(raw),
             identity_unreadable=_unreadable_identity_fields(raw, transport=entry["transport"]),
             source_ref=source_ref,
+            locator=locator,
         )
 
 
@@ -6515,7 +6524,12 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
             # gate came to read an unknown transport as HTTP (#984 codex R4).
             try:
                 candidate = _DiscoveredCandidate.from_scan(
-                    name, spec, raw=raw, entry=entry, source_ref=source_ref
+                    name,
+                    spec,
+                    raw=raw,
+                    entry=entry,
+                    source_ref=source_ref,
+                    locator=source.locator,
                 )
             except RecursionError:
                 # The verbatim copy of ``raw`` recursed past the interpreter's
@@ -6597,7 +6611,10 @@ def _discover_candidates(cwd: Path) -> list[_DiscoveredCandidate]:
                     # eject's: name the field, never echo the value (codex R1).
                     seen[name] = replace(
                         seen[name],
-                        conflicts=(*seen[name].conflicts, _ConflictRecord(spec.label, source_ref)),
+                        conflicts=(
+                            *seen[name].conflicts,
+                            _ConflictRecord(spec.label, source_ref, source.locator),
+                        ),
                     )
                 continue
             seen[name] = candidate
@@ -8242,6 +8259,23 @@ def _report_prune_results(
     return bool(failed)
 
 
+def _one_stored_table(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Whether two ``_DiscoveredSource.locator`` values name one stored table.
+
+    One table is the same JSON slot of the same file. The files are compared
+    as :func:`_proxy_config_alias` compares two paths and not as strings: on a
+    case-insensitive filesystem, a link to a case variant of a path resolves
+    to another string for the same file. So a hard link counts as one file,
+    and so does an answer of ``unknown``: on a yes the caller leaves the
+    entry alone, and on a no it can remove it.
+    """
+    if not first or not second or first[1:] != second[1:]:
+        return False
+    if first == second:
+        return True
+    return _proxy_config_alias(Path(first[0]), Path(second[0]))[0] != "no"
+
+
 def _find_dual_registered(
     stm_upstreams: dict[str, dict[str, Any]], cwd: Path
 ) -> list[_DiscoveredCandidate]:
@@ -8307,9 +8341,25 @@ def _find_dual_registered(
                 duplicates=tuple(dup for dup in cand.duplicates if dup not in others),
                 conflicts=(
                     *cand.conflicts,
-                    *(_ConflictRecord(dup.source, dup.source_ref) for dup in others),
+                    *(_ConflictRecord(dup.source, dup.source_ref, dup.locator) for dup in others),
                 ),
             )
+        # One stored entry can be read through two sources: a config that is a
+        # link to another, or ``~/.cursor/mcp.json`` from ``$HOME``. Read
+        # through one it can match the upstream, and through the other be a
+        # different server. It is then left alone, like any entry that is a
+        # different server: the registration is dropped and the conflict row
+        # is the one thing said about it (#1922).
+        held = [conflict.locator for conflict in cand.conflicts if conflict.locator]
+        if held:
+            kept = [
+                reg
+                for reg in cand.registrations
+                if not any(_one_stored_table(reg.locator, locator) for locator in held)
+            ]
+            if not kept:
+                continue
+            cand = replace(kept[0], duplicates=tuple(kept[1:]), conflicts=cand.conflicts)
         dual.append(cand)
     return dual
 
