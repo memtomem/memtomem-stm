@@ -13174,6 +13174,42 @@ class TestPerSourcePrunedMetadata:
         # The verbatim restore payload must survive the metadata save.
         assert origin["original"] == cand.raw
 
+    @pytest.mark.parametrize("bad", [5, 1.5, True, "s", {"k": "v"}])
+    def test_prune_reads_duplicates_that_are_not_a_list_as_no_rows(
+        self, runner, config, monkeypatch, fake_claude, bad
+    ):
+        """A non-zero number or ``true`` there ended ``mms prune`` in a
+        ``TypeError`` with no ``--json`` document (#1898). The source row is
+        still marked, and the field is saved as it was."""
+        cand = _user_candidate("github")
+        self._seed_config(
+            config,
+            {
+                "github": {
+                    "prefix": "gh",
+                    **cand.entry,
+                    "origin": {
+                        "source": {"kind": "claude-user"},
+                        "imported_at": "2026-06-11T00:00:00Z",
+                        "duplicates": bad,
+                    },
+                }
+            },
+        )
+        self._stub_candidates(monkeypatch, [cand])
+
+        result = runner.invoke(cli, ["prune", "github", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["pruned"] == [{"name": "github", "source": "Claude Code (user)"}]
+        assert payload["failed"] == []
+        origin = json.loads(config.read_text(encoding="utf-8"))["upstream_servers"]["github"][
+            "origin"
+        ]
+        assert origin["source"]["pruned"] is True
+        assert origin["duplicates"] == bad
+
     def test_partial_failure_marks_only_successful_source(
         self, runner, config, monkeypatch, fake_claude
     ):
@@ -14391,6 +14427,24 @@ class TestEjectCommand:
         assert "kind=claude-user" in result.output
         assert "--to claude-user" in result.output
 
+    @pytest.mark.parametrize("bad", [["x"], {"k": "v"}, 5])
+    def test_a_backup_row_whose_kind_is_not_text_gives_no_target(
+        self, runner, config, _hermetic_home, bad
+    ):
+        """A list or an object there is unhashable; the hint's set test raised."""
+        log = _hermetic_home / ".memtomem" / "pruned_upstreams.json"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        row = {"name": "plain", "source": {"kind": bad}, "original": {"command": "npx"}}
+        log.write_text(json.dumps({"schema_version": 1, "entries": [row]}), encoding="utf-8")
+        self._seed_config(config, {"plain": {"prefix": "p", "command": "npx"}})
+
+        result = runner.invoke(cli, ["eject", "plain", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        error = json.loads(result.stdout)["plan"][0]["error"]
+        assert "backup log has a row for 'plain' (kind=?" in error
+        assert "re-run with `--to TARGET`" in error
+
     def test_origin_less_backup_hint_preserves_recorded_path(self, runner, config, _hermetic_home):
         recorded = str(_hermetic_home / "archived" / ".mcp.json")
         log = _hermetic_home / ".memtomem" / "pruned_upstreams.json"
@@ -14649,6 +14703,147 @@ class TestEjectCommand:
         assert "pruned_upstreams.json" in result.output
         # Only the primary restore shell-out — duplicates are not written.
         assert len([c for c in fake_claude_host["calls"] if c["cmd"][2] == "add-json"]) == 1
+
+    _NOT_TEXT = [5, 1.5, True, ["x"], {"k": "v"}, None, False, 0]
+
+    @pytest.mark.parametrize("bad", _NOT_TEXT)
+    def test_json_a_reconstructed_command_that_is_not_a_string_fails_the_plan(
+        self, runner, config, fake_claude_host, bad
+    ):
+        """With no captured original the host entry is built from the STM
+        entry. A truthy value ended in an ``AttributeError`` with no ``--json``
+        document (#1899); a falsy one was written to the host, and the STM
+        entry removed."""
+        entry = _eject_entry()
+        entry["command"] = bad
+        del entry["origin"]["original"]
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        data = json.loads(result.stdout)
+        assert data["ok"] is False
+        assert data["plan"][0]["error"] == (
+            "'command' is not a string — fix it in the proxy config by hand"
+        )
+        assert fake_claude_host["calls"] == []
+        assert self._stm_servers(config)["demo"]["command"] == bad
+
+    @pytest.mark.parametrize("bad", _NOT_TEXT)
+    def test_a_captured_original_is_restored_whatever_the_stm_command_holds(
+        self, runner, config, fake_claude_host, _hermetic_home, bad
+    ):
+        """The original is what gets written, so the STM entry's ``command``
+        only has to be read without raising. Falsy values always were."""
+        entry = _eject_entry()
+        entry["command"] = bad
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["ok"] is True
+        assert self._claude_user_servers(_hermetic_home)["demo"] == entry["origin"]["original"]
+        assert "demo" not in self._stm_servers(config)
+
+    @pytest.mark.parametrize("stray", [False, None, 5])
+    def test_a_captured_remote_original_with_a_stray_command_is_restored_as_captured(
+        self, runner, config, fake_claude_host, _hermetic_home, stray
+    ):
+        """Discovery captures such an original, and it is written as captured:
+        its ``command`` is not checked, so the round trip keeps working."""
+        original = {"type": "http", "url": "https://example.com/mcp", "command": stray}
+        entry = {
+            "prefix": "dm",
+            "transport": "streamable_http",
+            "url": "https://example.com/mcp",
+            "origin": {
+                "source": {"kind": "claude-user"},
+                "imported_at": "x",
+                "duplicates": [],
+                "original": original,
+            },
+        }
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert self._claude_user_servers(_hermetic_home)["demo"] == original
+        assert "demo" not in self._stm_servers(config)
+
+    @pytest.mark.parametrize("bad", [False, 0, None, 5])
+    def test_a_reconstructed_remote_entry_ignores_a_stray_command(
+        self, runner, config, fake_claude_host, _hermetic_home, bad
+    ):
+        """Positive control for the refusal above: a remote entry's host
+        entry carries no ``command``, so the value is never written."""
+        entry = {
+            "prefix": "dm",
+            "transport": "sse",
+            "url": "https://example.com/sse",
+            "command": bad,
+            "origin": {"source": {"kind": "claude-user"}, "imported_at": "x", "duplicates": []},
+        }
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert self._claude_user_servers(_hermetic_home)["demo"] == {
+            "type": "sse",
+            "url": "https://example.com/sse",
+        }
+
+    @pytest.mark.parametrize("bad", [5, 1.5, True, "s", {"k": "v"}])
+    def test_duplicates_that_are_not_a_list_hold_no_rows(
+        self, runner, config, fake_claude_host, _hermetic_home, bad
+    ):
+        """A non-zero number or ``true`` there ended in a ``TypeError`` (#1898)."""
+        entry = _eject_entry()
+        entry["origin"]["duplicates"] = bad
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["ok"] is True
+        assert data["plan"][0]["pruned_duplicates"] == []
+        assert self._claude_user_servers(_hermetic_home)["demo"] == entry["origin"]["original"]
+
+    @pytest.mark.parametrize("bad", [["x"], {"k": "v"}, 5])
+    def test_a_source_kind_that_is_not_text_names_no_origin(
+        self, runner, config, fake_claude_host, bad
+    ):
+        """A list or an object there is unhashable, and the lookup raised."""
+        entry = _eject_entry()
+        entry["origin"]["source"]["kind"] = bad
+        self._seed_config(config, {"demo": entry})
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 1, result.output
+        data = json.loads(result.stdout)
+        error = data["plan"][0]["error"]
+        assert error.startswith("no usable origin recorded")
+        assert "re-run with `--to TARGET`" in error
+        assert fake_claude_host["calls"] == []
+        assert "demo" in self._stm_servers(config)
+
+    @pytest.mark.parametrize("bad", [["x"], {"k": "v"}])
+    def test_a_pruned_duplicate_whose_kind_is_not_text_is_still_reported(
+        self, runner, config, fake_claude_host, bad
+    ):
+        self._seed_config(
+            config, {"demo": _eject_entry(duplicates=[{"kind": bad, "pruned": True}])}
+        )
+
+        result = runner.invoke(cli, ["eject", "demo", "--yes", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["plan"][0]["pruned_duplicates"] == [str(bad)]
 
     def test_keep_restores_but_retains_stm_entry(
         self, runner, config, fake_claude_host, _hermetic_home
@@ -15950,6 +16145,14 @@ class TestOriginFullyPruned:
             _origin_fully_pruned(self._origin(duplicates={"kind": "x", "pruned": False})) is False
         )
         assert _origin_fully_pruned(self._origin(duplicates=["claude-desktop"])) is False
+        # Falsy values are not an empty list either; ``or []`` read them as one.
+        for falsy in (0, False, "", {}, None):
+            origin = {**self._origin(), "duplicates": falsy}
+            assert _origin_fully_pruned(origin) is False, falsy
+        # Positive control: the key left out is no duplicates.
+        origin = self._origin()
+        del origin["duplicates"]
+        assert _origin_fully_pruned(origin) is True
         assert (
             _origin_fully_pruned(self._origin(duplicates=[{"kind": "x", "pruned": "false"}]))
             is False

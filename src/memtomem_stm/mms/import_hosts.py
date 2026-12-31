@@ -216,7 +216,10 @@ def _is_self_reference(entry: dict[str, Any]) -> bool:
     covers what STM and LTM register; a wrapper that starts Python itself
     (``uv run python -m …``) is not read.
     """
-    cmd = (entry.get("command") or "").lower()
+    # A command that is not text names no program. ``or ""`` read the falsy
+    # ones that way already; a number or a list raised on ``.lower()`` (#1899).
+    command = entry.get("command")
+    cmd = command.lower() if isinstance(command, str) else ""
     if cmd and Path(cmd).name in _BLOCKED_IMPORT_NAMES:
         return True
     args = entry.get("args") or []
