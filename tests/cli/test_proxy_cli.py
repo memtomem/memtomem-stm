@@ -4288,9 +4288,13 @@ class TestDiscoveredCandidateRecord:
 
         from memtomem_stm.cli.proxy import _ConflictRecord
 
+        # ``locator`` is where the entry is stored (file, then JSON slot), so a
+        # registration read from the same place can be told apart (#1922). It
+        # holds nothing of the entry itself.
         assert {f.name for f in dataclasses.fields(_ConflictRecord)} == {
             "source",
             "source_ref",
+            "locator",
         }
 
 
@@ -4677,7 +4681,7 @@ class TestInitDiscoverySources:
             {"kind": "claude-user"},
             {"kind": "claude-desktop"},
         ]
-        # Label and structured source only. Neither the verbatim ``raw`` nor
+        # Label, structured source and locator only. Neither the verbatim ``raw`` nor
         # the normalized ``entry`` is kept: nothing backs up or ejects a
         # conflict, and both carry the other server's command line and env.
         # The type is asserted before its fields are: a `_DiscoveredCandidate`
@@ -4685,7 +4689,10 @@ class TestInitDiscoverySources:
         # here would satisfy every assertion above while carrying the other
         # server's `raw` and `entry` (#988 review 2).
         assert [type(c) for c in cands[0].conflicts] == [_ConflictRecord, _ConflictRecord]
-        assert {f.name for f in fields(_ConflictRecord)} == {"source", "source_ref"}
+        assert {f.name for f in fields(_ConflictRecord)} == {"source", "source_ref", "locator"}
+        # Where each is stored, and no more: the file, then the JSON slot.
+        assert [c.locator[1:] for c in cands[0].conflicts] == [("mcpServers",), ("mcpServers",)]
+        assert all(Path(c.locator[0]).is_absolute() for c in cands[0].conflicts)
 
     def test_a_same_name_entry_differing_only_in_env_is_a_conflict(self, tmp_path, monkeypatch):
         """Same command line, different database: two servers (#983). The

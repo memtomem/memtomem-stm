@@ -243,6 +243,16 @@ changes inline only. See the deprecation policy in
   is not UTF-8. Not covered: under `init --json` and `register --json`, a
   command in which a value from the config was masked as `<REDACTED>` is still
   printed, as on UTF-8, and escaped (issue #1915).
+- `mms prune` leaves alone an entry that it reads through two sources when it
+  is the upstream's server through one and a different server through the
+  other: a project config that is a link to Claude Desktop's, or
+  `~/.cursor/mcp.json` when the command runs from the home directory. The
+  output said the entry would not be touched and, in the first case, removed
+  it; in the second it also gave the step to remove it by hand.
+  **Behavior change**: such an entry is no longer removed, planned or listed
+  as manual. If the name has no other registration, `mms prune --all` reports
+  no dual-registered upstreams and `mms prune NAME` exits 1 with
+  `not dual-registered` (issue #1922).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was
