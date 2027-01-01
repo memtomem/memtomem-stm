@@ -252,6 +252,10 @@ changes inline only. See the deprecation policy in
   `stm_compression_feedback` is now used as it is, including one like `"[1]"`
   that was refused before. Leave the parameter out, or send JSON `null`, for no
   value. Proxied tools are not affected (#1833).
+- The help for the `tuning_recommendations` action of `stm_admin` and
+  `docs/compression.md` no longer say the tuner recommends `retention_floor`
+  adjustments. It never did: each recommendation names `max_result_chars` or
+  `compression` (issue #1892).
 
 ## [0.8.5] — 2026-12-25
 

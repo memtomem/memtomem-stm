@@ -104,7 +104,7 @@ class ToolProfile:
 
 @dataclass(frozen=True, slots=True)
 class TuningAction:
-    field: str  # "max_result_chars" | "compression" | "retention_floor"
+    field: str  # "max_result_chars" | "compression"
     current: str | None
     recommended: str
     reason: str
