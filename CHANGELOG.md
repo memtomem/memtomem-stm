@@ -42,6 +42,17 @@ changes inline only. See the deprecation policy in
   that entry. An entry already mixed this way is repaired by `mms register
   --client json --replace-registration`, with `--config` when the proxy config
   is not the default one (issue #1883).
+- A prune no longer deletes a Claude Desktop entry that changed between
+  discovery and the read STM makes right before removing it, for example while
+  the confirmation prompt was open. The entry was backed up as first read and
+  then deleted by name, so the newer entry was lost, the backup log held the
+  older one, and the run reported success. **Behavior change**: such an entry
+  is left in place and reported as failed, so `mms prune` exits 1; a new run
+  reads the entry as it is now. The backup row appended before the check
+  stays, and the failure says it holds the entry as first read: the manual
+  removal step printed with it would remove the newer one. An edit made after
+  that second read is still not detected, and
+  entries removed through `claude mcp remove` are not compared (issue #1900).
 - `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
   `--url` when passed empty, as it does when they carry a value. The check read
   the value of these five, so `--prefix ""` or `--prefix=` was not counted.

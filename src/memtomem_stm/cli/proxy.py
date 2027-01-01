@@ -7320,13 +7320,18 @@ def _claude_mcp_remove(name: str, scope: str, cwd: str | None = None) -> tuple[b
     return (True, None)
 
 
-def _desktop_json_remove_entry(name: str) -> tuple[bool, str | None]:
+def _desktop_json_remove_entry(name: str, expected: Any) -> tuple[bool, str | None]:
     """Delete ``mcpServers[name]`` from Claude Desktop's config, atomic write.
 
     Returns ``(ok, error_message_or_None)``. The atomic write uses
     :func:`atomic_write_text` for the same reason :func:`_save` does — a
     running Claude Desktop instance may re-read the file mid-rewrite, and
     ``os.replace`` is the only way to keep the update coherent.
+
+    ``expected`` is the entry the caller read at discovery and backed up. The
+    file is read again here, and an entry that is no longer that one is left in
+    place: deleting it removed a server whose backup row held another (#1900).
+    An edit between this read and the replace is not seen.
     """
     path = _desktop_config_path()
     try:
@@ -7350,6 +7355,23 @@ def _desktop_json_remove_entry(name: str) -> tuple[bool, str | None]:
     servers = data.get("mcpServers")
     if not isinstance(servers, dict) or name not in servers:
         return (False, f"'{name}' not registered in {path}")
+    try:
+        unchanged = json_equal(servers[name], expected)
+    except RecursionError:
+        return (
+            False,
+            f"'{name}' in {path} is nested too deeply to compare, so it was left in place; "
+            "keep a copy of it if you remove it by hand",
+        )
+    if not unchanged:
+        # The report prints the manual removal step under this message, and
+        # that step deletes the entry as it is now, which no row holds.
+        return (
+            False,
+            f"'{name}' in {path} changed after STM read it, so it was left in place; "
+            "the backup holds the entry as first read, so keep a copy of this one "
+            "if you remove it by hand",
+        )
     del servers[name]
     # Serialized before the write, as the restore writer does: the depth the
     # encoder survives differs by interpreter (#1279), and a failure here must
@@ -7442,8 +7464,12 @@ def _prune_alias_error(spec: _SourceSpec, name: str, proxy_config: Path) -> str 
     return _proxy_config_alias_error(host_config, proxy_config)
 
 
-def _prune_from_source(name: str, source: str) -> tuple[bool, str | None]:
+def _prune_from_source(name: str, source: str, expected: Any) -> tuple[bool, str | None]:
     """Dispatch the prune action per source label used by ``_discover_candidates``.
+
+    ``expected`` is the entry that was backed up. The Claude Desktop writer
+    compares it with the one it is about to delete; ``claude mcp remove`` takes
+    a name only, so the Claude Code scopes cannot (#1301).
 
     Scope-label mapping comes from the same ``_SOURCE_SPECS`` table as
     :func:`_source_removal_hint` — the remediation hint and the prune writer
@@ -7469,7 +7495,7 @@ def _prune_from_source(name: str, source: str) -> tuple[bool, str | None]:
         return (False, refusal)
     if spec.claude_scope is not None:
         return _claude_mcp_remove(name, spec.claude_scope)
-    return _desktop_json_remove_entry(name)
+    return _desktop_json_remove_entry(name, expected)
 
 
 _PRUNED_BACKUP_SCHEMA_VERSION = 1
@@ -7636,7 +7662,7 @@ def _prune_imported_candidates(
             if alias is not None:
                 failed.append((cand.name, src, alias))
                 continue
-            ok, err = _prune_from_source(cand.name, src)
+            ok, err = _prune_from_source(cand.name, src, registration.raw)
             if ok:
                 pruned.append((cand.name, src))
             else:
