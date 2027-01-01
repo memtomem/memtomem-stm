@@ -76,6 +76,17 @@ changes inline only. See the deprecation policy in
   `--from-clients` command that reaches it with one stops with the usage error
   (exit 2) naming every single-server input passed, before the config is
   written. Remove the inputs it names to run the import (#1881, issue #1865).
+- The tuning hint of `mms status` and the `compression tuning` check of
+  `mms doctor` count the metrics database `mms tune` reads. They used to read
+  the config file as written, so with `MEMTOMEM_STM_PROXY__METRICS__DB_PATH` set
+  they counted another database: the hint could point to `mms tune` when the
+  database it reads had no samples, or be missing when it had them.
+  **Behavior change**:
+  the count follows environment overrides, and nothing is counted when the
+  config does not load with them applied or the server would not start under
+  the environment. In that case the `mms doctor` row says it was not checked;
+  from the file alone it could report readiness, or that no metrics were
+  recorded yet (issue #1863).
 - `mms init` no longer removes the STM registration it has just made, or advises
   removing it, when an imported server was itself named `memtomem-stm` and
   `--replace-registration` or the Replace prompt replaced it. The replaced

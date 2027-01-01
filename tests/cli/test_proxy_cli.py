@@ -1196,7 +1196,7 @@ class TestStatus:
             },
         )
 
-        readiness = _tuning_readiness({"enabled": True, "upstream_servers": {}})
+        readiness = _tuning_readiness(self._runtime({"enabled": True, "upstream_servers": {}}))
 
         assert readiness["ready"] is True
         assert readiness["tools"] == [{"server": "docs", "tool": "search", "calls": 7}]
@@ -1234,10 +1234,105 @@ class TestStatus:
             store.close()
 
         readiness = _tuning_readiness(
-            {"enabled": True, "upstream_servers": {}, "metrics": {"db_path": str(db_path)}}
+            self._runtime(
+                {"enabled": True, "upstream_servers": {}, "metrics": {"db_path": str(db_path)}}
+            )
         )
 
         assert readiness["tools"] == [{"server": "ready", "tool": "t", "calls": 5}]
+
+    @staticmethod
+    def _runtime(data: dict, **fields):
+        from memtomem_stm.cli.proxy import _RuntimeProxyRead
+        from memtomem_stm.proxy.config import ProxyConfig
+
+        return _RuntimeProxyRead(ProxyConfig.model_validate(data), None, frozenset(), **fields)
+
+    @staticmethod
+    def _metrics_db(path: Path, calls: int) -> Path:
+        from memtomem_stm.proxy.metrics import CallMetrics
+        from memtomem_stm.proxy.metrics_store import MetricsStore
+
+        store = MetricsStore(path)
+        store.initialize()
+        try:
+            for _ in range(calls):
+                store.record(
+                    CallMetrics(server="docs", tool="search", original_chars=9, compressed_chars=3)
+                )
+        finally:
+            store.close()
+        return path
+
+    @pytest.mark.parametrize("env_has_samples", [True, False])
+    def test_tuning_hint_counts_the_database_the_environment_names(
+        self, runner, config, tmp_path, monkeypatch, env_has_samples
+    ):
+        """``mms tune`` reads the database named once the environment is
+        applied; the hint read the one the file names, so it promised samples
+        ``mms tune`` did not have, or stayed silent when it had them (#1863)."""
+        full = self._metrics_db(tmp_path / "full.db", 6)
+        empty = self._metrics_db(tmp_path / "empty.db", 0)
+        in_file, in_env = (empty, full) if env_has_samples else (full, empty)
+        config.write_text(
+            json.dumps(
+                {"enabled": True, "upstream_servers": {}, "metrics": {"db_path": str(in_file)}}
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__DB_PATH", str(in_env))
+
+        result = runner.invoke(cli, ["status", "--json", *_cfg_args(config)])
+
+        assert result.exit_code == 0, result.output
+        tuning = json.loads(result.stdout)["tuning"]
+        expected = [{"server": "docs", "tool": "search", "calls": 6}] if env_has_samples else []
+        assert tuning["tools"] == expected
+        assert tuning["ready"] is env_has_samples
+        assert tuning["available"] is True
+
+    def test_tuning_hint_follows_an_override_that_repairs_or_breaks_the_config(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """The load ``mms tune`` makes decides, not the file as written: an
+        override can repair a field the file has wrong, or break a valid one."""
+        full = self._metrics_db(tmp_path / "full.db", 6)
+        ready = [{"server": "docs", "tool": "search", "calls": 6}]
+
+        def tuning(max_history_in_file: int, max_history_in_env: str) -> dict:
+            metrics = {"db_path": str(full), "max_history": max_history_in_file}
+            config.write_text(
+                json.dumps({"enabled": True, "upstream_servers": {}, "metrics": metrics}),
+                encoding="utf-8",
+            )
+            monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", max_history_in_env)
+            result = runner.invoke(cli, ["status", "--json", *_cfg_args(config)])
+            assert result.exit_code == 0, result.output
+            return json.loads(result.stdout)["tuning"]
+
+        repaired = tuning(0, "1000")
+        assert (repaired["available"], repaired["tools"]) == (True, ready)
+        broken = tuning(1000, "0")
+        assert (broken["available"], broken["tools"]) == (False, [])
+        # Positive control: the valid file alone counts the same database.
+        monkeypatch.delenv("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY")
+        result = runner.invoke(cli, ["status", "--json", *_cfg_args(config)])
+        assert json.loads(result.stdout)["tuning"]["tools"] == ready
+
+    def test_tuning_hint_counts_nothing_without_a_runtime_config(self, tmp_path):
+        """``mms tune`` refuses a config that fails its load, so the hint
+        does not count the database a fallback config names."""
+        from memtomem_stm.cli.proxy import _RuntimeProxyRead, _tuning_readiness
+
+        full = self._metrics_db(tmp_path / "full.db", 6)
+        data = {"enabled": True, "upstream_servers": {}, "metrics": {"db_path": str(full)}}
+        unavailable = {"available": False, "ready": False, "sample_threshold": 5, "tools": []}
+
+        assert _tuning_readiness(self._runtime(data))["ready"] is True
+        assert _tuning_readiness(self._runtime(data, file_fallback=True)) == unavailable
+        assert _tuning_readiness(_RuntimeProxyRead(None, "invalid", frozenset())) == unavailable
+        errored = _RuntimeProxyRead(self._runtime(data).config, "invalid", frozenset())
+        assert _tuning_readiness(errored) == unavailable
 
     def test_json_missing_config(self, runner, config):
         result = runner.invoke(cli, ["status", "--json", *_cfg_args(config)])
@@ -18573,6 +18668,49 @@ class TestDoctor:
         )
         assert option.default == 24.0
         assert row["next_action"].startswith("mms tune ")
+
+    def test_tuning_row_counts_the_database_the_environment_names(
+        self, runner, config, tmp_path, monkeypatch
+    ):
+        """The row read the database the file names; ``mms tune`` reads the
+        one named once the environment is applied (#1863)."""
+        self._stub_probe(monkeypatch)
+        self._healthy_config(config)
+        full = TestStatus._metrics_db(tmp_path / "full.db", 6)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__DB_PATH", str(full))
+
+        result = runner.invoke(cli, ["doctor", "--json", *_cfg_args(config)])
+
+        row = self._check_by_id(result, "tuning")
+        assert row["detail"].startswith("1 tool(s) have at least 5 retained samples")
+
+    @pytest.mark.parametrize(
+        "variable, value",
+        [
+            ("MEMTOMEM_STM_PROXY__METRICS__MAX_HISTORY", "0"),
+            # Outside the proxy block: the server does not start, though
+            # ``mms tune`` would still read the database.
+            ("MEMTOMEM_STM_HOOK__DAEMON_TIMEOUT_SECONDS", "nope"),
+        ],
+    )
+    def test_tuning_row_says_not_checked_without_a_runtime_config(
+        self, runner, config, tmp_path, monkeypatch, variable, value
+    ):
+        """With samples in the database the row said none were recorded yet."""
+        self._stub_probe(monkeypatch)
+        self._healthy_config(config)
+        full = TestStatus._metrics_db(tmp_path / "full.db", 6)
+        monkeypatch.setenv("MEMTOMEM_STM_PROXY__METRICS__DB_PATH", str(full))
+        monkeypatch.setenv(variable, value)
+
+        result = runner.invoke(cli, ["doctor", "--json", *_cfg_args(config)])
+
+        assert self._check_by_id(result, "config_schema")["status"] == "FAIL"
+        row = self._check_by_id(result, "tuning")
+        assert (row["status"], row["detail"]) == (
+            "PASS",
+            "not checked: the runtime configuration is unavailable",
+        )
 
     def test_description_budget_warns_from_probe_lengths(self, runner, config, monkeypatch):
         """#1015: the cap is enforced but silent — doctor has to say it bit.

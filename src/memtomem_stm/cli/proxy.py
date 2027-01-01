@@ -3684,21 +3684,40 @@ def _tune_window_clause() -> str:
     return f"`mms tune` previews the last {_TUNE_DEFAULT_SINCE_HOURS:g}h (a larger --since-hours widens it)"
 
 
-def _tuning_readiness(data: dict[str, Any]) -> dict[str, Any]:
+def _tune_config(runtime: _RuntimeProxyRead) -> ProxyConfig | None:
+    """The config the readiness hint may count from, or ``None``.
+
+    It is the load ``mms tune`` makes of the file with the environment
+    applied. ``runtime.config`` under an error or a file fallback is what a
+    server would run with, not that load: ``mms tune`` refuses such a file.
+    ``None`` is wider than that refusal in one case: ``runtime`` has no
+    config either when a ``MEMTOMEM_STM_*`` setting outside the proxy block
+    keeps the server from starting, and ``mms tune`` does not read those.
+    """
+    if runtime.file_fallback or runtime.error is not None:
+        return None
+    return runtime.config
+
+
+def _tuning_readiness(runtime: _RuntimeProxyRead) -> dict[str, Any]:
     """Read-only signal that enough per-tool samples exist for ``mms tune``.
 
     This intentionally does not run the tuner or migrate/open SQLite
     read-write: ``status`` and default ``doctor`` are inspection commands.
     ``mms tune`` remains the authoritative recommendation preview and apply
     surface once a tool reaches the tuner's five-call sample floor.
+
+    The database is the one the config names once the environment is applied,
+    which is the one ``mms tune`` reads. The file as written can name another
+    (#1863). Nothing is counted when ``runtime`` has no such config: the file
+    fails that load, or the environment is one the server does not start
+    under. ``mms tune`` refuses the first, and a rejected proxy block.
     """
-    from memtomem_stm.proxy.config import ProxyConfig
     from memtomem_stm.proxy.metrics_store import read_compression_summary
     from memtomem_stm.proxy.tuner import MIN_CALLS
 
-    try:
-        config = ProxyConfig.model_validate(data)
-    except Exception:
+    config = _tune_config(runtime)
+    if config is None:
         return {
             "available": False,
             "ready": False,
@@ -3750,7 +3769,7 @@ def status(config_path: str | None, *, as_json: bool = False) -> None:
     servers: dict[str, Any] = data.get("upstream_servers", {})
     config_error = runtime.error
     effective_count = len(runtime.config.upstream_servers) if runtime.config is not None else None
-    tuning = _tuning_readiness(data)
+    tuning = _tuning_readiness(runtime)
     # Same predicate as the `mms list` pruned marker (via _origin_cell), so
     # this count and list's `*` rows can never disagree on what "pruned" means.
     pruned_count = sum(
@@ -15931,9 +15950,20 @@ def doctor(
             # 9. Tuning readiness — read-only.  This is a discoverability
             # hint, not an automatic config mutation; the existing
             # preview/apply boundary remains authoritative in ``mms tune``.
-            tuning = _tuning_readiness(data)
+            tuning = _tuning_readiness(runtime)
             ready_tools = tuning["tools"]
-            if tuning["ready"]:
+            if _tune_config(runtime) is None:
+                # Not "no metrics recorded", and not "no database": nothing
+                # was read, and ``mms tune`` may still have one to read. The
+                # config schema check above carries the failure and its next
+                # step.
+                check(
+                    "tuning",
+                    "compression tuning",
+                    "PASS",
+                    "not checked: the runtime configuration is unavailable",
+                )
+            elif tuning["ready"]:
                 check(
                     "tuning",
                     "compression tuning",
