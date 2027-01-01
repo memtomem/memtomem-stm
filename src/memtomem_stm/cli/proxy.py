@@ -3636,7 +3636,9 @@ def _origin_fully_pruned(origin: Any) -> bool:
     source = origin.get("source")
     if not isinstance(source, dict) or source.get("pruned") is not True:
         return False
-    duplicates = origin.get("duplicates") or []
+    # Not ``or []``: that read ``0``, ``false``, ``""``, ``{}`` and ``null`` as
+    # an empty list, and the claim then rested on them.
+    duplicates = origin.get("duplicates", [])
     if not isinstance(duplicates, list):
         return False
     return all(isinstance(d, dict) and d.get("pruned") is True for d in duplicates)
@@ -7687,6 +7689,19 @@ def _same_source_slot(row: dict[str, Any], ref: dict[str, Any] | None) -> bool:
     return row_key is not None and row_key == claude_project_key(Path(ref_path))
 
 
+def _origin_duplicate_rows(origin: dict[str, Any]) -> list[Any]:
+    """``origin.duplicates`` as a list; a value that is not a list holds no rows.
+
+    The block is written by STM as a list, so anything else is a hand edit.
+    ``prune`` and ``eject`` iterate it, and a non-zero number or ``true`` there
+    ended both in a ``TypeError`` (#1898); ``0`` and ``false`` fell through
+    ``or []``. ``_origin_fully_pruned`` reads the field itself: it answers a
+    claim, and a value that is not a list makes that claim False.
+    """
+    duplicates = origin.get("duplicates")
+    return duplicates if isinstance(duplicates, list) else []
+
+
 def _unmarked_origin_rows(
     servers: dict[str, Any],
     candidates: list[_DiscoveredCandidate],
@@ -7719,7 +7734,7 @@ def _unmarked_origin_rows(
         origin = entry.get("origin") if isinstance(entry, dict) else None
         if not isinstance(origin, dict):
             continue
-        for row in (origin.get("source"), *(origin.get("duplicates") or [])):
+        for row in (origin.get("source"), *_origin_duplicate_rows(origin)):
             if not isinstance(row, dict):
                 continue
             if not _same_source_slot(row, ref):
@@ -11716,7 +11731,9 @@ def _resolve_eject_plan(
     # origin-less entries or a vanished origin path.
     kind = path = None
     no_origin = "no usable origin recorded"
-    origin_spec = _SOURCE_BY_KIND.get(source.get("kind", "")) if source else None
+    # Not looked up unless it is text: a list or an object there is unhashable.
+    source_kind = source.get("kind") if source else None
+    origin_spec = _SOURCE_BY_KIND.get(source_kind) if isinstance(source_kind, str) else None
     if source and origin_spec is not None and origin_spec.managed:
         kind = source["kind"]
         path = source.get("path") if isinstance(source.get("path"), str) else None
@@ -11736,7 +11753,9 @@ def _resolve_eject_plan(
             row = _latest_backup_row(name)
             if row is not None:
                 src = row.get("source") or {}
-                hint = src.get("kind", "?") if isinstance(src, dict) else "?"
+                recorded_kind = src.get("kind", "?") if isinstance(src, dict) else "?"
+                # The set test and the lookup below hash it.
+                hint = recorded_kind if isinstance(recorded_kind, str) else "?"
                 recorded_path = src.get("path") if isinstance(src, dict) else None
                 retry_option: str | None = None
                 if (
@@ -11827,6 +11846,15 @@ def _resolve_eject_plan(
     else:
         payload, loss = _denormalize_client_entry(entry)
         verbatim = False
+        if "command" in payload and not isinstance(payload["command"], str):
+            # Asked of the payload STM builds, not of the entry: a remote
+            # entry's reconstruction has no ``command``, and a captured
+            # original is restored as it was captured. Such a value used to
+            # reach the host (``null``) or end in a traceback (#1899).
+            return _EjectPlan(
+                name=name,
+                error="'command' is not a string — fix it in the proxy config by hand",
+            )
         # Asked of the entry's own fields: the payload holds them as text, and
         # its ``type`` is read from ``transport``.
         used = ("transport", *(key for key in payload if key != "type"))
@@ -11922,10 +11950,11 @@ def _resolve_eject_plan(
             )
 
     pruned_dups: list[str] = []
-    for dup in (origin.get("duplicates") or []) if origin else []:
+    for dup in _origin_duplicate_rows(origin) if origin else []:
         if isinstance(dup, dict) and dup.get("pruned"):
-            label_spec = _SOURCE_BY_KIND.get(dup.get("kind", ""))
-            pruned_dups.append(label_spec.label if label_spec else str(dup.get("kind")))
+            dup_kind = dup.get("kind")
+            label_spec = _SOURCE_BY_KIND.get(dup_kind) if isinstance(dup_kind, str) else None
+            pruned_dups.append(label_spec.label if label_spec else str(dup_kind))
 
     # Every writer and the manual hint encode the payload, so prove it encodes
     # before anything runs, ``--dry-run`` included. Discarded; a

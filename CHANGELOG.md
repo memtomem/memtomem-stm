@@ -31,6 +31,22 @@ changes inline only. See the deprecation policy in
 
 ### Fixed
 
+- `mms eject` and `mms prune` no longer stop with a traceback, and with no
+  `--json` document, on the hand-edited values below. A `command` that is
+  not a string no longer ends `eject` in one. With a captured original the
+  entry is restored from it, as it already was when the value was `null`,
+  `false` or `0`. With none, the client entry is built from the STM entry,
+  and `eject` refuses a stdio entry whose `command` is not a string with an
+  error that names the field; `null`, `false` and `0` used to be written to
+  the client before the STM entry was removed. An
+  `origin.duplicates` that is not a list is read as
+  no duplicates: `prune` marks the source it removed and saves the field as it
+  was, and `eject` restores the entry. An `origin.source.kind` that is a list
+  or an object names no origin, so `eject` asks for `--to`; the same value in a
+  row of the prune backup log no longer ends `eject` in a traceback either.
+  `mms list`, `mms status` and `mms remove` no longer take an entry for pruned
+  everywhere when its `origin.duplicates` is `0`, `false`, `""`, `{}` or
+  `null` (issues #1898 and #1899).
 - Replacing a `memtomem-stm` entry for a remote server in `.mcp.json` now
   registers STM. `register` and `init` with `--replace-registration` added STM's
   `command` and `args` beside the entry's `type` and `url`, so the run reported

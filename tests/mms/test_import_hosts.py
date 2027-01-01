@@ -80,6 +80,12 @@ class TestHelperReexports:
         assert ih._is_self_reference({"command": "mms"})
         assert ih._is_self_reference({"command": "/usr/local/bin/memtomem-stm"})
 
+    @pytest.mark.parametrize("command", [5, 1.5, True, ["mms"], {"mms": 1}, None, False, 0])
+    def test_is_self_reference_reads_a_command_that_is_not_text_as_none(self, command):
+        """A truthy one raised on ``.lower()``; the argv tokens still decide."""
+        assert ih._is_self_reference({"command": command}) is False
+        assert ih._is_self_reference({"command": command, "args": ["memtomem-server"]}) is True
+
     def test_is_self_reference_blocks_in_args(self):
         # uvx wrapper pattern
         assert ih._is_self_reference(
