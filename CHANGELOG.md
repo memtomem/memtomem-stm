@@ -11,6 +11,63 @@ changes inline only. See the deprecation policy in
 
 ## [Unreleased]
 
+## [0.8.6] — 2027-01-01
+
+### Upgrade notes
+
+- **`truncate` returns JSON with every key for an object that also holds nested
+  values,** when it fits the budget with its long strings cut and its other
+  values can be written back unchanged; 0.8.5 did this for flat objects. The
+  response cache is emptied once, on its first successful
+  open after the upgrade (#1880).
+- **`mms init` leaves the imported originals in place in more cases,** with
+  `--prune-originals` too: when registration is skipped (#1890), and beside a
+  kept `memtomem-stm` entry that is not shown to read this config or, in Claude
+  Code and `.mcp.json`, to be STM, a wrapper such as `uvx memtomem-stm` included
+  (#1884, #1893, #1904, #1907, #1910, #1916). Once STM is registered,
+  `mms prune --all --config <path> --dry-run` lists what can be removed. When
+  `init` replaces an imported server named `memtomem-stm`, it backs the original
+  up and, if that succeeds, records it as pruned (#1884).
+- **`mms prune` leaves more entries alone.** A Claude Desktop entry that no
+  longer matches its backup when STM reads it again right before the removal is
+  reported as failed, exit 1 (#1924). When the upstream runs in another
+  checkout, this checkout's entry is no longer removed along with a user-scope
+  one that matches (#1921). An entry read through two sources that disagree is
+  not planned (#1929). A registration that starts STM by one of its own
+  launchers is not removed (#1907); one behind a wrapper can be, so check
+  `--dry-run`.
+- **Replacing a `memtomem-stm` entry in `.mcp.json` removes a remote entry's
+  `url`, `headers`, `headersHelper`, `oauth` and `type`,** and keeps `env` only
+  from a stdio entry. No copy is kept unless `init` imported it (#1891).
+- **A file with a number `mms` would have to write as `Infinity` or `NaN` is left
+  as it is, and the command exits 1** or reports the entry as not removed. This
+  covers client configs (#1888) and STM's proxy config, where the message names
+  the field to correct (#1897).
+- **`mms eject` refuses a stdio entry whose `command` is not a string** when no
+  original was captured. `mms list`, `status` and `remove` no longer count an
+  entry as pruned everywhere when its `origin.duplicates` is not a list (#1926).
+- **Entries that name STM or its LTM server by a Windows launcher,** such as
+  `memtomem-server.exe`, are left out of `init`, `add --import`, `prune` (#1907,
+  #1917), `mms import` and `mms host sync` (#1911). Check a script that runs
+  `add --import --select` with such a name: it exits 1, or takes another server
+  that a later client config has under that name. What was imported before stays;
+  `mms remove` takes it out of the proxy config only.
+- **Two inputs are now usage errors (exit 2):** an empty `NAME`, `--prefix`,
+  `--command`, `--args` or `--url` next to `mms add --import` (#1881), and
+  `mms tune --since-hours` that is not greater than 0, which is a tool error in
+  `stm_admin`. `mms tune --json` gives `since_hours` as `null` for `inf` (#1894).
+- **Output to a stream that is not UTF-8 changes,** such as a cp1252 or cp949
+  redirect on Windows: `--json` documents are ASCII (#1902), text reports escape
+  what the encoding lacks (#1912), and a command that would name another file or
+  server is withheld (#1912, #1920). `PYTHONUTF8=1` keeps UTF-8 unless
+  `PYTHONIOENCODING` names another encoding.
+- **The tuning hint of `mms status` and `mms doctor` follows environment
+  overrides,** and `doctor` says "not checked" when the config does not load with
+  them (#1927).
+- **The string `"null"` sent for an optional text parameter of STM's own tools is
+  used as text** with `mcp` 2.2 and 2.3 too. Leave the parameter out, or send
+  JSON `null`, for no value (#1906).
+
 ### Changed
 
 - `truncate` also keeps the keys that follow a long string when the JSON object
@@ -22,8 +79,9 @@ changes inline only. See the deprecation policy in
   strings of such an object and returns JSON with every key and with each
   nested object or array whole, where it returned the start of the text. A
   large nested value leaves less room for the strings; when the object does not
-  fit even with `"..."` for each long string, or is nested more than 512 levels
-  deep, the text is cut by position as before. An object whose values are all
+  fit even with `"..."` for each long string, is nested more than 512 levels
+  deep, or holds a value that would be written back differently, such as the
+  number `1.00` or a duplicate key, the text is cut by position as before. An object whose values are all
   objects keeps its own path. The same holds where another strategy falls back
   to `truncate`, and for Bash output in `mms hook`. The response cache is
   emptied once, on its first successful open after the upgrade (#1880, issue
@@ -35,9 +93,9 @@ changes inline only. See the deprecation policy in
   `--json` document, on the hand-edited values below. A `command` that is
   not a string no longer ends `eject` in one. With a captured original the
   entry is restored from it, as it already was when the value was `null`,
-  `false` or `0`. With none, the client entry is built from the STM entry,
-  and `eject` refuses a stdio entry whose `command` is not a string with an
-  error that names the field; `null`, `false` and `0` used to be written to
+  `false` or `0`. **Behavior change**: with none, the client entry is built
+  from the STM entry, and `eject` refuses a stdio entry whose `command` is not a
+  string with an error that names the field; `null`, `false` and `0` used to be written to
   the client before the STM entry was removed. An
   `origin.duplicates` that is not a list is read as
   no duplicates: `prune` marks the source it removed and saves the field as it
@@ -46,7 +104,7 @@ changes inline only. See the deprecation policy in
   row of the prune backup log no longer ends `eject` in a traceback either.
   `mms list`, `mms status` and `mms remove` no longer take an entry for pruned
   everywhere when its `origin.duplicates` is `0`, `false`, `""`, `{}` or
-  `null` (issues #1898 and #1899).
+  `null` (#1926, issues #1898 and #1899).
 - Replacing a `memtomem-stm` entry for a remote server in `.mcp.json` now
   registers STM. `register` and `init` with `--replace-registration` added STM's
   `command` and `args` beside the entry's `type` and `url`, so the run reported
@@ -57,7 +115,7 @@ changes inline only. See the deprecation policy in
   process with it. No copy of what is removed is kept, unless `init` imported
   that entry. An entry already mixed this way is repaired by `mms register
   --client json --replace-registration`, with `--config` when the proxy config
-  is not the default one (issue #1883).
+  is not the default one (#1891, issue #1883).
 - A prune no longer deletes a Claude Desktop entry that changed between
   discovery and the read STM makes right before removing it, for example while
   the confirmation prompt was open. The entry was backed up as first read and
@@ -68,7 +126,7 @@ changes inline only. See the deprecation policy in
   stays, and the failure says it holds the entry as first read: the manual
   removal step printed with it would remove the newer one. An edit made after
   that second read is still not detected, and
-  entries removed through `claude mcp remove` are not compared (issue #1900).
+  entries removed through `claude mcp remove` are not compared (#1924, issue #1900).
 - `mms add --import` rejects `NAME`, `--prefix`, `--command`, `--args` and
   `--url` when passed empty, as it does when they carry a value. The check read
   the value of these five, so `--prefix ""` or `--prefix=` was not counted.
@@ -86,54 +144,41 @@ changes inline only. See the deprecation policy in
   config does not load with them applied or the server would not start under
   the environment. In that case the `mms doctor` row says it was not checked;
   from the file alone it could report readiness, or that no metrics were
-  recorded yet (issue #1863).
+  recorded yet (#1927, issue #1863).
 - `mms init` no longer removes the STM registration it has just made, or advises
   removing it, when an imported server was itself named `memtomem-stm` and
-  `--replace-registration` or the Replace prompt replaced it. The replaced
-  original is backed up and, if that succeeds, recorded as pruned, also without
-  `--prune-originals`. **Behavior change**: when `init` keeps a `memtomem-stm`
-  entry in Claude Code or `.mcp.json` that it does not recognize as STM, it
-  leaves every imported original in place, even with `--prune-originals`, and
-  prints a note; it used to remove them, the kept entry included, with STM
-  registered nowhere. An STM started through a wrapper such as
-  `uv run python -m memtomem_stm` is not recognized (#1877).
-- `mms init` no longer removes the imported originals when the STM registration
-  it keeps reads another proxy config, where nothing serves them.
-  **Behavior change**: when the kept entry, in Claude Code, `.mcp.json` or
-  Codex, is not shown to read the config `init` has just written, `init` leaves
-  every original in place, even with `--prune-originals`, asks no prune
-  question, and prints how to change the entry. An entry without
-  `MEMTOMEM_STM_PROXY__CONFIG_PATH` counts as reading the default
-  `~/.memtomem/stm_proxy.json`, unless the variable is set where `init` runs
-  to anything but an absolute or `~` path of that file. An entry where something
-  else may set the path does not pass; see [`register`](docs/cli.md#register)
-  (#1886).
-- `mms init --client claude` reads Claude Code's config once when it checks the
-  `memtomem-stm` entry it kept. It read the file twice, and when only the second
-  read failed, for example while the file was being rewritten, a matching
-  `.mcp.json` entry alone allowed the prune. **Behavior change**: in that case an
-  entry that the one read finds in user or local scope counts too, and `init`
-  leaves the imported originals in place unless it recognizes that entry as STM
-  on the config it has just written (#1904, issue #1896).
-- `mms init` no longer removes the originals beside a kept `memtomem-stm` entry
-  when a scope that may hold another server under that name could not be read.
-  The check passed over an invalid `.mcp.json`, and Claude Code's local scope in
-  a linked worktree or a submodule, where STM cannot tell which project entry is
-  used. **Behavior change**: a `.mcp.json`, or an `mcpServers`, `projects` or
-  project entry that may apply here, that is there but is not a JSON object now
-  leaves the originals in place, and the note says which scope could not be
-  read. Where the project entry is not known, every project that has a
-  `memtomem-stm` entry must pass the check; one that is right for another
-  checkout can stop the prune. `mms prune --all --dry-run` then shows what can
-  be removed (#1910, issue #1905).
-- `mms init` no longer takes a kept `memtomem-stm` entry as proof when its file
-  holds a `NaN`, `Infinity` or `-Infinity` literal. Python reads these although
-  they are not JSON, and Claude Code finds no server in such a `.mcp.json`, so
-  the originals could be removed beside a registration that was not used.
-  **Behavior change**: such a `.mcp.json` or Claude Code config counts as not
-  read in this check, and the originals stay. A number such as `1e400` is JSON
-  and does not matter here. Discovery and `mms import` read these files as
-  before (#1916, issue #1909).
+  `--replace-registration` or the Replace prompt replaced it. **Behavior
+  change**: the replaced original is backed up and, if that succeeds, recorded as
+  pruned, also without `--prune-originals` (#1884, issue #1877).
+- `mms init` no longer removes the imported originals beside a `memtomem-stm`
+  entry it keeps unless that entry is shown to read the config `init` has just
+  written and, in Claude Code and `.mcp.json`, to be STM. 0.8.5 looked at the
+  name only, so the originals could be removed with STM registered nowhere, or
+  with an STM that does not serve them. A Codex entry is still taken for STM by
+  its name. **Behavior change**: `init` prunes no original, even with
+  `--prune-originals`, asks no prune question and prints a note in the cases
+  below. An original that the registration itself had already replaced is not
+  put back.
+  - the kept entry, in Claude Code or `.mcp.json`, is not one of STM's own
+    launchers with its whole command line: an LTM server such as
+    `memtomem-server`, `mms` with a subcommand, an entry whose `type` is not
+    `stdio`, or a wrapper such as `uvx memtomem-stm` or
+    `uv run python -m memtomem_stm`. See [`register`](docs/cli.md#register);
+  - the kept entry, in Claude Code, `.mcp.json` or Codex, is not shown to read
+    this config. An entry without `MEMTOMEM_STM_PROXY__CONFIG_PATH` counts as
+    reading the default `~/.memtomem/stm_proxy.json`, unless the variable is set
+    and not empty where `init` runs, to anything but an absolute or `~` path of
+    that file. An entry where something else may set the path does not pass;
+  - a scope that may hold another `memtomem-stm` entry could not be read: a
+    `.mcp.json` or Claude Code config that is not valid JSON, a `NaN` or
+    `Infinity` literal included, or an `mcpServers`, `projects` or project entry
+    that is not a JSON object. In a linked worktree or a submodule, where STM
+    cannot tell which project entry is used, every project that has the name
+    must pass.
+
+  `mms prune --all --dry-run` then shows what can be removed (#1884, #1893,
+  #1904, #1907, #1910, #1916, issues #1877, #1886, #1895, #1896, #1905 and
+  #1909).
 - `mms` no longer rewrites a number in a client's JSON config as `Infinity`,
   `-Infinity` or `NaN`. A number beyond the range of a float, such as `1e400`,
   was written back that way, and a strict parser then refuses the whole file:
@@ -146,7 +191,7 @@ changes inline only. See the deprecation policy in
   entry as not removed. This covers the files `mms` writes itself: `.mcp.json`
   on registration and eject, the Claude Desktop config, and the hook files of
   Claude Code and Cursor; an entry pruned through `claude mcp remove` is not
-  covered. A run that changes nothing in the file is not affected (#1876).
+  covered. A run that changes nothing in the file is not affected (#1888, issue #1876).
 - `mms` no longer loses such a number when it rewrites its proxy config, or
   imports or prunes a client's entry. The config got `Infinity`,
   `origin.original` got `null`, and the prune backup got `Infinity` right before
@@ -156,7 +201,7 @@ changes inline only. See the deprecation policy in
   the field; correct it by hand or `mms remove` the entry that holds it. `init`
   and `add --import` exit 1 and write nothing when a picked entry holds one,
   `prune` reports that entry as not removed, and `eject` refuses to restore one.
-  A number already recorded as `null` cannot be recovered (#1887).
+  A number already recorded as `null` cannot be recovered (#1897, issue #1887).
 - `mms init` no longer removes the imported servers' original client entries
   when registration is skipped. `--client skip --prune-originals` removed
   them, which could leave the servers out of every client's reach until STM was
@@ -170,28 +215,18 @@ changes inline only. See the deprecation policy in
   `mms prune --all --config <path> --dry-run` from the same directory, and if
   STM itself is not on the list, run it with `--yes` in place of `--dry-run`.
   The `mms register` command that a skip prints now carries the `--config` of
-  this setup (#1885).
+  this setup (#1890, issue #1885).
 - With `mcp` 2.4.0 or later installed, the proxy server no longer prints one
   `MCPDeprecationWarning` per proxied tool to its stderr. The handler it
   registers took `**kwargs`, which mcp 3.0 is to refuse; it now takes the
-  client's arguments as one dict (#1832).
-- `mms init --prune-originals` no longer removes the imported originals beside a
-  kept `memtomem-stm` entry, in Claude Code or `.mcp.json`, that starts something
-  other than STM's server: an LTM server such as `memtomem-server`, another
-  command with `mms` among its arguments, `mms` with a subcommand, or an entry
-  whose `type` is not `stdio`. **Behavior change**: such an entry counted as STM.
-  Now only STM's own launchers do, with their whole command line; see
-  [`register`](docs/cli.md#register). `mms.exe`, `memtomem-stm.exe` and
-  `memtomem-stm-proxy.exe` are newly among them, so the originals beside one can
-  be pruned. A wrapper such as `uvx memtomem-stm` no longer is, so they stay and
-  a note is printed (#1895).
+  client's arguments as one dict (#1903, issue #1832).
 - `init` and `add --import` no longer offer STM's own registration for import
   when it starts `mms.exe`, `memtomem-stm.exe` or `memtomem-stm-proxy.exe`, or
   runs STM with the interpreter `mms` itself runs on under a file name that is
   not `python*`. Imported, STM started itself as its own upstream.
   **Behavior change**: `prune` no longer removes such a registration from a
   client either. One that is already in the proxy config stays there; take it out
-  with `mms remove` (#1895).
+  with `mms remove` (#1907, issue #1895).
 - `mms import` and `mms host sync` no longer add STM or its LTM server to the mms
   registry when the entry names a Windows launcher, such as `mms.exe` or
   `memtomem-server.exe`, as its command or in its arguments. Only the names
@@ -199,11 +234,11 @@ changes inline only. See the deprecation policy in
   first definition of a name the registry does not hold, it is neither listed by
   `mms import` nor added by either command, and another server under that name at
   a later host is reported as a conflict. One that is already registered stays,
-  and `sync` compares it with its host as before (#1908).
+  and `sync` compares it with its host as before (#1911, issue #1908).
 - `init` and `add --import` no longer offer an entry that names STM or its LTM
   server by a Windows launcher, such as `memtomem-server.exe`, as its command or
-  as a whole argument. Only the names without `.exe`, and STM's own launchers
-  with no arguments, were left out. **Behavior change**: such an entry is now
+  as a whole argument. Only the names without `.exe` were left out.
+  **Behavior change**: such an entry is now
   treated like a plain `memtomem-server` everywhere this discovery is used.
   `add --import --select` and `prune` do not find it by name, so a script that
   selects one imported before now exits 1 instead of skipping it, and `prune` no
@@ -212,13 +247,13 @@ changes inline only. See the deprecation policy in
   config is offered in its place, so `--select NAME --prune` can import that one
   and remove its original. `init --replace-registration` that replaces such an
   entry named `memtomem-stm` keeps no backup of it, since it was not imported
-  (#1914).
+  (#1917, issue #1914).
 - `mms prune` no longer removes this checkout's own registration of a name when
   the upstream runs in another checkout. With the name also at Claude Code user
   scope, only that entry was compared with the upstream. It states no checkout,
   so it matched, and the local-scope entry was removed along with it.
   **Behavior change**: such an entry is listed under `conflicts` instead of
-  `planned`, or instead of `manual` for a Cursor project entry (#1918).
+  `planned`, or instead of `manual` for a Cursor project entry (#1921, issue #1918).
 - `mms tune --since-hours` and the `stm_admin` action `tuning_recommendations`
   refuse a window that is not greater than 0. Zero, a negative number and `nan`
   describe no window, yet both answered that there was nothing to recommend.
@@ -246,7 +281,7 @@ changes inline only. See the deprecation policy in
   the way through when a server was named `문서` and stdout was cp1252. On
   cp949, which has no em dash, `mms health`, `mms doctor --help` and others
   did so whatever the names were. **Behavior change**: on a stdout that is
-  not UTF-8, a character its encoding lacks is written as `\uXXXX`, also under
+  neither UTF-8 nor ASCII, a character its encoding lacks is written as `\uXXXX`, also under
   a lossy handler (`PYTHONIOENCODING=cp1252:replace`), which printed `??`. A
   command printed to be copied is not escaped, because it would then name
   another server or file: "copy/paste hint unavailable" is printed in its
@@ -255,7 +290,7 @@ changes inline only. See the deprecation policy in
   On every stdout, the `--to` option that
   `mms eject` suggests from the prune backup log is withheld in the same way
   when the recorded path holds a control character; it was printed escaped,
-  naming another path (issues #1901 and #1872).
+  naming another path (#1912, issues #1901 and #1872).
 - A command that `mms` prints on stderr to be copied no longer names another
   file or server when the encoding of stderr cannot carry it. Python escapes
   what stderr lacks, so on cp1252 a config `문서.json` that does not parse led
@@ -269,7 +304,7 @@ changes inline only. See the deprecation policy in
   command for a broken `.mcp.json` is withheld when the path holds a byte that
   is not UTF-8. Not covered: under `init --json` and `register --json`, a
   command in which a value from the config was masked as `<REDACTED>` is still
-  printed, as on UTF-8, and escaped (issue #1915).
+  printed, as on UTF-8, and escaped (#1920, issue #1915).
 - `mms prune` leaves alone an entry that it reads through two sources when it
   is the upstream's server through one and a different server through the
   other: a project config that is a link to Claude Desktop's, or
@@ -279,7 +314,7 @@ changes inline only. See the deprecation policy in
   **Behavior change**: such an entry is no longer removed, planned or listed
   as manual. If the name has no other registration, `mms prune --all` reports
   no dual-registered upstreams and `mms prune NAME` exits 1 with
-  `not dual-registered` (issue #1922).
+  `not dual-registered` (#1929, issue #1922).
 - The `proxy_cache_clear` action of `stm_admin` no longer clears the whole
   response cache and the surfacing cache when sent `"tool": "null"`. With `mcp`
   2.2 or 2.3 installed, the string `"null"` for an optional text parameter was
@@ -289,11 +324,11 @@ changes inline only. See the deprecation policy in
   `stm_proxy_describe_tool`, `stm_surfacing_feedback` or
   `stm_compression_feedback` is now used as it is, including one like `"[1]"`
   that was refused before. Leave the parameter out, or send JSON `null`, for no
-  value. Proxied tools are not affected (#1833).
+  value. Proxied tools are not affected (#1906, issue #1833).
 - The help for the `tuning_recommendations` action of `stm_admin` and
   `docs/compression.md` no longer say the tuner recommends `retention_floor`
   adjustments. It never did: each recommendation names `max_result_chars` or
-  `compression` (issue #1892).
+  `compression` (#1925, issue #1892).
 
 ## [0.8.5] — 2026-12-25
 
